@@ -29,9 +29,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.data.scenarios import list_scenario_ids, load_scenario
 from app.serving.evidence_provider import (
-    LogServerTelemetryProvider,
     load_telemetry_provider,
-    resolve_log_server_url,
 )
 from app.serving.agentic_investigator import (
     MAX_INVESTIGATION_SECONDS,
@@ -51,7 +49,7 @@ from app.shared.schemas import InvestigationReport
 logger = logging.getLogger(__name__)
 
 ALLOWED_WORKFLOWS = ("deterministic", "single_call_llm", "agentic")
-ALLOWED_TELEMETRY_SOURCES = ("fixture_replay", "log_server")
+ALLOWED_TELEMETRY_SOURCES = ("fixture_replay",)
 ACTIVE_STATUSES = ("queued", "running")
 RETRYABLE_STATUSES = ("interrupted", "failed", "timed_out")
 _INFLIGHT_TOKEN_RESERVATION = {
@@ -285,7 +283,6 @@ class ScenarioInvestigationManager:
         scenario_id: str,
         workflow: str,
         telemetry_source: str = "fixture_replay",
-        log_server_run_id: str | None = None,
         client_key: str = "anonymous",
         owner_session_hash: str | None = None,
         parent_investigation_id: str | None = None,
@@ -308,35 +305,8 @@ class ScenarioInvestigationManager:
                 status_code=404,
             )
 
-        resolved_run_id = log_server_run_id
-        if telemetry_source == "log_server":
-            target_url = resolve_log_server_url()
-            if not target_url:
-                raise InvestigationRejectedError(
-                    "Log server integration is unavailable (LOG_SERVER_URL is not configured).",
-                    status_code=503,
-                )
-            try:
-                probe = LogServerTelemetryProvider.connect_or_start(
-                    base_url=target_url,
-                    scenario_id=scenario_id,
-                    run_id=log_server_run_id,
-                    replay_immediately=True,
-                )
-                try:
-                    resolved_run_id = probe.run_id
-                    incident = probe.get_initial_incident()
-                finally:
-                    probe.close()
-            except ValueError as exc:
-                raise InvestigationRejectedError(str(exc), status_code=422) from exc
-            except Exception as exc:
-                raise InvestigationRejectedError(
-                    f"Log server unavailable: {exc}", status_code=503
-                ) from exc
-        else:
-            env = load_scenario(scenario_id)
-            incident = env.get_initial_incident()
+        env = load_scenario(scenario_id)
+        incident = env.get_initial_incident()
 
         inv_id = f"inv-{uuid.uuid4().hex[:12]}"
 
@@ -364,7 +334,6 @@ class ScenarioInvestigationManager:
                     owner_session_hash=owner_session_hash,
                     scenario_id=scenario_id,
                     telemetry_source=telemetry_source,
-                    log_server_run_id=resolved_run_id,
                     workflow=workflow,
                     status="queued",
                     diagnosis_status=None,
@@ -456,7 +425,6 @@ class ScenarioInvestigationManager:
             scenario_id=existing.scenario_id,
             workflow=existing.workflow,
             telemetry_source=existing.telemetry_source or "fixture_replay",
-            log_server_run_id=existing.log_server_run_id,
             client_key=client_key,
             owner_session_hash=owner_session_hash or existing.owner_session_hash,
             parent_investigation_id=existing.id,
@@ -558,11 +526,7 @@ class ScenarioInvestigationManager:
                     target.updated_at = now
                     db.commit()
 
-            provider = load_telemetry_provider(
-                row.scenario_id,
-                telemetry_source=row.telemetry_source or "fixture_replay",
-                log_server_run_id=row.log_server_run_id,
-            )
+            provider = load_telemetry_provider(row.scenario_id)
             settings = configured_llm_settings()
             chat_model = (
                 self._chat_model_factory(row.workflow)

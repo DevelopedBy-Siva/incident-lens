@@ -87,6 +87,14 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
 
+    # MCP catalogs belong to configured projects. Refresh them asynchronously so
+    # remote server availability never delays API startup.
+    threading.Thread(
+        target=routes_integrations.refresh_all_mcp_tool_catalogs,
+        name="mcp-startup-discovery",
+        daemon=True,
+    ).start()
+
     logger.info("[MAIN] IncidentLens startup complete (alert-driven & testbed mode)")
 
     yield

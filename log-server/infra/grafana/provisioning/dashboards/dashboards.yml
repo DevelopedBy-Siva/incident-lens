@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: ShopEasy
+    orgId: 1
+    folder: ShopEasy
+    type: file
+    disableDeletion: false
+    options:
+      path: /var/lib/grafana/dashboards

@@ -39,6 +39,25 @@ jest.mock(
 );
 
 describe("App shell and 3-route left sidebar", () => {
+  test("serves the existing IncidentLens login and account creation pages", () => {
+    mockPathname = "/login";
+    const { unmount } = render(<App />);
+    expect(screen.getByRole("heading", { name: "Login" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Create one here" })).toHaveAttribute("href", "/register");
+    unmount();
+
+    mockPathname = "/register";
+    render(<App />);
+    expect(screen.getByRole("heading", { name: "Create Project" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Login here" })).toHaveAttribute("href", "/login");
+  });
+
+  test("opens the IncidentLens sign-in page at the root URL", () => {
+    mockPathname = "/";
+    render(<App />);
+    expect(screen.getByText("Redirected to /login")).toBeInTheDocument();
+  });
+
   test("renders top header bar with Log out button and sticky 3-option sidebar on /incidents", () => {
     mockPathname = "/incidents";
     render(<App />);

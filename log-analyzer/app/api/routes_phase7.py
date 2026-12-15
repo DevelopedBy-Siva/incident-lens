@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -20,7 +19,6 @@ from app.api.routes_auth import get_optional_project
 from app.control.models import Project
 from app.data.models import Incident
 from app.data.scenarios import list_scenario_ids, load_scenario
-from app.serving.evidence_provider import resolve_log_server_url
 from app.serving.models import ScenarioInvestigation
 from app.serving.scenario_runner import (
     ALLOWED_WORKFLOWS,
@@ -45,19 +43,7 @@ class CreateInvestigationRequest(BaseModel):
 
     scenario_id: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
     workflow: Literal["deterministic", "single_call_llm", "agentic"]
-    telemetry_source: Literal["fixture_replay", "log_server"] = "fixture_replay"
-    log_server_run_id: Optional[str] = Field(
-        default=None, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$"
-    )
-
-
-class StartLogServerRunRequest(BaseModel):
-    """Bounded parameters for starting or replaying a synthetic log-server scenario."""
-
-    scenario_id: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
-    seed: int = Field(default=42, ge=0, le=2_147_483_647)
-    replay_immediately: bool = True
-    step_size: int = Field(default=4, ge=1, le=50)
+    telemetry_source: Literal["fixture_replay"] = "fixture_replay"
 
 
 class InvestigationFeedbackRequest(BaseModel):
@@ -195,7 +181,6 @@ def _serialize_investigation(
         "incident_title": incident_title,
         "scenario_id": row.scenario_id,
         "telemetry_source": row.telemetry_source or "fixture_replay",
-        "log_server_run_id": row.log_server_run_id,
         "workflow": row.workflow,
         "status": row.status,
         "diagnosis_status": row.diagnosis_status,
@@ -230,7 +215,6 @@ def _serialize_summary(row: ScenarioInvestigation) -> dict[str, Any]:
         "incident_id": row.incident_id,
         "scenario_id": row.scenario_id,
         "telemetry_source": row.telemetry_source or "fixture_replay",
-        "log_server_run_id": row.log_server_run_id,
         "workflow": row.workflow,
         "status": row.status,
         "diagnosis_status": row.diagnosis_status,
@@ -265,93 +249,7 @@ def list_scenarios():
         "scenarios": scenarios,
         "workflows": list(ALLOWED_WORKFLOWS),
         "llm_configured": has_llm_credentials(),
-        "log_server_configured": bool(resolve_log_server_url()),
     }
-
-
-def _require_log_server_url() -> str:
-    url = resolve_log_server_url()
-    if not url:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="LOG_SERVER_URL is not configured.",
-        )
-    return url
-
-
-def _http_client(timeout: float = 5.0) -> httpx.Client:
-    return httpx.Client(timeout=timeout)
-
-
-@router.get("/log-server/status")
-def log_server_status():
-    """Return health/connectivity status of the companion scenario log-server."""
-    url = resolve_log_server_url()
-    if not url:
-        return {"configured": False, "reachable": False}
-    try:
-        with _http_client(3.0) as client:
-            resp = client.get(f"{url}/health")
-            resp.raise_for_status()
-            return {"configured": True, "reachable": True, **resp.json()}
-    except Exception as exc:
-        return {"configured": True, "reachable": False, "error": str(exc)}
-
-
-@router.post("/log-server/runs", status_code=status.HTTP_201_CREATED)
-def start_log_server_scenario_run(body: StartLogServerRunRequest):
-    """Trigger a bounded synthetic scenario run on the log-server without Datadog secrets."""
-    url = _require_log_server_url()
-    try:
-        with _http_client(10.0) as client:
-            resp = client.post(
-                f"{url}/runs",
-                json=body.model_dump(mode="json"),
-            )
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=503, detail=f"Log server unreachable: {exc}") from exc
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
-    return resp.json()
-
-
-@router.get("/log-server/runs/{run_id}")
-def get_log_server_scenario_run(run_id: str):
-    url = _require_log_server_url()
-    try:
-        with _http_client(5.0) as client:
-            resp = client.get(f"{url}/runs/{run_id}")
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=503, detail=f"Log server unreachable: {exc}") from exc
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
-    return resp.json()
-
-
-@router.post("/log-server/runs/{run_id}/advance")
-def advance_log_server_scenario_run(run_id: str, steps: int = Query(default=1, ge=1, le=50)):
-    url = _require_log_server_url()
-    try:
-        with _http_client(5.0) as client:
-            resp = client.post(f"{url}/runs/{run_id}/advance", json={"steps": steps})
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=503, detail=f"Log server unreachable: {exc}") from exc
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
-    return resp.json()
-
-
-@router.post("/log-server/runs/{run_id}/reset")
-def reset_log_server_scenario_run(run_id: str):
-    url = _require_log_server_url()
-    try:
-        with _http_client(5.0) as client:
-            resp = client.post(f"{url}/runs/{run_id}/reset")
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=503, detail=f"Log server unreachable: {exc}") from exc
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
-    return resp.json()
 
 
 @router.post("/investigations", status_code=status.HTTP_202_ACCEPTED)
@@ -371,7 +269,6 @@ def create_investigation(
             scenario_id=body.scenario_id,
             workflow=body.workflow,
             telemetry_source=body.telemetry_source,
-            log_server_run_id=body.log_server_run_id,
             client_key=_client_key(request),
             owner_session_hash=owner_hash,
         )
@@ -384,7 +281,6 @@ def create_investigation(
         "session_token": token,
         "scenario_id": row.scenario_id,
         "telemetry_source": row.telemetry_source or "fixture_replay",
-        "log_server_run_id": row.log_server_run_id,
         "workflow": row.workflow,
         "status": row.status,
         "created_at": _iso_utc(row.created_at),
@@ -421,7 +317,6 @@ def retry_investigation(
         "retry_count": int(row.retry_count or 0),
         "scenario_id": row.scenario_id,
         "telemetry_source": row.telemetry_source or "fixture_replay",
-        "log_server_run_id": row.log_server_run_id,
         "workflow": row.workflow,
         "status": row.status,
         "created_at": _iso_utc(row.created_at),

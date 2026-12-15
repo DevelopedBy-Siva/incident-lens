@@ -33,13 +33,14 @@ def test_dockerfile_and_dockerignore_isolate_eval_references_and_gpu_deps():
 
     compose_prod = (REPO_ROOT / "compose.prod.yaml").read_text(encoding="utf-8")
     assert "127.0.0.1:${APP_PORT:-8000}:8000" in compose_prod
-    assert "log-server:" in compose_prod
-    assert "127.0.0.1:${LOG_SERVER_PORT:-5001}:5001" in compose_prod
-    assert "LOG_SERVER_URL" in compose_prod
+    assert "log-server:" not in compose_prod
+    assert "LOG_SERVER_URL" not in compose_prod
 
     ls_dockerfile = (REPO_ROOT / "log-server" / "Dockerfile").read_text(encoding="utf-8")
-    assert "COPY fixtures/scenarios/ ./fixtures/scenarios/" in ls_dockerfile
-    assert "evaluations" not in ls_dockerfile
+    assert "COPY shopeasy ./shopeasy" in ls_dockerfile
+    assert "fixtures" not in ls_dockerfile
+    controller_dockerfile = (REPO_ROOT / "demo-controller" / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY main.py ." in controller_dockerfile
 
 
 def test_ci_cd_and_manual_eval_workflows_enforce_safety_and_rollback():
@@ -58,8 +59,12 @@ def test_ci_cd_and_manual_eval_workflows_enforce_safety_and_rollback():
     assert "MAX_CONCURRENT_INVESTIGATIONS" in deploy_wf
     assert "GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE" in deploy_wf
     assert "TRUST_PROXY_HEADERS" in deploy_wf
-    assert "ENABLE_LEGACY_DATADOG_POLLING" in deploy_wf
+    assert "DATADOG" not in deploy_wf.upper()
     assert "LANGSMITH_API_KEY" in deploy_wf
+
+    shopeasy_wf = (REPO_ROOT / ".github" / "workflows" / "shopeasy-ci.yml").read_text(encoding="utf-8")
+    assert "log-server/tests" in shopeasy_wf
+    assert "demo-controller" in shopeasy_wf
 
     eval_wf = (REPO_ROOT / ".github" / "workflows" / "evaluate-phase6.yml").read_text(
         encoding="utf-8"
@@ -76,17 +81,14 @@ def test_vercel_spa_rewrites_and_readme_sections_present():
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for heading in (
-        "## Project Objective",
         "## Architecture",
-        "## Three Investigation Approaches",
-        "## Scenario Design",
-        "## LangGraph Investigation Workflow",
-        "## Guardrails & Security Controls",
-        "## LangSmith Tracing",
-        "## Evaluation Methodology & Status",
-        "## Local Development",
+        "## Investigation approaches",
+        "## Offline evaluation",
+        "## Live ShopEasy scenarios",
+        "## Guardrails and security",
+        "## Local development",
         "## Deployment",
-        "## Known Limitations",
+        "## Known limitations",
     ):
         assert heading in readme
-    assert "No paid hosted-LLM benchmark run has been published yet" in readme
+    assert "log-analyzer/fixtures/evaluations/" in readme

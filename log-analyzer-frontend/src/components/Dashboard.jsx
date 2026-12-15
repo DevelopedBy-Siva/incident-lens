@@ -97,7 +97,7 @@ function Dashboard() {
 
   // Monitors & Rules state
   const [monitors, setMonitors] = useState([]);
-  const [datadogConnected, setDatadogConnected] = useState(false);
+  const [grafanaConnected, setGrafanaConnected] = useState(false);
   const [syncingMonitors, setSyncingMonitors] = useState(false);
   const [rules, setRules] = useState([]);
   const [policies, setPolicies] = useState([]);
@@ -106,7 +106,6 @@ function Dashboard() {
     name: "",
     priorities: ["P1"],
     servicesText: "",
-    auto_investigate: true,
   });
   const [newPolicy, setNewPolicy] = useState({
     title: "",
@@ -120,8 +119,8 @@ function Dashboard() {
       .list()
       .then((res) => {
         setLiveReady(Boolean(res.data?.live_workflow_ready));
-        const dd = (res.data?.integrations || []).find((i) => i.key === "datadog");
-        setDatadogConnected(Boolean(dd?.connected));
+        const grafana = (res.data?.integrations || []).find((i) => i.key === "grafana_mcp");
+        setGrafanaConnected(Boolean(grafana?.connected));
       })
       .catch(() => {});
   }, []);
@@ -158,7 +157,7 @@ function Dashboard() {
         safetyPoliciesAPI.list(),
       ]);
       setMonitors(mRes.data?.monitors || []);
-      setDatadogConnected(Boolean(mRes.data?.datadog_connected));
+      setGrafanaConnected(Boolean(mRes.data?.observability_connected));
       setRules(rRes.data?.rules || []);
       setPolicies(pRes.data?.policies || []);
       setRulesError("");
@@ -231,7 +230,7 @@ function Dashboard() {
       await fetchMonitorsAndRules();
       await fetchIncidents(debouncedFilters, pagination.page, pagination.pageSize);
     } catch (err) {
-      setRulesError(err.response?.data?.detail || "Failed to sync Datadog monitors.");
+      setRulesError(err.response?.data?.detail || "Failed to sync Grafana alert rules.");
     } finally {
       setSyncingMonitors(false);
     }
@@ -249,10 +248,9 @@ function Dashboard() {
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
-        auto_investigate: newRule.auto_investigate,
         enabled: true,
       });
-      setNewRule({ name: "", priorities: ["P1"], servicesText: "", auto_investigate: true });
+      setNewRule({ name: "", priorities: ["P1"], servicesText: "" });
       await fetchMonitorsAndRules();
     } catch (err) {
       setRulesError(err.response?.data?.detail || "Could not create investigation rule.");
@@ -265,7 +263,6 @@ function Dashboard() {
         name: rule.name,
         description: rule.description,
         enabled: !rule.enabled,
-        auto_investigate: rule.auto_investigate,
         priorities: rule.priorities,
         services: rule.services,
         monitor_ids: rule.monitor_ids,
@@ -341,7 +338,7 @@ function Dashboard() {
                 Incident Dashboard
               </h1>
               <p className="text-sm text-google-muted mt-2">
-                Consume monitor alerts from Datadog, govern investigation rules, and manage incident lifecycles.
+                Consume Grafana alerts, govern investigation rules, and manage incident lifecycles.
               </p>
             </div>
             <div className="inline-flex rounded-xl border border-google-border bg-white p-1">
@@ -381,10 +378,10 @@ function Dashboard() {
                 />
                 <div>
                   <p className="text-sm font-medium text-amber-800">
-                    Connect Datadog and LLM Provider
+                    Connect Grafana and LLM Provider
                   </p>
                   <p className="mt-0.5 text-xs text-amber-700">
-                    Open Integrations to connect your Datadog monitors, alert webhook, and model access.
+                    Open Integrations to connect Grafana alert rules, webhook delivery, and model access.
                   </p>
                 </div>
               </div>
@@ -576,13 +573,13 @@ function Dashboard() {
               <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="soft-card p-5">
                   <span className="rounded-full border border-google-border bg-google-subtle px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-google-muted">
-                    Owned by Datadog
+                    Owned by Grafana
                   </span>
                   <h2 className="text-sm font-semibold text-google-text mt-2">
                     1. Detection rules
                   </h2>
                   <p className="text-xs text-google-muted mt-1">
-                    Thresholds, evaluation windows, and recovery conditions live in Datadog monitors (e.g., checkout HTTP 500 rate &gt; 5% for 5m).
+                    Thresholds, evaluation windows, and recovery conditions live in Grafana alert rules (e.g., checkout failures above 5% for 2m).
                   </p>
                 </div>
                 <div className="soft-card p-5">
@@ -593,7 +590,7 @@ function Dashboard() {
                     2. Investigation rules
                   </h2>
                   <p className="text-xs text-google-muted mt-1">
-                    Define how IncidentLens responds to incoming monitor alerts (e.g., auto-investigate P1 checkout or payment alerts).
+                    Group incoming alerts for on-call review. Every investigation is started manually.
                   </p>
                 </div>
                 <div className="soft-card p-5">
@@ -609,33 +606,33 @@ function Dashboard() {
                 </div>
               </section>
 
-              {/* Datadog Monitors */}
+              {/* Grafana alert rules */}
               <section className="soft-card p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-semibold text-google-text">
-                      Connected Datadog Monitors ({monitors.length})
+                      Connected Grafana Alert Rules ({monitors.length})
                     </h2>
                     <p className="text-xs text-google-muted mt-0.5">
-                      Monitors synced via the Datadog Monitors API with group states.
+                      Alert rules synced from the configured Grafana data source.
                     </p>
                   </div>
                   <button
                     type="button"
-                    disabled={!datadogConnected || syncingMonitors}
+                    disabled={!grafanaConnected || syncingMonitors}
                     onClick={handleSyncMonitors}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-google-border bg-white px-3.5 py-2 text-xs font-medium text-google-text hover:bg-google-hover disabled:opacity-50"
                   >
                     <RefreshCw size={13} className={syncingMonitors ? "animate-spin" : ""} />
-                    <span>{syncingMonitors ? "Syncing..." : "Sync from Datadog"}</span>
+                    <span>{syncingMonitors ? "Syncing..." : "Sync from Grafana"}</span>
                   </button>
                 </div>
 
                 {monitors.length === 0 ? (
                   <div className="rounded-xl border border-google-border bg-google-subtle p-4 text-xs text-google-muted">
-                    {datadogConnected
-                      ? "No monitors synced yet. Click Sync from Datadog to import your existing detection rules."
-                      : "Connect Datadog in Integrations to sync monitors or receive alert webhooks."}
+                    {grafanaConnected
+                      ? "No alert rules synced yet. Click Sync from Grafana to import detection rules."
+                      : "Connect Grafana in Integrations to sync alert rules or receive alert webhooks."}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
@@ -646,7 +643,7 @@ function Dashboard() {
                           <th className="py-2 pr-4 font-medium">Service</th>
                           <th className="py-2 pr-4 font-medium">Priority</th>
                           <th className="py-2 pr-4 font-medium">State</th>
-                          <th className="py-2 font-medium">Detection Condition (Datadog)</th>
+                          <th className="py-2 font-medium">Detection Condition (Grafana)</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-google-border">
@@ -675,7 +672,7 @@ function Dashboard() {
                       Investigation Rules ({rules.length})
                     </h2>
                     <p className="text-xs text-google-muted mt-0.5">
-                      Choose which incoming alerts IncidentLens should automatically investigate.
+                      Set alert criteria to organize incidents for manual investigation.
                     </p>
                   </div>
 
@@ -684,7 +681,7 @@ function Dashboard() {
                       type="text"
                       value={newRule.name}
                       onChange={(e) => setNewRule((p) => ({ ...p, name: e.target.value }))}
-                      placeholder="e.g., Automatically investigate P1 checkout alerts"
+                      placeholder="e.g., Prioritize checkout alerts"
                       className="w-full rounded-lg border border-google-border bg-white px-3 py-2 text-xs"
                     />
                     <div className="flex flex-wrap items-center gap-2">
@@ -711,17 +708,7 @@ function Dashboard() {
                       placeholder="Services (optional, comma-separated, e.g. checkout-service, payment-service)"
                       className="w-full rounded-lg border border-google-border bg-white px-3 py-2 text-xs"
                     />
-                    <div className="flex items-center justify-between">
-                      <label className="flex items-center gap-2 text-xs text-google-text">
-                        <input
-                          type="checkbox"
-                          checked={newRule.auto_investigate}
-                          onChange={(e) =>
-                            setNewRule((p) => ({ ...p, auto_investigate: e.target.checked }))
-                          }
-                        />
-                        <span>Auto-investigate on alert</span>
-                      </label>
+                    <div className="flex items-center justify-end">
                       <button
                         type="submit"
                         className="inline-flex items-center gap-1 rounded-lg bg-google-blue px-3 py-1.5 text-xs font-medium text-white hover:bg-google-blue-dark"
@@ -747,7 +734,7 @@ function Dashboard() {
                             <div className="font-semibold text-google-text">{rule.name}</div>
                             <div className="text-google-muted mt-1 flex flex-wrap gap-1.5">
                               <span>
-                                {rule.auto_investigate ? "Auto-investigate" : "Manual review"}
+                                "Manual investigation"
                               </span>
                               {rule.priorities?.length > 0 && (
                                 <span>· {rule.priorities.join(", ")}</span>

@@ -197,14 +197,7 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
         assert sync_res.json()["provider"] == "grafana"
         assert sync_res.json()["synced_count"] == 1
         synced_monitor = sync_res.json()["monitors"][0]
-        assert synced_monitor["auto_investigate"] is False
-
-        pref_res = client.patch(
-            f"/api/monitors/{synced_monitor['id']}",
-            json={"auto_investigate": True},
-        )
-        assert pref_res.status_code == 200
-        assert pref_res.json()["monitor"]["auto_investigate"] is True
+        assert "auto_investigate" not in synced_monitor
 
         bad_wh = client.post(
             f"/api/webhooks/grafana/{project.id}",
@@ -231,13 +224,40 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
         wh_data = wh_res.json()
         assert wh_data["provider"] == "grafana"
         assert wh_data["created"] is True
-        assert wh_data["auto_investigated"] is True
+        assert wh_data["manual_action_required"] is True
         inc_id = wh_data["incident_id"]
-        inv_id = wh_data["investigation_id"]
+        assert wh_data["investigation_id"] is None
+
+        grafana_payload = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={
+                "receiver": "IncidentLens",
+                "status": "firing",
+                "alerts": [{
+                    "status": "firing",
+                    "labels": {"alertname": "ShopEasy checkout error rate elevated", "service": "checkout", "severity": "critical"},
+                    "annotations": {"summary": "Checkout failure rate exceeds 5%"},
+                    "startsAt": "2026-12-14T10:00:00Z",
+                }],
+                "commonLabels": {"service": "checkout"},
+            },
+            headers={"X-Webhook-Secret": "whsec-123"},
+        )
+        assert grafana_payload.status_code == 200
+        grafana_incident = client.get(f"/api/incidents/{grafana_payload.json()['incident_id']}").json()
+        assert grafana_incident["source"] == "checkout"
+        assert grafana_incident["monitor_name"] == "ShopEasy checkout error rate elevated"
+        assert "Checkout failure rate exceeds 5%" in grafana_incident["sample_lines"][0]
 
         inc_detail = client.get(f"/api/incidents/{inc_id}").json()
         assert inc_detail["status"] != "closed"
         assert len(inc_detail["alert_timeline"]) == 1
+        assert len(inc_detail["investigations"]) == 0
+
+        manual_inv = client.post(f"/api/incidents/{inc_id}/investigate", json={})
+        assert manual_inv.status_code == 200
+        inv_id = manual_inv.json()["investigation_id"]
+        inc_detail = client.get(f"/api/incidents/{inc_id}").json()
         assert len(inc_detail["investigations"]) == 1
 
         fb = client.post(

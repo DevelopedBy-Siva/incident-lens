@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import AppLayout from "./AppLayout";
-import { useMockStore } from "../data/MockStoreContext";
-import { CheckCircle2, ChevronLeft, ChevronRight } from "lucide-react";
+import { useAppData } from "../data/AppDataContext";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 
 const PAGE_SIZE = 5;
 
@@ -34,13 +34,9 @@ function formatRelative(inc) {
 }
 
 function IncidentsPage() {
-  const { incidents, integrations } = useMockStore();
+  const { incidents, loading, loadError } = useAppData();
   const [filterTab, setFilterTab] = useState("all");
   const [page, setPage] = useState(1);
-
-  const grafanaConnected = Boolean(
-    integrations.find((i) => i.key === "grafana_mcp")?.connected
-  );
 
   const stats = useMemo(() => {
     const open = incidents.filter((i) => i.status === "open").length;
@@ -83,17 +79,6 @@ function IncidentsPage() {
             <p className="text-sm text-google-muted mt-1">
               Monitor and investigate application incidents.
             </p>
-          </div>
-          <div className="flex items-center">
-            <div className="inline-flex items-center gap-1.5 text-xs font-medium">
-              <CheckCircle2
-                size={14}
-                className={grafanaConnected ? "text-emerald-400" : "text-neutral-500"}
-              />
-              <span className={grafanaConnected ? "text-emerald-400" : "text-google-muted"}>
-                {grafanaConnected ? "Grafana connected" : "Grafana disconnected"}
-              </span>
-            </div>
           </div>
         </div>
 
@@ -168,9 +153,17 @@ function IncidentsPage() {
 
         {/* Incident List */}
         <section className="space-y-3">
-          {filteredIncidents.length === 0 ? (
+          {loadError ? (
+            <div role="alert" className="rounded-2xl border border-red-500/30 bg-google-surface py-12 text-center text-sm text-red-300">
+              {loadError}
+            </div>
+          ) : loading ? (
+            <div role="status" className="rounded-2xl border border-google-border bg-google-surface py-12 text-center text-sm text-google-muted">
+              Loading incidents…
+            </div>
+          ) : filteredIncidents.length === 0 ? (
             <div className="rounded-2xl border border-google-border bg-google-surface py-12 text-center text-sm text-google-muted">
-              No incidents in this state.
+              No incidents have been recorded.
             </div>
           ) : (
             pageIncidents.map((inc) => {

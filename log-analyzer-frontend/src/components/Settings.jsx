@@ -1,10 +1,8 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import AppLayout from "./AppLayout";
-import {
-  GROQ_MODEL_OPTIONS,
-  LLM_PROVIDER_OPTIONS,
-} from "../data/mockData";
-import { useMockStore } from "../data/MockStoreContext";
+import { useAppData } from "../data/AppDataContext";
+import { logout } from "../services/api";
 import {
   Save,
   CheckCircle,
@@ -41,25 +39,36 @@ function SectionHeader({ title, description, open, onToggle }) {
 }
 
 function Settings() {
-  const { settings, policies, investigations, saveSettings } = useMockStore();
+  const navigate = useNavigate();
+  const { settings, policies, investigations, saveSettings, clearIncidentData, deleteProject, loadError } = useAppData();
   const [form, setForm] = useState({
-    project_name: settings.project_name || "ShopEasy",
-    user_email: settings.user_email || "",
-    llm_provider: settings.llm_provider || "groq",
-    llm_model: settings.llm_model || "openai/gpt-oss-120b",
-    llm_api_key: settings.llm_api_key || "",
+    user_email: "",
+    llm_provider: "groq",
+    llm_model: "",
+    llm_api_key: "",
     password: "",
   });
   const [openSections, setOpenSections] = useState({
-    notifications: true,
-    llm: true,
-    safety: true,
+    notifications: false,
+    llm: false,
+    safety: false,
     security: false,
     billing: false,
   });
   const [saved, setSaved] = useState(false);
   const [showLlmKey, setShowLlmKey] = useState(false);
   const [maintenanceMessage, setMaintenanceMessage] = useState("");
+  const [requestError, setRequestError] = useState("");
+
+  useEffect(() => {
+    setForm((current) => ({
+      ...current,
+      user_email: settings.user_email || "",
+      llm_provider: settings.llm_provider || "groq",
+      llm_model: settings.llm_model || "",
+      llm_api_key: "",
+    }));
+  }, [settings]);
 
   const monthlyUsage = useMemo(() => {
     const invList = Object.values(investigations || {});
@@ -79,17 +88,44 @@ function Settings() {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
-    saveSettings({
-      project_name: form.project_name,
-      user_email: form.user_email,
-      llm_provider: "groq",
-      llm_model: form.llm_model,
-      llm_api_key: form.llm_api_key,
-    });
-    setSaved(true);
-    setTimeout(() => setSaved(false), 3000);
+    setRequestError("");
+    try {
+      await saveSettings({
+        user_email: form.user_email,
+        llm_provider: form.llm_provider,
+        llm_model: form.llm_model,
+        llm_api_key: form.llm_api_key || undefined,
+        password: form.password || undefined,
+      });
+      setForm((current) => ({ ...current, password: "" }));
+      setSaved(true);
+      setTimeout(() => setSaved(false), 3000);
+    } catch (error) {
+      setRequestError(error.response?.data?.detail || "Could not save settings.");
+    }
+  };
+
+  const handleClearIncidents = async () => {
+    if (!window.confirm("Clear all incident and investigation data for this project?")) return;
+    try {
+      await clearIncidentData();
+      setMaintenanceMessage("Incident data cleared.");
+    } catch (error) {
+      setRequestError(error.response?.data?.detail || "Could not clear incident data.");
+    }
+  };
+
+  const handleDeleteProject = async () => {
+    if (!window.confirm(`Permanently delete project ${settings.name || "this project"} and its data?`)) return;
+    try {
+      await deleteProject();
+      logout();
+      navigate("/login", { replace: true });
+    } catch (error) {
+      setRequestError(error.response?.data?.detail || "Could not delete the project.");
+    }
   };
 
   return (
@@ -103,6 +139,12 @@ function Settings() {
             Project profile, notification email, safety policies, and security.
           </p>
         </div>
+
+        {(loadError || requestError) && (
+          <div role="alert" className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg text-red-300 text-sm">
+            {requestError || loadError}
+          </div>
+        )}
 
         {saved && (
           <div className="p-4 bg-emerald-500/10 border border-emerald-500/30 rounded-lg flex items-center">
@@ -122,16 +164,8 @@ function Settings() {
             {openSections.notifications && (
               <div className="pb-5 space-y-4">
                 <div>
-                  <label className="block text-xs text-google-muted mb-1">
-                    Project Name
-                  </label>
-                  <input
-                    type="text"
-                    name="project_name"
-                    value={form.project_name}
-                    onChange={handleChange}
-                    className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm"
-                  />
+                  <div className="text-xs text-google-muted mb-1">Project</div>
+                  <div className="text-sm text-google-text">{settings.name || "Loading…"}</div>
                 </div>
                 <div>
                   <label className="block text-xs text-google-muted mb-1">
@@ -173,11 +207,7 @@ function Settings() {
                       onChange={handleChange}
                       className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm"
                     >
-                      {LLM_PROVIDER_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
+                      <option value={settings.llm_provider || "groq"}>{settings.llm_provider || "groq"}</option>
                     </select>
                   </div>
                   <div>
@@ -187,19 +217,14 @@ function Settings() {
                     >
                       Model
                     </label>
-                    <select
+                    <input
                       id="llm-model"
+                      type="text"
                       name="llm_model"
                       value={form.llm_model}
                       onChange={handleChange}
                       className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm font-mono"
-                    >
-                      {GROQ_MODEL_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                 </div>
                 <div>
@@ -220,7 +245,7 @@ function Settings() {
                       name="llm_api_key"
                       value={form.llm_api_key}
                       onChange={handleChange}
-                      placeholder="gsk_..."
+                      placeholder={settings.llm_api_key_configured ? "Key is configured" : "Enter an API key"}
                       className="w-full pl-9 pr-9 py-2 bg-black text-white border border-google-border rounded-lg text-sm font-mono"
                     />
                     <button
@@ -330,7 +355,7 @@ function Settings() {
           <div className="space-y-3">
             <button
               type="button"
-              onClick={() => setMaintenanceMessage("Incident data cleared.")}
+              onClick={handleClearIncidents}
               className="w-full py-2.5 rounded-lg text-sm font-medium flex items-center justify-center gap-2 border border-red-500/40 text-red-400 hover:bg-red-500/10"
             >
               <Database size={15} />
@@ -338,7 +363,7 @@ function Settings() {
             </button>
             <button
               type="button"
-              onClick={() => setMaintenanceMessage("Project deletion requires confirmation.")}
+              onClick={handleDeleteProject}
               className="w-full py-2.5 rounded-lg border border-red-900/70 text-sm font-medium text-red-200 flex items-center justify-center gap-2 bg-red-950/70 hover:bg-red-900/70 transition-colors"
             >
               <Trash2 size={15} />

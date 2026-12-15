@@ -6,7 +6,6 @@ on:
     paths:
       - "log-analyzer/**"
       - "log-analyzer-frontend/**"
-      - "log-server/**"
       - "compose.prod.yaml"
       - ".github/workflows/deploy-log-analyzer.yml"
   pull_request:
@@ -14,7 +13,6 @@ on:
     paths:
       - "log-analyzer/**"
       - "log-analyzer-frontend/**"
-      - "log-server/**"
       - "compose.prod.yaml"
       - ".github/workflows/deploy-log-analyzer.yml"
   workflow_dispatch:
@@ -55,15 +53,8 @@ jobs:
 
       - name: Run backend tests (mocked LLMs)
         env:
-          DD_TRACE_ENABLED: "false"
           APP_ENV: "test"
         run: python -m pytest -v
-
-      - name: Run log-server tests
-        env:
-          DD_TRACE_ENABLED: "false"
-        working-directory: log-server
-        run: python -m pytest tests/test_scenarios.py -v
 
   frontend-ci:
     runs-on: ubuntu-latest
@@ -104,21 +95,13 @@ jobs:
       - name: Build backend Docker image
         run: docker build -t incident-lens-backend:${{ github.sha }} ./log-analyzer
 
-      - name: Build log-server Docker image
-        run: docker build -t incident-lens-log-server:${{ github.sha }} ./log-server
-
       - name: Verify evaluation references are excluded from Docker images
         run: |
           if docker run --rm --entrypoint /bin/sh incident-lens-backend:${{ github.sha }} -c "test -e /app/fixtures/evaluations || test -e /app/app/evaluation"; then
             echo "ERROR: evaluation files found inside backend Docker image"
             exit 1
           fi
-          if docker run --rm --entrypoint /bin/sh incident-lens-log-server:${{ github.sha }} -c "test -e /app/fixtures/evaluations || test -e /app/evaluations"; then
-            echo "ERROR: evaluation files found inside log-server Docker image"
-            exit 1
-          fi
           docker run --rm --entrypoint /bin/sh incident-lens-backend:${{ github.sha }} -c "test -f /app/fixtures/scenarios/ecom-inc-01.json"
-          docker run --rm --entrypoint /bin/sh incident-lens-log-server:${{ github.sha }} -c "test -f /app/fixtures/scenarios/ecom-inc-01.json"
 
   deploy:
     needs: [backend-ci, frontend-ci, docker-build]
@@ -152,7 +135,6 @@ jobs:
       MAX_SERVER_LLM_TOKENS_PER_DAY: ${{ vars.MAX_SERVER_LLM_TOKENS_PER_DAY || '500000' }}
       TRUST_PROXY_HEADERS: ${{ vars.TRUST_PROXY_HEADERS || 'true' }}
       TRUSTED_PROXY_IPS: ${{ vars.TRUSTED_PROXY_IPS || '127.0.0.1,::1' }}
-      ENABLE_LEGACY_DATADOG_POLLING: ${{ vars.ENABLE_LEGACY_DATADOG_POLLING || 'false' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -208,8 +190,6 @@ jobs:
             printf 'CORS_ORIGINS=%s\n' "$CORS_ORIGINS"
             printf 'RESET_DATA_ON_STARTUP=false\n'
             printf 'POLL_INTERVAL=30\n'
-            printf 'DATADOG_LOOKBACK_SECONDS=30\n'
-            printf 'DD_TRACE_ENABLED=0\n'
             printf 'LLM_PROVIDER=%s\n' "$LLM_PROVIDER"
             printf 'LLM_MODEL=%s\n' "$LLM_MODEL"
             printf 'LLM_TIMEOUT_SECONDS=%s\n' "$LLM_TIMEOUT_SECONDS"
@@ -229,8 +209,6 @@ jobs:
             printf 'MAX_SERVER_LLM_TOKENS_PER_DAY=%s\n' "$MAX_SERVER_LLM_TOKENS_PER_DAY"
             printf 'TRUST_PROXY_HEADERS=%s\n' "$TRUST_PROXY_HEADERS"
             printf 'TRUSTED_PROXY_IPS=%s\n' "$TRUSTED_PROXY_IPS"
-            printf 'ENABLE_LEGACY_DATADOG_POLLING=%s\n' "$ENABLE_LEGACY_DATADOG_POLLING"
-            printf 'LOG_SERVER_URL=http://log-server:5001\n'
           } > /tmp/.env.production
 
           chmod 600 /tmp/.env.production

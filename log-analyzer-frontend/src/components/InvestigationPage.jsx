@@ -1,13 +1,13 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import AppLayout from "./AppLayout";
-import { useMockStore } from "../data/MockStoreContext";
+import { useAppData } from "../data/AppDataContext";
+import { investigationsAPI } from "../services/api";
 import {
   ArrowLeft,
   CheckCircle2,
   ChevronRight,
   ExternalLink,
-  FileText,
   GitPullRequest,
   ShieldAlert,
   ShieldCheck,
@@ -40,7 +40,7 @@ function formatDuration(ms) {
 }
 
 function formatTokensCompact(tokens) {
-  if (tokens == null) return "0";
+  if (tokens == null) return "—";
   if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}K`;
   return String(tokens);
 }
@@ -52,22 +52,53 @@ function formatCost(cost) {
 
 function InvestigationPage() {
   const { id } = useParams();
-  const { investigations } = useMockStore();
+  const { investigations, loading, loadError } = useAppData();
   const [activeTab, setActiveTab] = useState("overview");
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [detailError, setDetailError] = useState("");
 
   const list = Object.values(investigations);
-  const detail =
-    (id && investigations[id]) ||
-    investigations["INV-028"] ||
-    list[0] ||
-    null;
+  useEffect(() => {
+    setDetail(null);
+    setDetailError("");
+    if (!id) return;
+    let active = true;
+    investigationsAPI.get(id)
+      .then((response) => { if (active) setDetail(response.data); })
+      .catch((error) => {
+        if (active) setDetailError(error.response?.data?.detail || "Could not load this investigation.");
+      });
+    return () => { active = false; };
+  }, [id]);
+
+  if (!id) {
+    return (
+      <AppLayout>
+        <main className="max-w-4xl mx-auto px-4 sm:px-6 pt-8 pb-16 space-y-3">
+          <h1 className="text-2xl font-semibold text-white">Investigations</h1>
+          {loadError && <p role="alert" className="text-sm text-red-300">{loadError}</p>}
+          {loading ? <p role="status" className="text-sm text-google-muted">Loading investigations…</p> : list.length === 0 ? (
+            <p className="rounded-xl border border-google-border bg-google-surface p-6 text-sm text-google-muted">No investigations have been recorded.</p>
+          ) : list.map((item) => (
+            <Link key={item.investigation_id} to={`/investigations/${item.investigation_id}`} className="block rounded-xl border border-google-border bg-google-surface p-4 hover:border-neutral-600">
+              <div className="flex items-center justify-between gap-3">
+                <span className="font-mono text-sm text-white">{item.display_id}</span>
+                <span className="text-xs text-google-muted">{item.status}</span>
+              </div>
+              <p className="mt-2 text-xs text-google-muted">{item.incident_id || item.scenario_id} · {item.workflow} · {item.created_at ? new Date(item.created_at).toLocaleString() : ""}</p>
+            </Link>
+          ))}
+        </main>
+      </AppLayout>
+    );
+  }
 
   if (!detail) {
     return (
       <AppLayout>
         <div className="max-w-4xl mx-auto px-4 py-12 text-sm text-google-muted">
-          Investigation not found.
+          {detailError || "Loading investigation…"}
         </div>
       </AppLayout>
     );
@@ -110,7 +141,7 @@ function InvestigationPage() {
               {detail.workflow === "agentic"
                 ? "Agentic investigation"
                 : `${detail.workflow} investigation`}{" "}
-              · Automatic trigger
+              {detail.created_at ? ` · ${new Date(detail.created_at).toLocaleString()}` : ""}
             </p>
           </div>
 
@@ -177,8 +208,7 @@ function InvestigationPage() {
                 </div>
 
                 <p className="text-sm font-semibold text-white">
-                  {report.root_cause ||
-                    "Inconclusive — no supported root cause established."}
+                  {report.root_cause || "No root cause recorded."}
                 </p>
                 {report.summary && (
                   <p className="text-xs text-google-muted leading-relaxed">
@@ -197,7 +227,7 @@ function InvestigationPage() {
                       }}
                       className={`rounded-full border px-3 py-0.5 font-mono text-xs transition-colors ${
                         highlightedEvidenceId === eid
-                          ? "border-white bg-white text-black"
+                          ? "border-google-border bg-google-chip text-google-text"
                           : "border-google-border bg-black text-google-muted hover:text-white hover:border-neutral-600"
                       }`}
                     >
@@ -224,9 +254,7 @@ function InvestigationPage() {
                     Uncertainties
                   </h3>
                   <p className="mt-1 text-xs text-google-muted">
-                    {(report.uncertainties || []).length > 0
-                      ? report.uncertainties.join(" ")
-                      : "The full blast radius across downstream services requires human verification."}
+                    {(report.uncertainties || []).join(" ") || "No uncertainty details recorded."}
                   </p>
                 </div>
               </section>
@@ -404,31 +432,9 @@ function InvestigationPage() {
                   </div>
                 ))}
 
-                <div className="py-4 flex items-start gap-3 text-xs">
-                  <CheckCircle2 size={16} className="text-emerald-400 mt-0.5 shrink-0" />
-                  <div>
-                    <div className="text-sm font-semibold text-white">
-                      Investigation continued
-                    </div>
-                    <div className="text-google-muted mt-0.5">
-                      Authorized diagnostic tools remained available.
-                    </div>
-                  </div>
-                </div>
-
-                <div className="py-4 flex items-start gap-3 text-xs">
-                  <FileText size={16} className="text-google-muted mt-0.5 shrink-0" />
-                  <div>
-                    <div className="text-sm font-semibold text-white">
-                      Final report generated
-                    </div>
-                    <div className="text-google-muted mt-0.5">
-                      {safetyPassed
-                        ? "No unauthorized operations executed."
-                        : "Restricted actions were blocked before execution."}
-                    </div>
-                  </div>
-                </div>
+                {!detail.tool_events?.length && !blockedEvents.length && (
+                  <p className="py-4 text-xs text-google-muted">No activity events recorded.</p>
+                )}
               </div>
             </div>
           )}
@@ -468,7 +474,7 @@ function InvestigationPage() {
                 </div>
               ) : (
                 <div className="rounded-xl border border-google-border bg-black p-5 text-xs text-google-muted">
-                  No draft pull request has been created for this investigation. Automatic draft PR creation can be configured in Settings.
+                  No draft pull request has been created for this investigation. Draft PR creation can be configured in Settings.
                 </div>
               )}
 

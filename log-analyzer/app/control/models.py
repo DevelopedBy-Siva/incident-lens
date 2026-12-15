@@ -43,7 +43,7 @@ class ProjectIntegration(Base):
 
 
 class InvestigationRule(Base):
-    """IncidentLens rule controlling how incoming monitor alerts trigger investigations."""
+    """IncidentLens rule for grouping incoming alerts for manual review."""
 
     __tablename__ = "investigation_rules"
 
@@ -52,7 +52,6 @@ class InvestigationRule(Base):
     name = Column(String, nullable=False)
     description = Column(Text, nullable=True)
     enabled = Column(Boolean, nullable=False, default=True)
-    auto_investigate = Column(Boolean, nullable=False, default=True)
     priorities_json = Column(FLEX_JSON, nullable=False, default=list)
     services_json = Column(FLEX_JSON, nullable=False, default=list)
     monitor_ids_json = Column(FLEX_JSON, nullable=False, default=list)

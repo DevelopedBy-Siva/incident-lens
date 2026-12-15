@@ -312,7 +312,7 @@ def run_incident_investigation_sync(
     *,
     project: Project,
     incident: Incident,
-    workflow: str = "auto",
+    workflow: str = "agentic",
     trigger_source: str = "manual",
 ) -> ScenarioInvestigation:
     """Create and execute an auditable investigation for a live incident without auto-resolving it."""
@@ -330,14 +330,14 @@ def run_incident_investigation_sync(
         integrations=integrations,
         allowed_services=[incident.source],
         strict_mcp_intersection=any(
-            row.integration_type == "grafana_mcp" and row.enabled for row in integrations
+            row.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+            and row.enabled
+            for row in integrations
         ),
     )
 
     llm_ready, llm_settings = _resolve_project_llm_settings(db, project)
     resolved_workflow = workflow
-    if workflow == "auto":
-        resolved_workflow = "agentic" if llm_ready else "deterministic"
     if resolved_workflow != "deterministic" and not llm_ready:
         resolved_workflow = "deterministic"
 

@@ -11,7 +11,7 @@ project model lifecycle without duplicating backend workflow logic.
   evaluation scores, and activation controls for READY artifacts.
 - **Training** — immutable dataset history, synchronous dataset builds, training
   job creation/execution, status progress, and produced artifacts.
-- **Settings** — Datadog API/application credentials and site, notification and
+- **Integrations** — Grafana MCP, Supabase MCP, GitHub MCP, notifications and
   security settings, plus a read-only view of the local AI runtime/storage
   configuration. There is no remote inference provider configuration.
 

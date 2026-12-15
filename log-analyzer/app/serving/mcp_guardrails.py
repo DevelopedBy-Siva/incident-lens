@@ -2,7 +2,7 @@
 
 Security principles enforced here:
 - MCP tool authorization is computed deterministically at execution time as the
-  intersection of: (1) IncidentLens supported tools, (2) tools exposed by the
+  intersection of: (1) IncidentLens supported tools, (2) tools returned by the
   connected MCP server, (3) tools authorized for the project, and (4) tools
   permitted for the active workflow ("investigation" vs "remediation").
 - Unverified MCP tool annotations (e.g., ``readOnlyHint``) are never trusted as
@@ -204,7 +204,7 @@ class ToolAuthorizationContext:
 
     project_id: str | None = None
     workflow: WorkflowScope = "investigation"
-    server_exposed_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    server_tool_names: Mapping[str, frozenset[str]] = field(default_factory=dict)
     project_authorized_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
     allowed_repositories: frozenset[str] = frozenset()
     allowed_grafana_sources: frozenset[str] = frozenset()
@@ -220,10 +220,10 @@ class ToolAuthorizationContext:
         workflow: WorkflowScope = "investigation",
         integrations: Sequence[Any] = (),
         allowed_services: Sequence[str] = (),
-        server_exposed_overrides: Mapping[str, Sequence[str]] | None = None,
+        server_tool_name_overrides: Mapping[str, Sequence[str]] | None = None,
         strict_mcp_intersection: bool = False,
     ) -> "ToolAuthorizationContext":
-        server_exposed: dict[str, frozenset[str]] = {}
+        server_tools: dict[str, frozenset[str]] = {}
         project_authorized: dict[str, frozenset[str]] = {}
         repos: set[str] = set()
         grafana_sources: set[str] = set()
@@ -252,9 +252,12 @@ class ToolAuthorizationContext:
                     t_name = str(entry.get("name") or "").strip()
                     if not t_name or t_name in PROHIBITED_TOOLS:
                         continue
-                    if entry.get("exposed", False):
+                    supported = INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
+                    if workflow == "remediation":
+                        supported = supported | REMEDIATION_TOOL_CATALOG.get(int_type, frozenset())
+                    if t_name in supported and t_name not in DISABLED_BY_DEFAULT_TOOLS:
                         auth_set.add(t_name)
-            else:
+            elif not strict_mcp_intersection:
                 defaults = INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
                 auth_set.update(t for t in defaults if t not in DISABLED_BY_DEFAULT_TOOLS)
                 if workflow == "remediation":
@@ -268,18 +271,20 @@ class ToolAuthorizationContext:
 
             project_authorized[int_type] = frozenset(auth_set - PROHIBITED_TOOLS)
 
-            if server_exposed_overrides and int_type in server_exposed_overrides:
-                server_exposed[int_type] = frozenset(server_exposed_overrides[int_type])
-            elif isinstance(cfg.get("server_exposed_tools"), list):
-                server_exposed[int_type] = frozenset(
-                    str(t).strip() for t in cfg["server_exposed_tools"] if str(t).strip()
+            if server_tool_name_overrides and int_type in server_tool_name_overrides:
+                server_tools[int_type] = frozenset(server_tool_name_overrides[int_type])
+            elif isinstance(cfg.get("server_tool_names"), list):
+                server_tools[int_type] = frozenset(
+                    str(t).strip() for t in cfg["server_tool_names"] if str(t).strip()
                 )
+            elif strict_mcp_intersection:
+                server_tools[int_type] = frozenset()
             else:
                 # Default to platform-supported non-prohibited catalog when server manifest is implicit
                 supported = set(INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset()))
                 if workflow == "remediation":
                     supported.update(REMEDIATION_TOOL_CATALOG.get(int_type, frozenset()))
-                server_exposed[int_type] = frozenset(supported)
+                server_tools[int_type] = frozenset(supported)
 
             if int_type == "github_mcp":
                 raw_repos = cfg.get("repositories") or []
@@ -309,7 +314,7 @@ class ToolAuthorizationContext:
         return cls(
             project_id=project_id,
             workflow=workflow,
-            server_exposed_tools=server_exposed,
+            server_tool_names=server_tools,
             project_authorized_tools=project_authorized,
             allowed_repositories=frozenset(repos),
             allowed_grafana_sources=frozenset(grafana_sources),
@@ -385,13 +390,13 @@ def authorize_tool_call(
                 reason=f"Tool {cleaned_name!r} has no authorized MCP provider.",
                 tool_name=cleaned_name,
             )
-        exposed = auth_context.server_exposed_tools.get(provider, frozenset())
+        server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
         authorized = auth_context.project_authorized_tools.get(provider, frozenset())
-        if cleaned_name not in exposed:
+        if cleaned_name not in server_tool_names:
             return AuthorizationDecision(
                 allowed=False,
                 event_type="tool_authorization_denied",
-                reason=f"Tool {cleaned_name!r} is not exposed by the connected {provider} MCP server.",
+                reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
                 tool_name=cleaned_name,
                 provider=provider,
             )
@@ -639,51 +644,40 @@ def emit_guardrail_event(
 
 def sanitize_mcp_tools_for_storage(
     integration_key: str,
-    tools: list[dict[str, Any]] | None,
-    default_tools: list[dict[str, Any]] | None,
-) -> list[dict[str, Any]] | None:
-    """Enforce platform restrictions when persisting MCP tool exposure toggles."""
-    if default_tools is None:
-        return None
-    if not tools:
-        return [dict(item) for item in default_tools]
+    discovered_tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Keep only the real server catalog and derive availability from platform policy."""
+    supported = set(INVESTIGATION_TOOL_CATALOG.get(integration_key, ()))
+    supported.update(REMEDIATION_TOOL_CATALOG.get(integration_key, ()))
 
+    catalog = discovered_tools or []
     sanitized: list[dict[str, Any]] = []
-    by_name = {str(t.get("name")): t for t in tools if isinstance(t, Mapping) and t.get("name")}
-    for default_item in default_tools:
-        name = default_item["name"]
-        incoming = by_name.get(name, {})
-        if name in PROHIBITED_TOOLS:
-            exposed = False
-        elif incoming and "exposed" in incoming:
-            exposed = bool(incoming["exposed"])
-        else:
-            exposed = bool(default_item.get("exposed", False))
-        sanitized.append(
-            {
-                "name": name,
-                "description": default_item.get("description", ""),
-                "exposed": exposed,
-                "platform_locked": name in PROHIBITED_TOOLS,
-                "disabled_by_default": name in DISABLED_BY_DEFAULT_TOOLS,
-            }
-        )
+    seen: set[str] = set()
+    for entry in catalog:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name or len(name) > 128 or name in seen:
+            continue
+        seen.add(name)
 
-    # Preserve any custom non-prohibited tool entries while clamping prohibited ones
-    known = {item["name"] for item in default_tools}
-    for name, entry in by_name.items():
-        if name in known:
-            continue
-        if name in PROHIBITED_TOOLS:
-            continue
-        sanitized.append(
-            {
-                "name": name,
-                "description": str(entry.get("description") or ""),
-                "exposed": bool(entry.get("exposed", False)),
-                "platform_locked": False,
-                "disabled_by_default": name in DISABLED_BY_DEFAULT_TOOLS,
-            }
-        )
-    _ = integration_key
+        prohibited = name in PROHIBITED_TOOLS
+        unsupported = name not in supported
+        disabled_by_default = name in DISABLED_BY_DEFAULT_TOOLS
+        locked = prohibited or unsupported
+        # Neither remote annotations nor project UI toggles grant access.
+        available = not locked and not disabled_by_default
+        description = str(entry.get("description") or "")[:2000]
+        item = {
+            "name": name,
+            "description": description,
+            "available": available,
+            "platform_locked": locked,
+            "disabled_by_default": disabled_by_default,
+        }
+        if prohibited:
+            item["lock_reason"] = "Blocked by platform safety policy."
+        elif unsupported:
+            item["lock_reason"] = "IncidentLens does not support executing this tool."
+        sanitized.append(item)
     return sanitized

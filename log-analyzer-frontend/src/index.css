@@ -7,8 +7,8 @@ body {
   font-family: Inter, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background: #000000;
-  color: #f5f5f7;
+  background: #1b1c1b;
+  color: #f0f1ee;
   min-width: 320px;
 }
 
@@ -31,7 +31,7 @@ select:not([multiple]) {
 }
 
 .box-bg-color {
-  background: #09090b;
+  background: #141514;
 }
 
 #root {
@@ -45,23 +45,21 @@ select:not([multiple]) {
 .app-canvas {
   position: relative;
   min-height: 100vh;
-  background: #000000;
+  background: #1b1c1b;
 }
 
 .soft-card {
-  border: 1px solid #26262b;
+  border: 1px solid #2b2c2a;
   border-radius: 14px;
-  background: #060608;
+  background: #141514;
 }
 
 .auth-shell {
-  background: #000000;
+  background: #1b1c1b;
 }
 
-.auth-card {
-  border: 1px solid #26262b;
-  border-radius: 20px;
-  background: #09090b;
+.bg-black {
+  background-color: #101110;
 }
 
 code {

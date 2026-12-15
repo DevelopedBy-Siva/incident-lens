@@ -89,7 +89,6 @@ class ScenarioInvestigation(Base):
     display_id = Column(String, nullable=True)
     scenario_id = Column(String, nullable=False, index=True)
     telemetry_source = Column(String, nullable=False, default="fixture_replay")
-    log_server_run_id = Column(String, nullable=True)
     workflow = Column(String, nullable=False, index=True)
     status = Column(String, nullable=False, default="queued", index=True)
     diagnosis_status = Column(String, nullable=True)

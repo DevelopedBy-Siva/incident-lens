@@ -1,7 +1,7 @@
 import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import ScenariosPage from "./ScenariosPage";
-import { investigationsAPI, logServerAPI, scenariosAPI } from "../services/api";
+import { investigationsAPI, scenariosAPI } from "../services/api";
 
 const mockNavigate = jest.fn();
 
@@ -31,11 +31,6 @@ jest.mock("../services/api", () => ({
   logout: jest.fn(),
   scenariosAPI: { list: jest.fn() },
   investigationsAPI: { list: jest.fn(), create: jest.fn() },
-  logServerAPI: {
-    status: jest.fn(),
-    startRun: jest.fn(),
-    resetRun: jest.fn(),
-  },
 }));
 
 describe("ScenariosPage integration states", () => {
@@ -62,20 +57,9 @@ describe("ScenariosPage integration states", () => {
       },
     });
     investigationsAPI.list.mockResolvedValue({ data: { investigations: [] } });
-    logServerAPI.status.mockResolvedValue({
-      data: { configured: true, reachable: true, scenarios_available: 32 },
-    });
   });
 
-  test("selects scenario, toggles log-server source, and launches investigation", async () => {
-    logServerAPI.startRun.mockResolvedValue({
-      data: {
-        run_id: "run-demo-01",
-        scenario_id: "ecom-inc-01",
-        released_records: 21,
-        total_records: 21,
-      },
-    });
+  test("launches a frozen fixture investigation without a live replay control", async () => {
     investigationsAPI.create.mockResolvedValue({
       data: { investigation_id: "inv-new-99" },
     });
@@ -84,21 +68,14 @@ describe("ScenariosPage integration states", () => {
     await waitFor(() => {
       expect(screen.getByText("Active Incident Queue (1)")).toBeInTheDocument();
     });
-    expect(screen.getByText("Stream Online")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /Telemetry Stream/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Stage Stream/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/Stream run-demo-01/)).toBeInTheDocument();
-    });
+    expect(screen.getByText(/Frozen telemetry fixtures/)).toBeInTheDocument();
+    expect(screen.queryByText(/Telemetry Stream/)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Run Investigation/i }));
     await waitFor(() => {
       expect(investigationsAPI.create).toHaveBeenCalledWith({
         scenario_id: "ecom-inc-01",
         workflow: "deterministic",
-        telemetry_source: "log_server",
-        log_server_run_id: "run-demo-01",
       });
     });
     expect(mockNavigate).toHaveBeenCalledWith("/investigations/inv-new-99");

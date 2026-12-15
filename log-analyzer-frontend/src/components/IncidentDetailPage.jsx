@@ -1,7 +1,8 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import AppLayout from "./AppLayout";
-import { useMockStore } from "../data/MockStoreContext";
+import { useAppData } from "../data/AppDataContext";
+import { incidentsAPI } from "../services/api";
 import {
   ArrowLeft,
   ArrowRight,
@@ -17,95 +18,6 @@ const SEVERITY_BADGE = {
   P4: { label: "Low", cls: "bg-neutral-800 text-neutral-300 border-neutral-700" },
 };
 
-const DEFAULT_SERIES = [
-  { label: "10:05", value: 1.5 },
-  { label: "10:10", value: 2.2 },
-  { label: "10:15", value: 6.8 },
-  { label: "10:20", value: 12.2 },
-  { label: "10:25", value: 14.2 },
-];
-
-function ErrorRateChart({ series }) {
-  const points = series && series.length >= 2 ? series : DEFAULT_SERIES;
-  const maxVal = Math.max(16, ...points.map((p) => Number(p.value || 0)));
-  const width = 640;
-  const height = 180;
-  const padLeft = 36;
-  const padRight = 16;
-  const padTop = 14;
-  const padBottom = 18;
-  const innerW = width - padLeft - padRight;
-  const innerH = height - padTop - padBottom;
-
-  const coords = points.map((pt, idx) => {
-    const x = padLeft + (idx / Math.max(1, points.length - 1)) * innerW;
-    const y = padTop + innerH - (Number(pt.value || 0) / maxVal) * innerH;
-    return { x, y, label: pt.label, value: pt.value };
-  });
-
-  const polyline = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
-  const gridTicks = [4, 8, 12, 16];
-
-  return (
-    <div className="space-y-2">
-      <div className="text-xs font-medium text-white">Error rate</div>
-      <div className="w-full overflow-hidden">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="w-full h-44"
-          role="img"
-          aria-label="Incident error rate chart"
-        >
-          {gridTicks.map((tick) => {
-            const y = padTop + innerH - (tick / maxVal) * innerH;
-            return (
-              <g key={tick}>
-                <line
-                  x1={padLeft}
-                  y1={y}
-                  x2={width - padRight}
-                  y2={y}
-                  stroke="#26262b"
-                  strokeDasharray="3 4"
-                  strokeWidth="1"
-                />
-                <text
-                  x={padLeft - 8}
-                  y={y + 3}
-                  textAnchor="end"
-                  fill="#8e8e93"
-                  fontSize="10"
-                >
-                  {tick}%
-                </text>
-              </g>
-            );
-          })}
-          <polyline
-            fill="none"
-            stroke="#3b82f6"
-            strokeWidth="2"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            points={polyline}
-          />
-          {coords.map((c, idx) => (
-            <circle
-              key={idx}
-              cx={c.x}
-              cy={c.y}
-              r="3.2"
-              fill="#3b82f6"
-              stroke="#1d4ed8"
-              strokeWidth="1"
-            />
-          ))}
-        </svg>
-      </div>
-    </div>
-  );
-}
-
 function formatDuration(ms) {
   if (!ms) return "—";
   return `${Math.round(ms / 1000)} seconds`;
@@ -114,21 +26,26 @@ function formatDuration(ms) {
 function IncidentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const {
-    incidents,
-    investigations,
-    updateIncidentStatus,
-    triggerInvestigation,
-  } = useMockStore();
+  const { updateIncidentStatus, triggerInvestigation, loading, loadError } = useAppData();
+  const [incident, setIncident] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  const incident =
-    incidents.find((item) => item.id === id) || incidents[0] || null;
+  useEffect(() => {
+    let active = true;
+    incidentsAPI.get(id)
+      .then((response) => { if (active) setIncident(response.data); })
+      .catch((requestError) => {
+        if (active) setError(requestError.response?.data?.detail || "Could not load this incident.");
+      });
+    return () => { active = false; };
+  }, [id]);
 
   if (!incident) {
     return (
       <AppLayout>
         <div className="max-w-4xl mx-auto px-4 py-12 text-sm text-google-muted">
-          Incident not found.
+          {error || loadError || (loading ? "Loading incident…" : "Incident not found.")}
         </div>
       </AppLayout>
     );
@@ -136,21 +53,8 @@ function IncidentDetailPage() {
 
   const sev = SEVERITY_BADGE[incident.priority] || SEVERITY_BADGE.P3;
   const linkedPrs = incident.linked_prs || [];
-  const incidentInvestigations = (incident.investigation_ids || [])
-    .map((invId) => investigations[invId])
-    .filter(Boolean);
-
-  const timelineItems =
-    incident.incident_timeline && incident.incident_timeline.length > 0
-      ? incident.incident_timeline
-      : (incident.alert_timeline || []).map((evt, idx) => ({
-          step: idx + 1,
-          title: evt.message || evt.monitor_name,
-          time: new Date(evt.triggered_at).toLocaleTimeString([], {
-            hour: "numeric",
-            minute: "2-digit",
-          }),
-        }));
+  const incidentInvestigations = incident.investigations || [];
+  const timelineItems = incident.alert_timeline || [];
 
   const firstDetectedLabel = incident.first_seen
     ? new Date(incident.first_seen).toLocaleTimeString([], {
@@ -161,10 +65,25 @@ function IncidentDetailPage() {
 
   const isResolved = ["resolved", "closed"].includes(incident.status);
 
-  const handleTrigger = () => {
-    const invId = triggerInvestigation(incident.id);
-    if (invId) {
-      navigate(`/investigations/${invId}`);
+  const changeStatus = async (status) => {
+    try {
+      await updateIncidentStatus(incident.id, status);
+      setIncident((value) => ({ ...value, status }));
+    } catch (requestError) {
+      setError(requestError.response?.data?.detail || "Could not update incident status.");
+    }
+  };
+
+  const handleTrigger = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const invId = await triggerInvestigation(incident.id);
+      if (invId) navigate(`/investigations/${invId}`);
+    } catch (requestError) {
+      setError(requestError.response?.data?.detail || "Could not start the investigation.");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -208,7 +127,7 @@ function IncidentDetailPage() {
             <div>
               <div className="text-google-muted">Detected by</div>
               <div className="text-sm font-medium text-white mt-0.5">
-                {incident.provider || "Grafana"}
+                {incident.monitor_name || incident.source}
               </div>
             </div>
             <div>
@@ -220,36 +139,32 @@ function IncidentDetailPage() {
             <div>
               <div className="text-google-muted">Alert condition</div>
               <div className="text-sm font-medium text-white mt-0.5">
-                {incident.detection_rule || "Threshold exceeded"}
+                {incident.detection_rule || "Not provided by the alert source"}
               </div>
             </div>
             <div>
-              <div className="text-google-muted">Current error rate</div>
-              <div className="text-sm font-medium text-white mt-0.5">
-                {incident.current_error_rate || "14.2%"}
-              </div>
+              <div className="text-google-muted">Occurrences</div>
+              <div className="text-sm font-medium text-white mt-0.5">{incident.count}</div>
             </div>
           </div>
 
-          {/* Error Rate Line Chart */}
-          <ErrorRateChart series={incident.error_rate_series} />
-
           {/* Numbered Incident Timeline */}
           <div className="space-y-3 pt-2">
+            {timelineItems.length === 0 && <p className="text-xs text-google-muted">No alert timeline recorded.</p>}
             {timelineItems.map((item, idx) => (
               <div key={idx} className="flex gap-3 text-xs">
                 <div className="flex flex-col items-center">
                   <span className="text-google-muted font-mono w-4 text-center">
-                    {item.step}
+                    {idx + 1}
                   </span>
                   {idx < timelineItems.length - 1 && (
                     <div className="w-px flex-1 bg-google-border my-1" />
                   )}
                 </div>
                 <div className="pb-2">
-                  <div className="text-sm text-white">{item.title}</div>
+                  <div className="text-sm text-white">{item.message || item.monitor_name || item.alert_state}</div>
                   <div className="text-[11px] text-google-muted mt-0.5">
-                    {item.time}
+                    {item.triggered_at ? new Date(item.triggered_at).toLocaleString() : ""}
                   </div>
                 </div>
               </div>
@@ -265,10 +180,11 @@ function IncidentDetailPage() {
               <button
                 type="button"
                 onClick={handleTrigger}
+                disabled={busy}
                 className="inline-flex items-center gap-1 text-xs font-medium text-google-muted hover:text-white transition-colors"
               >
                 <Plus size={13} />
-                <span>Reinvestigate</span>
+                <span>{busy ? "Starting…" : "Investigate"}</span>
               </button>
             </div>
 
@@ -279,8 +195,6 @@ function IncidentDetailPage() {
             ) : (
               <div className="space-y-3">
                 {incidentInvestigations.map((inv) => {
-                  const evCount = (inv.report?.supporting_evidence_ids || inv.evidence || []).length;
-                  const toolCalls = inv.metrics?.tool_calls ?? (inv.tool_events || []).length;
                   return (
                     <div
                       key={inv.investigation_id}
@@ -288,7 +202,7 @@ function IncidentDetailPage() {
                     >
                       <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="text-google-muted font-mono">
-                          {inv.display_id} · {inv.workflow === "agentic" ? "Automatic" : inv.workflow}
+                          {inv.display_id} · {inv.workflow}
                         </span>
                         <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400 capitalize">
                           {inv.status}
@@ -296,17 +210,16 @@ function IncidentDetailPage() {
                       </div>
 
                       <div className="text-sm font-semibold text-white">
-                        {inv.report?.root_cause || inv.report?.summary}
+                        {inv.root_cause || inv.summary || "Investigation report not available yet."}
                       </div>
 
                       <div className="text-xs text-google-muted">
-                        {evCount} supporting evidence records · {toolCalls} tool calls
+                        {inv.diagnosis_status || "Diagnosis pending"}
                       </div>
 
                       <div className="pt-1 flex items-center justify-between gap-2 text-xs">
                         <span className="text-google-muted">
-                          {formatDuration(inv.metrics?.latency_ms)} · $
-                          {Number(inv.metrics?.estimated_cost_usd || 0).toFixed(3)}
+                          {formatDuration(inv.latency_ms)}
                         </span>
                         <Link
                           to={`/investigations/${inv.investigation_id}`}
@@ -355,19 +268,20 @@ function IncidentDetailPage() {
           ))}
 
           {/* Resolve / Close / Reopen Actions */}
+          {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
           <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
             {!isResolved ? (
               <>
                 <button
                   type="button"
-                  onClick={() => updateIncidentStatus(incident.id, "resolved")}
+                  onClick={() => changeStatus("resolved")}
                   className="flex-1 rounded-xl border border-google-border bg-black py-2.5 px-4 text-sm font-medium text-white hover:bg-google-hover transition-colors"
                 >
                   Mark incident resolved
                 </button>
                 <button
                   type="button"
-                  onClick={() => updateIncidentStatus(incident.id, "closed")}
+                  onClick={() => changeStatus("closed")}
                   className="rounded-xl border border-google-border bg-black py-2.5 px-5 text-sm font-medium text-google-muted hover:text-white hover:bg-google-hover transition-colors"
                 >
                   Close
@@ -376,7 +290,7 @@ function IncidentDetailPage() {
             ) : (
               <button
                 type="button"
-                onClick={() => updateIncidentStatus(incident.id, "open")}
+                onClick={() => changeStatus("open")}
                 className="flex-1 rounded-xl border border-google-border bg-black py-2.5 px-4 text-sm font-medium text-white hover:bg-google-hover transition-colors"
               >
                 Reopen incident

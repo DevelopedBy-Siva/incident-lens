@@ -54,7 +54,6 @@ class AlertMonitor(Base):
     service = Column(String, nullable=True, index=True)
     tags_json = Column(FLEX_JSON, nullable=False, default=list)
     group_states_json = Column(FLEX_JSON, nullable=False, default=dict)
-    auto_investigate = Column(Boolean, nullable=False, default=False)
     message = Column(Text, nullable=True)
     last_synced_at = Column(DateTime, nullable=False, default=datetime.utcnow)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)

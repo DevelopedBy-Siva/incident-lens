@@ -1,0 +1,13 @@
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: IncidentLens
+    receivers:
+      - uid: incidentlens-webhook
+        type: webhook
+        settings:
+          url: ${INCIDENTLENS_WEBHOOK_URL}
+          httpMethod: POST
+          username: ""
+          password: ""
+        disableResolveMessage: false

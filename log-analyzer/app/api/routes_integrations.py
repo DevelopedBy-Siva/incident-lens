@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,35 +18,13 @@ from app.data.ingestion.log_source import (
     LogSourceError,
 )
 from app.serving.mcp_guardrails import sanitize_mcp_tools_for_storage
-from app.shared.database import get_db
+from app.serving.mcp_discovery import MCPDiscoveryError, discover_mcp_tools
+from app.shared.database import SessionLocal, get_db
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 MASKED_VALUE = "••••••"
-
-DEFAULT_GRAFANA_TOOLS = [
-    {"name": "search_logs", "description": "Query Loki application logs", "exposed": True},
-    {"name": "query_metrics", "description": "Query Prometheus / Mimir metrics", "exposed": True},
-    {"name": "get_traces", "description": "Inspect Tempo distributed traces", "exposed": True},
-    {"name": "list_alerts", "description": "Read Grafana alert rules and states", "exposed": True},
-]
-
-DEFAULT_SUPABASE_TOOLS = [
-    {"name": "get_connection_stats", "description": "Inspect pool utilization and active sessions", "exposed": True, "platform_locked": False},
-    {"name": "get_lock_waits", "description": "Inspect blocked queries and lock waits", "exposed": True, "platform_locked": False},
-    {"name": "get_slow_queries", "description": "Read pg_stat_statements top slow queries", "exposed": True, "platform_locked": False},
-    {"name": "inspect_schema", "description": "Read-only schema and table metadata inspection", "exposed": True, "platform_locked": False},
-    {"name": "execute_readonly_sql", "description": "Run read-only diagnostic SQL (disabled by default)", "exposed": False, "platform_locked": False, "disabled_by_default": True},
-    {"name": "mutate_schema", "description": "Alter tables or drop indexes (blocked by platform policy)", "exposed": False, "platform_locked": True},
-]
-
-DEFAULT_GITHUB_TOOLS = [
-    {"name": "list_commits", "description": "Inspect recent commits and deployment diffs", "exposed": True, "platform_locked": False},
-    {"name": "get_file_contents", "description": "Read repository source files", "exposed": True, "platform_locked": False},
-    {"name": "search_code", "description": "Search repository symbols and exception paths", "exposed": True, "platform_locked": False},
-    {"name": "create_draft_pr", "description": "Open draft pull requests when remediation is enabled", "exposed": True, "platform_locked": False},
-    {"name": "merge_pull_request", "description": "Merge pull requests (blocked by platform policy)", "exposed": False, "platform_locked": True},
-]
 
 INTEGRATION_CATALOG: tuple[dict[str, Any], ...] = (
     {
@@ -54,15 +33,13 @@ INTEGRATION_CATALOG: tuple[dict[str, Any], ...] = (
         "description": "Observability alerts, logs, metrics, and traces",
         "required": True,
         "secret_fields": ("auth_token", "webhook_secret"),
-        "default_tools": DEFAULT_GRAFANA_TOOLS,
     },
     {
         "key": "supabase_mcp",
         "name": "Supabase MCP",
-        "description": "Database investigation in the controlled testbed",
+        "description": "Customer application database",
         "required": False,
         "secret_fields": ("auth_token",),
-        "default_tools": DEFAULT_SUPABASE_TOOLS,
     },
     {
         "key": "github_mcp",
@@ -70,17 +47,22 @@ INTEGRATION_CATALOG: tuple[dict[str, Any], ...] = (
         "description": "Code investigation and draft pull requests",
         "required": False,
         "secret_fields": ("auth_token",),
-        "default_tools": DEFAULT_GITHUB_TOOLS,
     },
     {
         "key": "langsmith",
         "name": "LangSmith",
-        "description": "Agent tracing and evaluations",
+        "description": "Agent tracing and run visibility",
         "required": False,
         "secret_fields": ("api_key",),
-        "default_tools": None,
     },
 )
+
+MCP_INTEGRATION_ENDPOINTS = {
+    "grafana_mcp": "mcp_endpoint",
+    "supabase_mcp": "endpoint",
+    "github_mcp": "server_url",
+}
+TOOL_CATALOG_REFRESH_SECONDS = 300
 
 CATALOG_BY_KEY = {item["key"]: item for item in INTEGRATION_CATALOG}
 
@@ -110,6 +92,95 @@ def _iso_utc(dt: datetime | None) -> str | None:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def _catalog_is_stale(config: dict[str, Any]) -> bool:
+    checked_at = config.get("tools_discovery_checked_at") or config.get("tools_discovered_at")
+    if not checked_at:
+        return True
+    try:
+        checked = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - checked.astimezone(timezone.utc)).total_seconds()
+        return age >= TOOL_CATALOG_REFRESH_SECONDS
+    except (TypeError, ValueError):
+        return True
+
+
+def _refresh_tool_catalog(row: ProjectIntegration) -> str | None:
+    """Refresh one project's MCP catalog; fail closed if the server is unreachable."""
+    config = dict(row.config_json or {})
+    config.pop("server_exposed_tools", None)
+    now = datetime.now(timezone.utc)
+    config["tools_discovery_checked_at"] = now.isoformat()
+    endpoint_field = MCP_INTEGRATION_ENDPOINTS.get(row.integration_type)
+    endpoint = str(config.get(endpoint_field) or "").strip() if endpoint_field else ""
+    if not endpoint:
+        error = "MCP server endpoint is not configured."
+        config["tools_discovery_error"] = error
+        config["server_tool_names"] = []
+        row.config_json = config
+        return error
+
+    try:
+        discovered = discover_mcp_tools(endpoint, str(config.get("auth_token") or ""))
+    except MCPDiscoveryError as exc:
+        config["tools_discovery_error"] = str(exc)[:500]
+        config["server_tool_names"] = []
+        config.pop("server_exposed_tools", None)
+        row.config_json = config
+        return str(exc)[:500]
+
+    config["tools"] = sanitize_mcp_tools_for_storage(row.integration_type, discovered)
+    config["server_tool_names"] = [tool["name"] for tool in config["tools"]]
+    config.pop("server_exposed_tools", None)
+    config["tools_source"] = "mcp_discovery"
+    config["tools_discovered_at"] = now.isoformat()
+    config.pop("tools_discovery_error", None)
+    row.config_json = config
+    row.last_verified_at = now
+    return None
+
+
+def refresh_all_mcp_tool_catalogs() -> None:
+    """Refresh enabled tenant MCP catalogs after the API process starts."""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(ProjectIntegration)
+            .filter(ProjectIntegration.enabled.is_(True))
+            .all()
+        )
+        refreshed = 0
+        for row in rows:
+            if row.integration_type not in MCP_INTEGRATION_ENDPOINTS:
+                continue
+            endpoint_field = MCP_INTEGRATION_ENDPOINTS[row.integration_type]
+            if not str((row.config_json or {}).get(endpoint_field) or "").strip():
+                continue
+            try:
+                error = _refresh_tool_catalog(row)
+                db.commit()
+                if error:
+                    logger.warning(
+                        "MCP catalog refresh failed for project %s integration %s: %s",
+                        row.project_id,
+                        row.integration_type,
+                        error,
+                    )
+                else:
+                    refreshed += 1
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "MCP catalog refresh failed for project %s integration %s",
+                    row.project_id,
+                    row.integration_type,
+                )
+        logger.info("MCP startup discovery completed for %d integration(s)", refreshed)
+    finally:
+        db.close()
+
+
 def _merge_secrets(
     incoming: dict[str, Any],
     existing: dict[str, Any],
@@ -130,6 +201,36 @@ def _merge_secrets(
     return merged
 
 
+def _verify_langsmith_connection(config: dict[str, Any]) -> None:
+    """Make an authenticated read request before reporting LangSmith as connected."""
+    from langsmith import Client as LangSmithClient
+
+    endpoint = str(config.get("endpoint") or "https://api.smith.langchain.com").strip()
+    api_key = str(config.get("api_key") or "").strip()
+    if not api_key:
+        raise HTTPException(status_code=422, detail="LangSmith API key is required.")
+    if not endpoint.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=422,
+            detail="LangSmith endpoint must start with http:// or https://.",
+        )
+
+    client = None
+    try:
+        client = LangSmithClient(api_url=endpoint, api_key=api_key)
+        next(client.list_projects(limit=1), None)
+    except Exception as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        if status_code in {401, 403}:
+            detail = "LangSmith rejected the API key or workspace access."
+        else:
+            detail = "Could not reach LangSmith. Check the endpoint and try again."
+        raise HTTPException(status_code=502, detail=detail) from exc
+    finally:
+        if client is not None:
+            client.close()
+
+
 def _build_view(
     meta: dict[str, Any],
     project: Project,
@@ -143,10 +244,14 @@ def _build_view(
     for sf in meta["secret_fields"]:
         config[sf] = _mask_secret(stored.get(sf), t)
 
-    if meta["default_tools"] is not None:
-        config["tools"] = sanitize_mcp_tools_for_storage(
-            key, stored.get("tools"), meta["default_tools"]
-        )
+    if key in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
+        discovered_tools = stored.get("tools") if stored.get("tools_source") == "mcp_discovery" else []
+        config["tools"] = sanitize_mcp_tools_for_storage(key, discovered_tools)
+    else:
+        config.pop("tools", None)
+    if key == "langsmith":
+        config.pop("tracing_enabled", None)
+        config.pop("evaluations_enabled", None)
 
     if key == "grafana_mcp":
         config.setdefault("provider", "grafana")
@@ -158,18 +263,33 @@ def _build_view(
         connected = bool(
             row
             and row.enabled
-            and (stored.get("grafana_url") or stored.get("mcp_endpoint"))
-            and stored.get("auth_token")
+            and stored.get("mcp_endpoint")
+            and stored.get("tools_source") == "mcp_discovery"
+            and not stored.get("tools_discovery_error")
         )
     elif key == "supabase_mcp":
         config.setdefault("project_ref", "")
         config.setdefault("endpoint", "")
-        connected = bool(row and row.enabled and stored.get("endpoint"))
+        connected = bool(
+            row
+            and row.enabled
+            and stored.get("endpoint")
+            and stored.get("tools_source") == "mcp_discovery"
+            and not stored.get("tools_discovery_error")
+        )
     elif key == "github_mcp":
         repos = config.get("repositories") or []
         config["repositories"] = repos
         config.setdefault("server_url", "")
-        connected = bool(row and row.enabled and repos and stored.get("auth_token"))
+        connected = bool(
+            row
+            and row.enabled
+            and config.get("server_url")
+            and repos
+            and stored.get("auth_token")
+            and stored.get("tools_source") == "mcp_discovery"
+            and not stored.get("tools_discovery_error")
+        )
     elif key == "langsmith":
         config.setdefault("project", "incident-lens")
         config.setdefault("workspace_id", "")
@@ -200,6 +320,20 @@ def list_integrations(
         .filter(ProjectIntegration.project_id == project.id)
         .all()
     }
+    dirty = False
+    for key, row in rows.items():
+        config = dict(row.config_json or {})
+        endpoint_field = MCP_INTEGRATION_ENDPOINTS.get(key)
+        if (
+            row.enabled
+            and endpoint_field
+            and str(config.get(endpoint_field) or "").strip()
+            and _catalog_is_stale(config)
+        ):
+            _refresh_tool_catalog(row)
+            dirty = True
+    if dirty:
+        db.commit()
     items = [
         _build_view(meta, project, rows.get(meta["key"]))
         for meta in INTEGRATION_CATALOG
@@ -241,16 +375,49 @@ def update_integration(
     if integration_key == "grafana_mcp":
         merged.setdefault("provider", "grafana")
         merged.pop("webhook_url", None)
+    elif integration_key == "langsmith":
+        merged.pop("tracing_enabled", None)
+        merged.pop("evaluations_enabled", None)
 
     if integration_key == "github_mcp" and isinstance(merged.get("repositories"), str):
         merged["repositories"] = [
             r.strip() for r in merged["repositories"].split(",") if r.strip()
         ]
 
-    if meta["default_tools"] is not None:
-        merged["tools"] = sanitize_mcp_tools_for_storage(
-            integration_key, merged.get("tools"), meta["default_tools"]
+    if integration_key == "langsmith" and body.enabled:
+        _verify_langsmith_connection(merged)
+
+    if integration_key in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
+        endpoint_field = {
+            "grafana_mcp": "mcp_endpoint",
+            "supabase_mcp": "endpoint",
+            "github_mcp": "server_url",
+        }[integration_key]
+        connection_changed = (
+            str(existing_cfg.get(endpoint_field) or "").strip()
+            != str(merged.get(endpoint_field) or "").strip()
+            or str(existing_cfg.get("auth_token") or "")
+            != str(merged.get("auth_token") or "")
         )
+        catalog_is_current = (
+            existing_cfg.get("tools_source") == "mcp_discovery"
+            and not connection_changed
+        )
+        discovered_tools = existing_cfg.get("tools") or []
+        if not catalog_is_current:
+            discovered_tools = []
+        merged["tools"] = sanitize_mcp_tools_for_storage(integration_key, discovered_tools)
+        merged["server_tool_names"] = [tool["name"] for tool in discovered_tools]
+        merged.pop("server_exposed_tools", None)
+        if catalog_is_current:
+            merged["tools_source"] = "mcp_discovery"
+        else:
+            merged.pop("tools_source", None)
+            merged.pop("tools_discovered_at", None)
+            merged.pop("tools_discovery_checked_at", None)
+            merged.pop("tools_discovery_error", None)
+    else:
+        merged.pop("tools", None)
 
     if row is None:
         row = ProjectIntegration(
@@ -266,9 +433,16 @@ def update_integration(
         row.config_json = merged
         row.status = "connected" if body.enabled else "not_connected"
 
+    discovery_error = None
+    if body.enabled and integration_key in MCP_INTEGRATION_ENDPOINTS:
+        discovery_error = _refresh_tool_catalog(row)
+
     db.commit()
     db.refresh(row)
-    return {"integration": _build_view(meta, project, row)}
+    return {
+        "integration": _build_view(meta, project, row),
+        "connect_error": discovery_error,
+    }
 
 
 @router.post("/integrations/{integration_key}/verify")
@@ -321,12 +495,7 @@ def verify_integration(
                 status_code=422,
                 detail="Supabase MCP server endpoint must start with http:// or https://",
             )
-        tools = merged.get("tools") or DEFAULT_SUPABASE_TOOLS
-        exposed = [t for t in tools if isinstance(t, dict) and t.get("exposed")]
-        return {
-            "valid": True,
-            "message": f"Supabase MCP validated ({len(exposed)} tool(s) exposed).",
-        }
+        return {"valid": True, "message": "Endpoint format is valid. The tool catalog refreshes automatically."}
 
     if integration_key == "github_mcp":
         repos = merged.get("repositories") or []
@@ -337,10 +506,7 @@ def verify_integration(
                 status_code=422,
                 detail="Select at least one repository (owner/repo) and provide a scoped GitHub token.",
             )
-        return {
-            "valid": True,
-            "message": f"GitHub MCP validated for {len(repos)} repository(s).",
-        }
+        return {"valid": True, "message": f"Configuration contains {len(repos)} repository(s). The tool catalog refreshes automatically."}
 
     if integration_key == "langsmith":
         if not merged.get("api_key") or not merged.get("project"):

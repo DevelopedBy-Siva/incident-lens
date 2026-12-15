@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Search } from "lucide-react";
+import { logout } from "../services/api";
 
 const NAV_ITEMS = [
   { to: "/incidents", label: "Incidents" },
@@ -19,18 +20,11 @@ const useRouterNavigate =
 function AppLayout({ children }) {
   const location = useRouterLocation();
   const navigate = useRouterNavigate();
-  const [loggedOut, setLoggedOut] = useState(false);
   const pathname = location?.pathname || "/incidents";
 
   const handleLogout = () => {
-    try {
-      localStorage.removeItem("token");
-      localStorage.removeItem("project");
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-    setLoggedOut(true);
-    navigate("/incidents");
+    logout();
+    navigate("/login", { replace: true });
   };
 
   const isRouteActive = (to) => {
@@ -45,31 +39,21 @@ function AppLayout({ children }) {
   };
 
   return (
-    <div className="min-h-screen bg-black text-google-text flex flex-col">
+    <div className="min-h-screen bg-google-bg text-google-text flex flex-col">
       {/* Top Header Bar */}
-      <header className="sticky top-0 z-40 border-b border-google-border bg-black/95 backdrop-blur-md">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#1b1c1b]/65 shadow-[0_8px_24px_rgba(0,0,0,0.18)] backdrop-blur-xl">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
           <NavLink to="/incidents" className="flex items-center gap-2.5">
-            <Search size={18} className="text-white" strokeWidth={2} />
-            <span className="text-base font-semibold tracking-tight text-white">
-              IncidentLens
+            <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-google-border bg-google-surface shadow-sm">
+              <Search size={20} className="text-google-green" strokeWidth={1.7} />
+            </span>
+            <span className="text-lg font-medium tracking-[-0.045em] text-white">
+              Incident<span className="text-google-muted">Lens</span>
             </span>
           </NavLink>
-
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="text-xs font-medium text-google-muted hover:text-white transition-colors"
-          >
-            {loggedOut ? "Logged out" : "Log out"}
-          </button>
-        </div>
-
-        {/* Clean 3-option Navigation Bar */}
-        <div className="border-t border-google-border">
           <nav
             aria-label="Primary navigation"
-            className="max-w-5xl mx-auto px-4 sm:px-6 h-11 flex items-center gap-6"
+            className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-3 overflow-x-auto sm:gap-5"
           >
             {NAV_ITEMS.map(({ to, label }) => {
               const active = isRouteActive(to);
@@ -87,12 +71,19 @@ function AppLayout({ children }) {
                 </NavLink>
               );
             })}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="shrink-0 border-l border-white/10 pl-5 text-sm font-medium text-google-muted transition-colors hover:text-white"
+            >
+              Log out
+            </button>
           </nav>
         </div>
       </header>
 
       {/* Main Content */}
-      <div className="flex-1 min-w-0 bg-black">{children}</div>
+      <div className="flex-1 min-w-0 bg-google-bg">{children}</div>
     </div>
   );
 }

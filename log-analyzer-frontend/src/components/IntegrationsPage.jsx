@@ -1,7 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import AppLayout from "./AppLayout";
-import { useMockStore } from "../data/MockStoreContext";
-import { OBSERVABILITY_PROVIDER_OPTIONS } from "../data/mockData";
+import { useAppData } from "../data/AppDataContext";
 import {
   Activity,
   CheckCircle2,
@@ -10,9 +9,8 @@ import {
   Eye,
   EyeOff,
   GitBranch,
-  KeyRound,
+  Loader2,
   Plug,
-  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
@@ -23,6 +21,11 @@ const INTEGRATION_ICONS = {
   github_mcp: GitBranch,
   langsmith: Sparkles,
 };
+
+function integrationDescription(item) {
+  if (item?.key === "supabase_mcp") return "Customer application database";
+  return item?.description || "";
+}
 
 const INPUT_CLASS =
   "w-full rounded-lg border border-google-border bg-black px-3 py-2 text-sm text-white placeholder:text-google-muted focus:border-neutral-500 focus:outline-none";
@@ -57,6 +60,20 @@ function SecretField({ label, value, onChange, placeholder }) {
 
 function buildDraftConfig(item) {
   const cloned = JSON.parse(JSON.stringify(item?.config || {}));
+  // MCP catalogs and discovery state are server-managed and never belong in the form.
+  for (const field of [
+    "tools",
+    "tools_source",
+    "tools_discovered_at",
+    "tools_discovery_checked_at",
+    "tools_discovery_error",
+    "server_tool_names",
+    "server_exposed_tools",
+    "tracing_enabled",
+    "evaluations_enabled",
+  ]) {
+    delete cloned[field];
+  }
   if (item?.key === "github_mcp" && Array.isArray(cloned.repositories)) {
     cloned.repositories_text = cloned.repositories.join(", ");
   }
@@ -64,11 +81,32 @@ function buildDraftConfig(item) {
 }
 
 function IntegrationsPage() {
-  const { integrations, saveIntegration, disconnectIntegration } = useMockStore();
+  const { integrations, saveIntegration, disconnectIntegration, refreshIntegrations, loading, loadError } = useAppData();
   const [activeKey, setActiveKey] = useState(null);
   const [draftConfig, setDraftConfig] = useState({});
-  const [verifyMessage, setVerifyMessage] = useState("");
+  const [connectionMessage, setConnectionMessage] = useState("");
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [refreshError, setRefreshError] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const [connectionSuccess, setConnectionSuccess] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const loadIntegrations = async () => {
+      try {
+        await refreshIntegrations();
+        if (active) setRefreshError("");
+      } catch (error) {
+        if (active) setRefreshError(error.response?.data?.detail || "Could not refresh integrations.");
+      }
+    };
+    loadIntegrations();
+    const timer = window.setInterval(loadIntegrations, 300_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [refreshIntegrations]);
 
   const activeIntegration =
     integrations.find((item) => item.key === activeKey) || null;
@@ -76,47 +114,26 @@ function IntegrationsPage() {
   const openModal = (item) => {
     setActiveKey(item.key);
     setDraftConfig(buildDraftConfig(item));
-    setVerifyMessage("");
+    setConnectionMessage("");
     setCopiedWebhook(false);
+    setConnecting(false);
+    setConnectionSuccess(false);
   };
 
   const closeModal = () => {
+    if (connecting || connectionSuccess) return;
     setActiveKey(null);
-    setVerifyMessage("");
+    setConnectionMessage("");
   };
 
   const updateField = (field, value) => {
     setDraftConfig((prev) => ({ ...prev, [field]: value }));
-    setVerifyMessage("");
+    setConnectionMessage("");
   };
 
-  const toggleMcpToolExposure = (toolName) => {
-    setDraftConfig((prev) => ({
-      ...prev,
-      tools: (prev.tools || []).map((t) =>
-        t.name === toolName && !t.platform_locked ? { ...t, exposed: !t.exposed } : t
-      ),
-    }));
-    setVerifyMessage("");
-  };
-
-  const handleVerify = () => {
-    if (!activeIntegration) return;
-    if (activeIntegration.key === "langsmith") {
-      setVerifyMessage(
-        `LangSmith project '${draftConfig.project || "incident-lens"}' verified.`
-      );
-      return;
-    }
-    const exposedCount = (draftConfig.tools || []).filter((t) => t.exposed).length;
-    setVerifyMessage(
-      `${activeIntegration.name} verified (${exposedCount} tool${exposedCount === 1 ? "" : "s"} exposed).`
-    );
-  };
-
-  const handleSave = (e) => {
+  const handleSave = async (e) => {
     e.preventDefault();
-    if (!activeIntegration) return;
+    if (!activeIntegration || connecting || connectionSuccess) return;
     const finalConfig = { ...draftConfig };
     if (activeIntegration.key === "github_mcp") {
       finalConfig.repositories = (finalConfig.repositories_text || "")
@@ -125,17 +142,40 @@ function IntegrationsPage() {
         .filter(Boolean);
       delete finalConfig.repositories_text;
     }
-    saveIntegration(activeIntegration.key, {
-      connected: true,
-      config: finalConfig,
-    });
-    closeModal();
+    setConnecting(true);
+    setConnectionMessage("");
+    try {
+      const savedIntegration = await saveIntegration(activeIntegration.key, {
+        connected: true,
+        config: finalConfig,
+      });
+      const connectError =
+        savedIntegration?.connect_error ||
+        savedIntegration?.config?.tools_discovery_error;
+      if (connectError || !savedIntegration?.connected) {
+        setConnectionMessage(
+          connectError || "The server did not confirm a connection.",
+        );
+        return;
+      }
+      setConnectionSuccess(true);
+      window.setTimeout(() => {
+        setActiveKey(null);
+        setConnectionMessage("");
+        setConnectionSuccess(false);
+      }, 1000);
+    } catch (requestError) {
+      setConnectionMessage(requestError.response?.data?.detail || "Could not connect this integration.");
+    } finally {
+      setConnecting(false);
+    }
   };
 
   const handleDisconnect = () => {
     if (!activeIntegration) return;
-    disconnectIntegration(activeIntegration.key);
-    closeModal();
+    disconnectIntegration(activeIntegration.key).then(closeModal).catch((requestError) => {
+      setConnectionMessage(requestError.response?.data?.detail || "Could not disconnect this integration.");
+    });
   };
 
   const copyWebhookUrl = () => {
@@ -145,9 +185,6 @@ function IntegrationsPage() {
     setCopiedWebhook(true);
     setTimeout(() => setCopiedWebhook(false), 2000);
   };
-
-  const isMcpIntegration = (key) =>
-    ["grafana_mcp", "supabase_mcp", "github_mcp"].includes(key);
 
   const renderFields = (key) => {
     if (key === "grafana_mcp") {
@@ -166,11 +203,7 @@ function IntegrationsPage() {
               onChange={(e) => updateField("provider", e.target.value)}
               className={INPUT_CLASS}
             >
-              {OBSERVABILITY_PROVIDER_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
+              <option value="grafana">Grafana</option>
             </select>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -220,7 +253,7 @@ function IntegrationsPage() {
                 type="text"
                 value={draftConfig.service_filter || ""}
                 onChange={(e) => updateField("service_filter", e.target.value)}
-                placeholder="checkout-service"
+                placeholder=""
                 className={`${INPUT_CLASS} font-mono`}
               />
             </div>
@@ -265,7 +298,7 @@ function IntegrationsPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-google-muted mb-1">
-                Supabase URL
+                Customer Supabase URL
               </label>
               <input
                 type="text"
@@ -277,7 +310,7 @@ function IntegrationsPage() {
             </div>
             <div>
               <label className="block text-xs font-medium text-google-muted mb-1">
-                Project Ref
+                Customer Project Ref
               </label>
               <input
                 type="text"
@@ -344,9 +377,9 @@ function IntegrationsPage() {
               </label>
               <input
                 type="text"
-                value={draftConfig.base_branch || "main"}
+              value={draftConfig.base_branch || ""}
                 onChange={(e) => updateField("base_branch", e.target.value)}
-                placeholder="main"
+              placeholder=""
                 className={`${INPUT_CLASS} font-mono`}
               />
             </div>
@@ -373,7 +406,7 @@ function IntegrationsPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-google-muted mb-1">
-                Tracing &amp; Evaluation Project
+                Tracing Project
               </label>
               <input
                 type="text"
@@ -406,28 +439,6 @@ function IntegrationsPage() {
               onChange={(e) => updateField("endpoint", e.target.value)}
               className={`${INPUT_CLASS} font-mono`}
             />
-          </div>
-          <div className="flex flex-wrap gap-4 pt-1">
-            <label className="inline-flex items-center gap-2 text-xs text-google-text cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(draftConfig.tracing_enabled)}
-                onChange={(e) => updateField("tracing_enabled", e.target.checked)}
-                className="h-4 w-4 rounded border-google-border"
-              />
-              <span>Enable Agent Tracing</span>
-            </label>
-            <label className="inline-flex items-center gap-2 text-xs text-google-text cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(draftConfig.evaluations_enabled)}
-                onChange={(e) =>
-                  updateField("evaluations_enabled", e.target.checked)
-                }
-                className="h-4 w-4 rounded border-google-border"
-              />
-              <span>Enable Evaluation Datasets</span>
-            </label>
           </div>
         </>
       );
@@ -470,14 +481,15 @@ function IntegrationsPage() {
           </p>
         </div>
 
+        {(loadError || refreshError) && <p role="alert" className="text-sm text-red-300">{refreshError || loadError}</p>}
+        {loading && integrations.length === 0 && <p role="status" className="text-sm text-google-muted">Loading integrations…</p>}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {integrations.map((item) => {
             const Icon = INTEGRATION_ICONS[item.key] || Plug;
-            const tools = item.config?.tools;
-            const exposedCount = Array.isArray(tools)
-              ? tools.filter((t) => t.exposed).length
-              : null;
-
+            const discoveredTools = Array.isArray(item.config?.tools)
+              ? item.config.tools
+              : [];
             return (
               <button
                 key={item.key}
@@ -499,11 +511,14 @@ function IntegrationsPage() {
                       </span>
                     </div>
                     <p className="text-xs text-google-muted mt-1">
-                      {item.description}
+                      {integrationDescription(item)}
                     </p>
-                    {exposedCount !== null && (
-                      <p className="text-[11px] font-mono text-google-muted mt-2">
-                        {exposedCount}/{tools.length} tools exposed
+                    {item.connected && discoveredTools.length > 0 && (
+                      <p className="mt-3 text-xs leading-relaxed text-google-muted">
+                        <span className="font-medium text-google-text">Tools: </span>
+                        <span className="font-mono">
+                          {discoveredTools.map((tool) => tool.name).join(", ")}
+                        </span>
                       </p>
                     )}
                   </div>
@@ -525,7 +540,7 @@ function IntegrationsPage() {
                     {item.connected ? "Connected" : "Not connected"}
                   </span>
                   <span className="text-xs font-medium text-white">
-                    Configure
+                    {item.connected ? "Configure" : "Connect"}
                   </span>
                 </div>
               </button>
@@ -552,7 +567,7 @@ function IntegrationsPage() {
                   {activeIntegration.name}
                 </h2>
                 <p className="text-xs text-google-muted">
-                  {activeIntegration.description}
+                  {integrationDescription(activeIntegration)}
                 </p>
               </div>
               <button
@@ -572,77 +587,19 @@ function IntegrationsPage() {
             >
               {renderFields(activeIntegration.key)}
 
-              {isMcpIntegration(activeIntegration.key) &&
-                Array.isArray(draftConfig.tools) && (
-                  <div className="space-y-2">
-                    <div className="text-xs font-medium text-white">
-                      Exposed MCP Tools
-                    </div>
-                    <div className="space-y-2 rounded-xl border border-google-border bg-black p-3">
-                      {draftConfig.tools.map((tool) => (
-                        <div
-                          key={tool.name}
-                          className="flex items-center justify-between gap-3 rounded-lg bg-google-surface border border-google-border px-3 py-2"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-mono text-xs font-semibold text-white">
-                              {tool.name}
-                            </div>
-                            <div className="text-[11px] text-google-muted">
-                              {tool.description}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(tool.platform_locked)}
-                            onClick={() => toggleMcpToolExposure(tool.name)}
-                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium shrink-0 ${
-                              tool.platform_locked
-                                ? "border-red-500/30 bg-red-500/15 text-red-400 cursor-not-allowed opacity-85"
-                                : tool.exposed
-                                ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-400"
-                                : "border-google-border bg-google-chip text-google-muted"
-                            }`}
-                          >
-                            {tool.platform_locked ? (
-                              <>
-                                <KeyRound size={11} />
-                                <span>Blocked</span>
-                              </>
-                            ) : (
-                              <>
-                                {tool.exposed ? <Eye size={11} /> : <EyeOff size={11} />}
-                                <span>{tool.exposed ? "Exposed" : "Hidden"}</span>
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-              {verifyMessage && (
-                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400 flex items-center gap-2">
-                  <CheckCircle2 size={14} />
-                  <span>{verifyMessage}</span>
+              {connectionMessage && (
+                <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300 flex items-center gap-2">
+                  <span>{connectionMessage}</span>
                 </div>
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-google-border">
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleVerify}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-google-border px-3 py-2 text-xs font-medium text-white hover:bg-google-hover"
-                  >
-                    <ShieldCheck size={14} />
-                    <span>Verify</span>
-                  </button>
                   {activeIntegration.connected && !activeIntegration.required && (
                     <button
                       type="button"
                       onClick={handleDisconnect}
+                      disabled={connecting || connectionSuccess}
                       className="rounded-lg border border-red-500/40 px-3 py-2 text-xs font-medium text-red-400 hover:bg-red-500/10"
                     >
                       Disconnect
@@ -653,16 +610,24 @@ function IntegrationsPage() {
                   <button
                     type="button"
                     onClick={closeModal}
+                    disabled={connecting || connectionSuccess}
                     className="rounded-lg border border-google-border px-3 py-2 text-xs font-medium text-google-muted hover:bg-google-hover hover:text-white"
                   >
                     Cancel
                   </button>
+                  {connectionSuccess && (
+                    <span role="status" className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-300">
+                      <CheckCircle2 size={14} />
+                      Connected successfully
+                    </span>
+                  )}
                   <button
                     type="submit"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-medium text-black hover:bg-neutral-200"
+                    disabled={connecting || connectionSuccess}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-google-border bg-google-chip px-4 py-2 text-xs font-medium text-google-text hover:bg-google-hover"
                   >
-                    <KeyRound size={13} />
-                    <span>Save</span>
+                    {connecting ? <Loader2 size={14} className="animate-spin" /> : <Plug size={14} />}
+                    <span>{connecting ? "Connecting…" : "Connect"}</span>
                   </button>
                 </div>
               </div>

@@ -1,8 +1,8 @@
 import React, { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { authAPI } from "../services/api";
+import { authAPI, notifyAuthenticated } from "../services/api";
 import { AlertCircle } from "lucide-react";
-import { Activity } from "lucide-react";
+import Brand from "./Brand";
 
 function Login() {
   const navigate = useNavigate();
@@ -30,6 +30,7 @@ function Login() {
 
       localStorage.setItem("token", access_token);
       localStorage.setItem("project", JSON.stringify(project));
+      notifyAuthenticated();
 
       navigate("/dashboard");
     } catch (err) {
@@ -43,14 +44,14 @@ function Login() {
   };
 
   return (
-    <div className="auth-shell min-h-screen flex flex-col items-center justify-center p-4 relative">
-      <div className="flex items-center mb-8">
-        <Activity className="text-google-text mr-2" size={30} strokeWidth={2.4} />
-        <span className="text-xl font-semibold tracking-tight text-google-text">IncidentLens</span>
-      </div>
-      <div className="auth-card w-full max-w-md p-8">
-        <div className="text-center mb-8">
-          <h1 className="text-4xl font-semibold tracking-[-0.04em] text-google-text mb-2">
+    <div className="auth-shell min-h-screen flex items-center justify-center p-6 relative">
+      <Brand
+        to="/login"
+        className="absolute left-6 top-6 sm:left-8 sm:top-8"
+      />
+      <div className="w-full max-w-sm">
+        <div className="text-center mb-7">
+          <h1 className="text-2xl font-semibold tracking-[-0.025em] text-google-text mb-2">
             Login
           </h1>
           <p className="text-sm text-google-muted">
@@ -59,7 +60,7 @@ function Login() {
         </div>
 
         {error && (
-          <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg flex items-start">
+          <div className="mb-6 p-4 bg-red-950/40 border border-google-red/30 rounded-lg flex items-start">
             <AlertCircle
               className="text-google-red mr-3 flex-shrink-0"
               size={20}
@@ -78,7 +79,7 @@ function Login() {
               name="name"
               value={formData.name}
               onChange={handleChange}
-              className="text-sm w-full px-4 py-3 bg-white text-google-text border border-google-border rounded-lg focus:ring-2 focus:ring-google-blue focus:border-google-blue placeholder:text-google-muted"
+            className="text-sm w-full px-4 py-2.5 bg-transparent text-google-text border border-google-border rounded-lg focus:ring-2 focus:ring-google-green focus:border-google-green placeholder:text-google-muted"
               placeholder="my-awesome-project"
               required
             />
@@ -93,7 +94,7 @@ function Login() {
               name="password"
               value={formData.password}
               onChange={handleChange}
-              className="w-full px-4 py-3 bg-white text-google-text border border-google-border rounded-lg focus:ring-2 focus:ring-google-blue focus:border-google-blue placeholder:text-google-muted"
+            className="w-full px-4 py-2.5 bg-transparent text-google-text border border-google-border rounded-lg focus:ring-2 focus:ring-google-green focus:border-google-green placeholder:text-google-muted"
               placeholder="••••••••"
               required
               autoComplete="new-password"
@@ -103,10 +104,10 @@ function Login() {
           <button
             type="submit"
             disabled={loading}
-            className={`w-full py-3 rounded-lg text-sm font-medium transition-colors ${
+            className={`w-full py-2.5 rounded-lg text-sm font-medium transition-colors ${
               loading
                 ? "bg-google-border text-google-muted cursor-not-allowed"
-                : "bg-google-blue text-white hover:bg-google-blue-dark"
+                : "bg-[#2f7759] text-white hover:bg-[#398465]"
             }`}
           >
             {loading ? "Logging in..." : "Login"}
@@ -117,7 +118,7 @@ function Login() {
           Don't have a project?{" "}
           <Link
             to="/register"
-            className="text-google-blue hover:text-google-muted font-medium"
+            className="text-google-green hover:text-[#58c28f] font-medium"
           >
             Create one here
           </Link>

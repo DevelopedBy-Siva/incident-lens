@@ -3,78 +3,9 @@ import requests
 from typing import Tuple
 
 
-def validate_log_source_url(url: str) -> Tuple[bool, str]:
-    """
-    Validate log source URL by:
-    1. Checking format
-    2. Actually calling the URL to verify it's a valid log server
-    3. Checking for expected response
-
-    Returns (is_valid, error_message)
-    """
-    if not url:
-        return False, "Log source URL is required"
-
-    url_pattern = re.compile(
-        r"^https?://"  # http:// or https://
-        r"(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+[A-Z]{2,6}\.?|"  # domain...
-        r"localhost|"  # localhost...
-        r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})"  # ...or ip
-        r"(?::\d+)?"  # optional port
-        r"(?:/?|[/?]\S+)?$",
-        re.IGNORECASE,
-    )
-
-    if not url_pattern.match(url):
-        return False, "Invalid URL format. Must start with http:// or https://"
-
-    url = url.rstrip("/")
-
-    try:
-        response = requests.get(url, timeout=5)
-
-        if response.status_code == 200:
-            try:
-                data = response.json()
-
-                if isinstance(data, dict) and "service" in data:
-                    service_name = data.get("service", "").lower()
-
-                    if "log" in service_name or data.get("status") == "running":
-                        return (
-                            True,
-                            f"Connected to log server: {data.get('service', 'Unknown')}",
-                        )
-                    else:
-                        return (
-                            False,
-                            f"URL responds but doesn't appear to be a log server (service: {service_name})",
-                        )
-                else:
-                    return (
-                        False,
-                        "URL responds but doesn't return expected log server format",
-                    )
-
-            except ValueError:
-                return False, "URL responds but doesn't return valid JSON"
-        else:
-            return False, f"Log server returned status code {response.status_code}"
-
-    except requests.exceptions.ConnectionError:
-        return False, "Cannot connect to the log source URL. Is the server running?"
-
-    except requests.exceptions.Timeout:
-        return False, "Connection to log source URL timed out"
-
-    except requests.exceptions.RequestException as e:
-        return False, f"Error connecting to log source: {str(e)}"
-
-
 def validate_url(url: str) -> Tuple[bool, str]:
     """
-    Simple URL format validation (used for non-log URLs if needed).
-    For log source URLs, use validate_log_source_url instead.
+    Validate an HTTP(S) endpoint URL format.
     """
     if not url:
         return False, "URL is required"

@@ -26,7 +26,7 @@ class IncidentStatusUpdate(BaseModel):
 
 
 class ManualIncidentInvestigateRequest(BaseModel):
-    workflow: Literal["auto", "deterministic", "single_call_llm", "agentic"] = "auto"
+    workflow: Literal["deterministic", "single_call_llm", "agentic"] = "agentic"
 
 
 @router.delete("/incidents")

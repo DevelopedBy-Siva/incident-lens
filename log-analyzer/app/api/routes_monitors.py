@@ -22,11 +22,7 @@ from app.data.ingestion.log_source import (
     LogSourceError,
 )
 from app.data.models import AlertMonitor, Incident, IncidentAlertEvent
-from app.serving.live_incident_runner import (
-    DailyProjectInvestigationLimitError,
-    ensure_default_safety_policies,
-    run_incident_investigation_sync,
-)
+from app.serving.live_incident_runner import ensure_default_safety_policies
 from app.shared.database import get_db
 
 router = APIRouter()
@@ -35,10 +31,6 @@ router = APIRouter()
 class SyncMonitorsRequest(BaseModel):
     folder_uid: Optional[str] = None
     create_incidents_for_alerting: bool = True
-
-
-class MonitorPreferencePayload(BaseModel):
-    auto_investigate: bool
 
 
 class AlertWebhookPayload(BaseModel):
@@ -61,6 +53,11 @@ class AlertWebhookPayload(BaseModel):
     body: Optional[str] = None
     message: Optional[str] = None
     triggered_at: Optional[str] = None
+    receiver: Optional[str] = None
+    alerts: list[dict[str, Any]] = Field(default_factory=list)
+    commonLabels: dict[str, Any] = Field(default_factory=dict)
+    commonAnnotations: dict[str, Any] = Field(default_factory=dict)
+    groupLabels: dict[str, Any] = Field(default_factory=dict)
 
 
 def _iso_utc(dt: datetime | None) -> str | None:
@@ -84,7 +81,6 @@ def _serialize_monitor(row: AlertMonitor) -> dict[str, Any]:
         "service": row.service or "application",
         "tags": list(row.tags_json or []),
         "group_states": dict(row.group_states_json or {}),
-        "auto_investigate": bool(row.auto_investigate),
         "message": row.message,
         "last_synced_at": _iso_utc(row.last_synced_at),
     }
@@ -187,7 +183,7 @@ def _ingest_monitor_alert(
                 "incident_id": None,
                 "created": False,
                 "alert_state": alert_state,
-                "auto_investigated": False,
+                "manual_action_required": True,
                 "investigation_id": None,
             }
         incident = Incident(
@@ -239,39 +235,12 @@ def _ingest_monitor_alert(
     db.commit()
     db.refresh(incident)
 
-    auto_investigated = False
-    investigation_id = None
-
-    if alert_state in {"Alert", "Warn"}:
-        mon = (
-            db.query(AlertMonitor)
-            .filter(
-                AlertMonitor.project_id == project.id,
-                AlertMonitor.external_monitor_id == str(monitor_id),
-            )
-            .first()
-        )
-        if mon and mon.auto_investigate:
-            try:
-                inv = run_incident_investigation_sync(
-                    db,
-                    project=project,
-                    incident=incident,
-                    workflow="auto",
-                    trigger_source=f"monitor:{mon.name}",
-                )
-                auto_investigated = True
-                investigation_id = inv.id
-            except DailyProjectInvestigationLimitError:
-                auto_investigated = False
-                investigation_id = None
-
     return {
         "incident_id": incident.id,
         "created": created,
         "alert_state": alert_state,
-        "auto_investigated": auto_investigated,
-        "investigation_id": investigation_id,
+        "manual_action_required": True,
+        "investigation_id": None,
     }
 
 
@@ -406,30 +375,6 @@ def sync_monitors(
     }
 
 
-@router.patch("/monitors/{monitor_id}")
-def update_monitor_preference(
-    monitor_id: str,
-    body: MonitorPreferencePayload,
-    project: Project = Depends(get_current_project),
-    db: Session = Depends(get_db),
-):
-    """Toggle per-monitor auto-investigation preference."""
-    mon = (
-        db.query(AlertMonitor)
-        .filter(
-            AlertMonitor.id == monitor_id,
-            AlertMonitor.project_id == project.id,
-        )
-        .first()
-    )
-    if not mon:
-        raise HTTPException(status_code=404, detail="Monitor not found")
-    mon.auto_investigate = body.auto_investigate
-    db.commit()
-    db.refresh(mon)
-    return {"monitor": _serialize_monitor(mon)}
-
-
 @router.post("/webhooks/grafana/{project_id}")
 @router.post("/webhooks/alerts/{project_id}")
 def receive_alert_webhook(
@@ -453,27 +398,26 @@ def receive_alert_webhook(
         if not presented or not hmac.compare_digest(str(configured_secret), presented):
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
 
-    tags = _parse_tags(payload.tags, payload.labels)
-    monitor_id = str(payload.monitor_id or payload.ruleUid or payload.id or "manual-alert")
-    monitor_name = payload.monitor_name or payload.title or f"Alert {monitor_id}"
+    alert = payload.alerts[0] if payload.alerts else {}
+    labels = {**payload.commonLabels, **(alert.get("labels") or {}), **payload.labels}
+    annotations = {**payload.commonAnnotations, **(alert.get("annotations") or {})}
+    tags = _parse_tags(payload.tags, labels)
+    monitor_id = str(payload.monitor_id or payload.ruleUid or payload.id or labels.get("alertname") or "manual-alert")
+    monitor_name = payload.monitor_name or payload.title or labels.get("alertname") or payload.receiver or f"Alert {monitor_id}"
     alert_state = _normalize_alert_state(
-        payload.alert_transition or payload.alert_state or payload.state or payload.status
+        payload.alert_transition or payload.alert_state or payload.state or payload.status or alert.get("status")
     )
-    raw_pri = payload.priority or payload.labels.get("priority") or payload.labels.get("severity") or _tag_value(tags, "priority")
+    raw_pri = payload.priority or labels.get("priority") or labels.get("severity") or _tag_value(tags, "priority")
     priority = normalize_priority(raw_pri)
-    service = (
-        payload.service
-        or payload.labels.get("service")
-        or _tag_value(tags, "service")
-        or (integration.config_json or {}).get("service") if integration else None
-        or "application"
-    )
-    message = payload.message or payload.body or f"[{alert_state}] {monitor_name}"
+    integration_service = (integration.config_json or {}).get("service") if integration else None
+    service = payload.service or labels.get("service") or _tag_value(tags, "service") or integration_service or "application"
+    message = payload.message or payload.body or annotations.get("summary") or annotations.get("description") or f"[{alert_state}] {monitor_name}"
     triggered_at = datetime.utcnow()
-    if payload.triggered_at:
+    triggered_at_value = payload.triggered_at or alert.get("startsAt") or alert.get("endsAt")
+    if triggered_at_value:
         try:
             triggered_at = datetime.fromisoformat(
-                payload.triggered_at.replace("Z", "+00:00")
+                triggered_at_value.replace("Z", "+00:00")
             ).replace(tzinfo=None)
         except ValueError:
             triggered_at = datetime.utcnow()
@@ -487,7 +431,7 @@ def receive_alert_webhook(
         alert_state=alert_state,
         priority=priority,
         service=str(service),
-        environment=payload.environment or payload.labels.get("env") or _tag_value(tags, "env") or "prod",
+        environment=payload.environment or labels.get("env") or _tag_value(tags, "env") or "prod",
         detection_rule=payload.detection_rule or payload.query,
         message=message,
         tags=tags,

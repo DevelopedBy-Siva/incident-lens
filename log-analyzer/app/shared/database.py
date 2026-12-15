@@ -7,6 +7,8 @@ from sqlalchemy.orm import sessionmaker
 
 load_dotenv()
 
+# This connection is reserved for IncidentLens operational data. Customer
+# application databases are accessed separately through per-project MCP tools.
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql://log_user:password@localhost:5432/log_analyzer"
 )

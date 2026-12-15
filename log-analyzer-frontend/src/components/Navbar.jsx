@@ -1,6 +1,7 @@
 import React from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { isAuthenticated, logout } from "../services/api";
+import Brand from "./Brand";
 import {
   BarChart3,
   Cpu,
@@ -9,7 +10,6 @@ import {
   LogIn,
   LogOut,
   Plug,
-  Search,
   Settings,
   ArrowUpRight,
 } from "lucide-react";
@@ -36,14 +36,7 @@ function Navbar() {
       <div className="max-w-[96rem] mx-auto px-4 sm:px-6 lg:px-8">
         <div className="grid grid-cols-[auto_1fr_auto] items-center h-20 gap-4">
           <div className="flex items-center gap-2.5">
-            <NavLink to="/scenarios" className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-full bg-google-text text-white">
-                <Search size={18} strokeWidth={2.4} />
-              </div>
-              <span className="hidden md:inline text-sm font-semibold tracking-tight text-google-text">
-                IncidentLens
-              </span>
-            </NavLink>
+            <Brand to="/scenarios" hideTextBelowMd />
           </div>
 
           <div className="justify-self-center flex items-center gap-2 sm:gap-6">

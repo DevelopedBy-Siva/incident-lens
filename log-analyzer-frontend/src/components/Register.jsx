@@ -1,20 +1,45 @@
 import React, { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { authAPI } from "../services/api";
-import { AlertCircle, Activity, ArrowRight } from "lucide-react";
+import { authAPI, notifyAuthenticated } from "../services/api";
+import { AlertCircle, ArrowRight } from "lucide-react";
+import Brand from "./Brand";
+
+function validateField(name, value) {
+  if (name === "name") {
+    if (value.length < 3 || value.length > 50) {
+      return "Project name must be between 3 and 50 characters.";
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(value)) {
+      return "Use only letters, numbers, hyphens, or underscores.";
+    }
+  }
+  if (name === "password" && value.length < 8) {
+    return "Password must be at least 8 characters.";
+  }
+  return "";
+}
 
 function Register() {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [formData, setFormData] = useState({ name: "", password: "" });
+  const [touched, setTouched] = useState({});
 
   const handleChange = (e) => {
     setFormData((prev) => ({ ...prev, [e.target.name]: e.target.value }));
   };
 
+  const handleBlur = (e) => {
+    setTouched((prev) => ({ ...prev, [e.target.name]: true }));
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    setTouched({ name: true, password: true });
+    if (validateField("name", formData.name) || validateField("password", formData.password)) {
+      return;
+    }
     setError("");
     setLoading(true);
     try {
@@ -22,6 +47,7 @@ function Register() {
       const { access_token, project } = response.data;
       localStorage.setItem("token", access_token);
       localStorage.setItem("project", JSON.stringify(project));
+      notifyAuthenticated();
       navigate("/integrations"); // send straight to Integrations to connect tools
     } catch (err) {
       const detail = err.response?.data?.detail;
@@ -38,17 +64,15 @@ function Register() {
   };
 
   return (
-    <div className="auth-shell min-h-screen flex flex-col items-center justify-center p-4">
-      <div className="w-full max-w-md">
-        {/* Logo */}
-        <div className="flex items-center justify-center mb-8">
-          <Activity className="text-google-text mr-2" size={30} strokeWidth={2.4} />
-          <span className="text-xl font-semibold tracking-tight text-google-text">IncidentLens</span>
-        </div>
-
-        <div className="auth-card p-8">
-          <div className="text-center mb-8">
-            <h1 className="text-4xl font-semibold tracking-[-0.04em] text-google-text mb-1">
+    <div className="auth-shell min-h-screen flex items-center justify-center p-6 relative">
+      <Brand
+        to="/login"
+        className="absolute left-6 top-6 sm:left-8 sm:top-8"
+      />
+      <div className="w-full max-w-sm">
+        <div>
+          <div className="text-center mb-7">
+            <h1 className="text-2xl font-semibold tracking-[-0.025em] text-google-text mb-1">
               Create Project
             </h1>
             <p className="text-sm text-google-muted mt-2">
@@ -57,57 +81,70 @@ function Register() {
           </div>
 
           {error && (
-            <div className="mb-6 p-4 bg-red-50 border border-google-red/30 rounded-lg flex items-start">
+            <div className="mb-6 p-4 bg-red-950/40 border border-google-red/30 rounded-lg flex items-start">
               <AlertCircle className="text-google-red mr-3 shrink-0" size={18} />
               <p className="text-google-red text-sm">{error}</p>
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-5">
+          <form onSubmit={handleSubmit} noValidate className="space-y-5">
             <div>
-              <label className="block text-sm text-google-muted mb-2">
+              <label htmlFor="project-name" className="mb-2 block text-sm text-google-muted">
                 Project Name
               </label>
               <input
+                id="project-name"
                 type="text"
                 name="name"
                 value={formData.name}
                 onChange={handleChange}
-                className="w-full px-4 py-3 bg-white text-google-text border border-google-border rounded-lg focus:ring-2 focus:ring-google-blue focus:border-google-blue placeholder:text-google-muted text-sm"
+                className={`w-full px-4 py-2.5 bg-transparent text-google-text border rounded-lg focus:ring-2 focus:ring-google-green focus:border-google-green placeholder:text-google-muted text-sm ${touched.name && validateField("name", formData.name) ? "border-google-red" : "border-google-border"}`}
                 placeholder="my-project"
                 required
                 minLength={3}
                 maxLength={50}
+                pattern="[-A-Za-z0-9_]+"
+                aria-invalid={Boolean(touched.name && validateField("name", formData.name))}
+                aria-describedby={touched.name && validateField("name", formData.name) ? "project-name-error" : undefined}
+                onBlur={handleBlur}
               />
-              <p className="text-xs text-google-muted mt-1">
-                Use 3–50 letters, numbers, hyphens, or underscores.
-              </p>
+              {touched.name && validateField("name", formData.name) && (
+                <p id="project-name-error" className="mt-1.5 text-xs text-google-red" role="alert">
+                  {validateField("name", formData.name)}
+                </p>
+              )}
             </div>
 
             <div>
-              <label className="block text-sm text-google-muted mb-2">
+              <label htmlFor="project-password" className="mb-2 block text-sm text-google-muted">
                 Password
               </label>
               <input
+                id="project-password"
                 type="password"
                 name="password"
                 value={formData.password}
                 onChange={handleChange}
-                className="w-full px-4 py-3 bg-white text-google-text border border-google-border rounded-lg focus:ring-2 focus:ring-google-blue focus:border-google-blue placeholder:text-google-muted text-sm"
+                className={`w-full px-4 py-2.5 bg-transparent text-google-text border rounded-lg focus:ring-2 focus:ring-google-green focus:border-google-green placeholder:text-google-muted text-sm ${touched.password && validateField("password", formData.password) ? "border-google-red" : "border-google-border"}`}
                 placeholder="••••••••"
                 required
                 minLength={8}
                 autoComplete="new-password"
+                aria-invalid={Boolean(touched.password && validateField("password", formData.password))}
+                aria-describedby={touched.password && validateField("password", formData.password) ? "project-password-error" : undefined}
+                onBlur={handleBlur}
               />
-              <p className="text-xs text-google-muted mt-1">
-                Use at least 8 characters.
-              </p>
+              {touched.password && validateField("password", formData.password) && (
+                <p id="project-password-error" className="mt-1.5 text-xs text-google-red" role="alert">
+                  {validateField("password", formData.password)}
+                </p>
+              )}
             </div>
 
             <button
               type="submit"
               disabled={loading || !formData.name || !formData.password}
-              className="w-full py-3 rounded-lg text-sm font-medium text-white transition-colors flex items-center justify-center gap-2 bg-google-blue hover:bg-google-blue-dark disabled:bg-google-border disabled:text-google-muted disabled:cursor-not-allowed"
+              className="w-full py-2.5 rounded-lg text-sm font-medium text-white transition-colors flex items-center justify-center gap-2 bg-[#2f7759] hover:bg-[#398465] disabled:bg-google-border disabled:text-google-muted disabled:cursor-not-allowed"
             >
               {loading ? (
                 "Creating..."
@@ -124,7 +161,7 @@ function Register() {
             Already have a project?{" "}
             <Link
               to="/login"
-              className="text-google-blue hover:text-google-blue font-medium"
+              className="text-google-green hover:text-[#58c28f] font-medium"
             >
               Login here
             </Link>

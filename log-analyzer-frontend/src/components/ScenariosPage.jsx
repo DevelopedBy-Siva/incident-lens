@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import Navbar from "./Navbar";
-import { investigationsAPI, logServerAPI, scenariosAPI } from "../services/api";
+import { investigationsAPI, scenariosAPI } from "../services/api";
 import {
   AlertTriangle,
   ArrowRight,
@@ -45,12 +45,6 @@ function ScenariosPage() {
     "agentic",
   ]);
   const [llmConfigured, setLlmConfigured] = useState(false);
-  const [logServerStatus, setLogServerStatus] = useState({
-    configured: false,
-    reachable: false,
-  });
-  const [telemetrySource, setTelemetrySource] = useState("fixture_replay");
-  const [activeLogServerRun, setActiveLogServerRun] = useState(null);
   const [selectedScenarioId, setSelectedScenarioId] = useState("");
   const [selectedWorkflow, setSelectedWorkflow] = useState("deterministic");
   const [recentRuns, setRecentRuns] = useState([]);
@@ -63,15 +57,13 @@ function ScenariosPage() {
     Promise.all([
       scenariosAPI.list(),
       investigationsAPI.list({ limit: 8 }).catch(() => ({ data: { investigations: [] } })),
-      logServerAPI.status().catch(() => ({ data: { configured: false, reachable: false } })),
     ])
-      .then(([scRes, invRes, lsRes]) => {
+      .then(([scRes, invRes]) => {
         if (!active) return;
         const list = scRes.data?.scenarios || [];
         setScenarios(list);
         setWorkflows(scRes.data?.workflows || ["deterministic", "single_call_llm", "agentic"]);
         setLlmConfigured(Boolean(scRes.data?.llm_configured));
-        setLogServerStatus(lsRes.data || { configured: false, reachable: false });
         if (list.length > 0) {
           setSelectedScenarioId((prev) => prev || list[0].scenario_id);
         }
@@ -93,38 +85,6 @@ function ScenariosPage() {
     (s) => s.scenario_id === selectedScenarioId
   );
 
-  useEffect(() => {
-    setActiveLogServerRun(null);
-  }, [selectedScenarioId]);
-
-  const handleStartLogServerRun = async () => {
-    if (!selectedScenarioId) return;
-    setError("");
-    try {
-      const res = await logServerAPI.startRun({
-        scenario_id: selectedScenarioId,
-        replay_immediately: true,
-      });
-      setActiveLogServerRun(res.data);
-      setTelemetrySource("log_server");
-    } catch (err) {
-      setError(
-        err.response?.data?.detail || "Could not start log-server scenario run."
-      );
-    }
-  };
-
-  const handleResetLogServerRun = async () => {
-    if (!activeLogServerRun?.run_id) return;
-    setError("");
-    try {
-      const res = await logServerAPI.resetRun(activeLogServerRun.run_id);
-      setActiveLogServerRun(res.data);
-    } catch (err) {
-      setError(err.response?.data?.detail || "Could not reset log-server run.");
-    }
-  };
-
   const handleLaunch = async () => {
     if (!selectedScenarioId) return;
     setSubmitting(true);
@@ -133,14 +93,7 @@ function ScenariosPage() {
       const payload = {
         scenario_id: selectedScenarioId,
         workflow: selectedWorkflow,
-        telemetry_source: telemetrySource,
       };
-      if (
-        telemetrySource === "log_server" &&
-        activeLogServerRun?.scenario_id === selectedScenarioId
-      ) {
-        payload.log_server_run_id = activeLogServerRun.run_id;
-      }
       const res = await investigationsAPI.create(payload);
       navigate(`/investigations/${res.data.investigation_id}`);
     } catch (err) {
@@ -165,7 +118,7 @@ function ScenariosPage() {
               Incidents
             </h1>
             <p className="text-sm text-google-muted mt-1 max-w-2xl">
-              Select an active incident signal, choose a telemetry source and investigation engine,
+              Select a fixture incident signal and investigation engine,
               and inspect evidence-backed root cause analysis.
             </p>
           </div>
@@ -295,75 +248,8 @@ function ScenariosPage() {
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="text-xs font-semibold uppercase tracking-wide text-google-muted flex items-center justify-between gap-2">
-                      <span>Telemetry Source</span>
-                      <span className="text-[11px] font-normal">
-                        {logServerStatus?.reachable
-                          ? "Stream Online"
-                          : "Stream Offline"}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setTelemetrySource("fixture_replay")}
-                        className={`rounded-lg border px-3 py-2 text-left transition-colors ${
-                          telemetrySource === "fixture_replay"
-                            ? "border-google-text bg-google-subtle font-semibold"
-                            : "border-google-border bg-white hover:bg-google-hover"
-                        }`}
-                      >
-                        <div>Snapshot Store</div>
-                        <div className="text-[11px] font-normal text-google-muted">
-                          Recorded telemetry
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!logServerStatus?.reachable}
-                        onClick={() => setTelemetrySource("log_server")}
-                        className={`rounded-lg border px-3 py-2 text-left transition-colors ${
-                          telemetrySource === "log_server"
-                            ? "border-google-text bg-google-subtle font-semibold"
-                            : "border-google-border bg-white hover:bg-google-hover"
-                        } ${!logServerStatus?.reachable ? "opacity-50 cursor-not-allowed" : ""}`}
-                      >
-                        <div>Telemetry Stream</div>
-                        <div className="text-[11px] font-normal text-google-muted">
-                          {logServerStatus?.reachable ? "Live log-server stream" : "Unavailable"}
-                        </div>
-                      </button>
-                    </div>
-                    {logServerStatus?.reachable && telemetrySource === "log_server" && (
-                      <div className="rounded-lg border border-google-border bg-google-subtle p-2.5 text-[11px] space-y-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-google-text">
-                            {activeLogServerRun
-                              ? `Stream ${activeLogServerRun.run_id} (${activeLogServerRun.released_records}/${activeLogServerRun.total_records})`
-                              : "Auto-attaches telemetry stream on run"}
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={handleStartLogServerRun}
-                              className="rounded border border-google-border bg-white px-2 py-0.5 font-medium hover:bg-google-hover"
-                            >
-                              {activeLogServerRun ? "New Stream" : "Stage Stream"}
-                            </button>
-                            {activeLogServerRun && (
-                              <button
-                                type="button"
-                                onClick={handleResetLogServerRun}
-                                className="rounded border border-google-border bg-white px-2 py-0.5 font-medium hover:bg-google-hover"
-                              >
-                                Reset
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                  <div className="rounded-lg border border-google-border bg-google-subtle px-3 py-2 text-xs text-google-muted">
+                    Frozen telemetry fixtures are used for the offline evaluation suite. Live ShopEasy traffic is inspected through Grafana MCP.
                   </div>
 
                   <div className="space-y-2">
