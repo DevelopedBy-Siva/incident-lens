@@ -1,8 +1,11 @@
 import os
 import requests
 from fastapi import APIRouter, Depends, HTTPException
-from app.control.models import Project
+from sqlalchemy.orm import Session
+
 from app.api.routes_auth import get_current_project
+from app.control.models import Project, ProjectIntegration
+from app.shared.database import get_db
 
 router = APIRouter()
 
@@ -14,22 +17,38 @@ def _url(path: str) -> str:
 
 
 @router.post("/log-server/start")
-def start_log_server(project: Project = Depends(get_current_project)):
-    if not all(
-        [project.datadog_api_key, project.datadog_site, project.datadog_service]
-    ):
+def start_log_server(
+    project: Project = Depends(get_current_project),
+    db: Session = Depends(get_db),
+):
+    integration = (
+        db.query(ProjectIntegration)
+        .filter(
+            ProjectIntegration.project_id == project.id,
+            ProjectIntegration.integration_type == "grafana_mcp",
+        )
+        .first()
+    )
+    cfg = (integration.config_json or {}) if integration else {}
+    loki_url = str(cfg.get("loki_url") or cfg.get("grafana_url") or os.getenv("GRAFANA_LOKI_URL", "")).strip()
+    service = str(cfg.get("service") or project.name).strip()
+    token = str(cfg.get("auth_token") or os.getenv("GRAFANA_TOKEN", "")).strip()
+
+    if not loki_url:
         raise HTTPException(
             status_code=422,
-            detail="Configure the project's Datadog API key, site, and service first",
+            detail="Configure Grafana Loki URL in Integrations first",
         )
     try:
+        headers = {
+            "X-Grafana-Loki-Url": loki_url,
+            "X-Grafana-Service": service,
+        }
+        if token:
+            headers["X-Grafana-Token"] = token
         resp = requests.post(
             _url("/api/start"),
-            headers={
-                "X-Datadog-API-Key": project.datadog_api_key,
-                "X-Datadog-Site": project.datadog_site,
-                "X-Datadog-Service": project.datadog_service,
-            },
+            headers=headers,
             timeout=10,
         )
         if resp.status_code != 200:
@@ -41,6 +60,7 @@ def start_log_server(project: Project = Depends(get_current_project)):
 
 @router.post("/log-server/stop")
 def stop_log_server(project: Project = Depends(get_current_project)):
+    _ = project
     try:
         resp = requests.post(_url("/api/stop"), timeout=10)
         if resp.status_code != 200:

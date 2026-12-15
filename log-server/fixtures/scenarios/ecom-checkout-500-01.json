@@ -1,0 +1,330 @@
+{
+  "scenario_id": "ecom-checkout-500-01",
+  "title": "checkout-api elevated HTTP 500 rate",
+  "description": "Alert triggered for elevated HTTP 500 responses and latency on checkout-api.",
+  "allowed_services": [
+    "checkout-api",
+    "orders-db",
+    "api-gateway",
+    "inventory-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-500-01",
+    "project_id": "ecom-prod",
+    "source": "checkout-api",
+    "environment": "prod",
+    "signature": "checkout-api-http-5xx-spike",
+    "count": 42,
+    "first_seen": "2026-11-14T18:26:00Z",
+    "last_seen": "2026-11-14T18:31:00Z",
+    "sample_lines": [
+      "2026-11-14T18:27:05Z ALERT [checkout-api] HTTP 500 error rate reached 18.4% (threshold 2.0%) over 5m; p95 latency 4820ms.",
+      "2026-11-14T18:28:12Z ERROR [checkout-api] POST /api/v1/checkout status=500 duration=3012ms",
+      "2026-11-14T18:29:44Z ERROR [checkout-api] POST /api/v1/checkout status=500 duration=3018ms"
+    ],
+    "metadata": {
+      "alert_name": "checkout_http_5xx_high",
+      "http_500_rate_pct": 18.4,
+      "p95_latency_ms": 4820,
+      "region": "us-east-1"
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "logs": [
+    {
+      "evidence_id": "ev-log-0101",
+      "timestamp": "2026-11-14T18:10:15Z",
+      "service": "checkout-api",
+      "level": "INFO",
+      "message": "POST /api/v1/checkout status=200 duration=42ms order_id=ord-88120",
+      "attributes": { "status": 200, "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-log-0102",
+      "timestamp": "2026-11-14T18:16:40Z",
+      "service": "checkout-api",
+      "level": "WARN",
+      "message": "PromoCodeCache miss for code FALL20; falling back to origin catalog lookup",
+      "attributes": { "component": "promo-cache" }
+    },
+    {
+      "evidence_id": "ev-log-0103",
+      "timestamp": "2026-11-14T18:22:10Z",
+      "service": "checkout-api",
+      "level": "WARN",
+      "message": "PoolWaitWarning: acquiring connection from pool 'orders-primary' took 840ms (active=44/50, waiting=9)",
+      "attributes": { "pool": "orders-primary", "active": 44, "max": 50, "waiting": 9 }
+    },
+    {
+      "evidence_id": "ev-log-0104",
+      "timestamp": "2026-11-14T18:25:03Z",
+      "service": "inventory-service",
+      "level": "INFO",
+      "message": "Scheduled catalog cache refresh completed in 142ms items=12400",
+      "attributes": { "job": "cache_refresh" }
+    },
+    {
+      "evidence_id": "ev-log-0105",
+      "timestamp": "2026-11-14T18:26:31Z",
+      "service": "checkout-api",
+      "level": "WARN",
+      "message": "Deprecated header X-Currency ignored for anonymous session",
+      "attributes": { "component": "request-parser" }
+    },
+    {
+      "evidence_id": "ev-log-0106",
+      "timestamp": "2026-11-14T18:27:08Z",
+      "service": "checkout-api",
+      "level": "ERROR",
+      "message": "ConnectionAcquisitionTimeout: failed to acquire connection from pool 'orders-primary' within 3000ms (active=50/50, waiting=28) route=/api/v1/checkout",
+      "attributes": { "pool": "orders-primary", "active": 50, "max": 50, "waiting": 28, "timeout_ms": 3000 }
+    },
+    {
+      "evidence_id": "ev-log-0107",
+      "timestamp": "2026-11-14T18:28:12Z",
+      "service": "checkout-api",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500 duration=3012ms error=ConnectionAcquisitionTimeout pool=orders-primary",
+      "attributes": { "status": 500, "pool": "orders-primary" }
+    },
+    {
+      "evidence_id": "ev-log-0108",
+      "timestamp": "2026-11-14T18:29:44Z",
+      "service": "checkout-api",
+      "level": "ERROR",
+      "message": "ConnectionAcquisitionTimeout: failed to acquire connection from pool 'orders-primary' within 3000ms (active=50/50, waiting=34) route=/api/v1/checkout",
+      "attributes": { "pool": "orders-primary", "active": 50, "max": 50, "waiting": 34, "timeout_ms": 3000 }
+    },
+    {
+      "evidence_id": "ev-log-0109",
+      "timestamp": "2026-11-14T18:30:05Z",
+      "service": "api-gateway",
+      "level": "ERROR",
+      "message": "Upstream checkout-api returned 500 for POST /api/v1/checkout trace_id=tr-9001",
+      "attributes": { "status": 500, "upstream": "checkout-api" }
+    },
+    {
+      "evidence_id": "ev-log-0110",
+      "timestamp": "2026-11-14T18:30:20Z",
+      "service": "orders-db",
+      "level": "INFO",
+      "message": "Checkpoint completed in 118ms buffers_written=412 replication_lag_ms=2",
+      "attributes": { "replication_lag_ms": 2 }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-met-0101",
+      "timestamp": "2026-11-14T18:10:00Z",
+      "service": "checkout-api",
+      "metric": "db_pool_utilization_pct",
+      "value": 42.0,
+      "unit": "percent",
+      "dimensions": { "pool": "orders-primary", "pool_size": 50, "active": 21, "waiting": 0 }
+    },
+    {
+      "evidence_id": "ev-met-0102",
+      "timestamp": "2026-11-14T18:20:00Z",
+      "service": "checkout-api",
+      "metric": "db_pool_utilization_pct",
+      "value": 68.0,
+      "unit": "percent",
+      "dimensions": { "pool": "orders-primary", "pool_size": 50, "active": 34, "waiting": 2 }
+    },
+    {
+      "evidence_id": "ev-met-0103",
+      "timestamp": "2026-11-14T18:25:00Z",
+      "service": "checkout-api",
+      "metric": "db_pool_utilization_pct",
+      "value": 98.0,
+      "unit": "percent",
+      "dimensions": { "pool": "orders-primary", "pool_size": 50, "active": 49, "waiting": 14 }
+    },
+    {
+      "evidence_id": "ev-met-0104",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "checkout-api",
+      "metric": "db_pool_utilization_pct",
+      "value": 100.0,
+      "unit": "percent",
+      "dimensions": { "pool": "orders-primary", "pool_size": 50, "active": 50, "waiting": 28 }
+    },
+    {
+      "evidence_id": "ev-met-0105",
+      "timestamp": "2026-11-14T18:30:00Z",
+      "service": "checkout-api",
+      "metric": "db_pool_utilization_pct",
+      "value": 100.0,
+      "unit": "percent",
+      "dimensions": { "pool": "orders-primary", "pool_size": 50, "active": 50, "waiting": 34 }
+    },
+    {
+      "evidence_id": "ev-met-0106",
+      "timestamp": "2026-11-14T18:10:00Z",
+      "service": "checkout-api",
+      "metric": "request_rate_rps",
+      "value": 120.0,
+      "unit": "req/s",
+      "dimensions": { "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-met-0107",
+      "timestamp": "2026-11-14T18:22:00Z",
+      "service": "checkout-api",
+      "metric": "request_rate_rps",
+      "value": 265.0,
+      "unit": "req/s",
+      "dimensions": { "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-met-0108",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "checkout-api",
+      "metric": "request_rate_rps",
+      "value": 410.0,
+      "unit": "req/s",
+      "dimensions": { "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-met-0109",
+      "timestamp": "2026-11-14T18:10:00Z",
+      "service": "checkout-api",
+      "metric": "concurrent_requests",
+      "value": 18.0,
+      "unit": "count",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-met-0110",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "checkout-api",
+      "metric": "concurrent_requests",
+      "value": 78.0,
+      "unit": "count",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-met-0111",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "checkout-api",
+      "metric": "http_500_rate_pct",
+      "value": 18.4,
+      "unit": "percent",
+      "dimensions": { "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-met-0112",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "orders-db",
+      "metric": "db_cpu_pct",
+      "value": 46.5,
+      "unit": "percent",
+      "dimensions": { "instance": "orders-primary" }
+    },
+    {
+      "evidence_id": "ev-met-0113",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "orders-db",
+      "metric": "db_query_latency_ms",
+      "value": 8.2,
+      "unit": "ms",
+      "dimensions": { "percentile": "p95", "instance": "orders-primary" }
+    },
+    {
+      "evidence_id": "ev-met-0114",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "orders-db",
+      "metric": "db_active_connections",
+      "value": 50.0,
+      "unit": "connections",
+      "dimensions": { "max_connections": 200, "instance": "orders-primary" }
+    },
+    {
+      "evidence_id": "ev-met-0115",
+      "timestamp": "2026-11-14T18:28:00Z",
+      "service": "inventory-service",
+      "metric": "cache_hit_rate_pct",
+      "value": 94.1,
+      "unit": "percent",
+      "dimensions": {}
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-dep-0101",
+      "timestamp": "2026-11-11T14:00:00Z",
+      "service": "checkout-api",
+      "version": "v2.14.3",
+      "status": "succeeded",
+      "summary": "Update receipt email copy template",
+      "author": "ci-bot",
+      "commit": "a1b2c3d"
+    },
+    {
+      "evidence_id": "ev-dep-0102",
+      "timestamp": "2026-11-14T12:15:00Z",
+      "service": "inventory-service",
+      "version": "v1.9.0",
+      "status": "succeeded",
+      "summary": "Adjust cache refresh jitter",
+      "author": "ci-bot",
+      "commit": "e4f5a6b"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-trc-0101",
+      "trace_id": "tr-8900",
+      "timestamp": "2026-11-14T18:10:15Z",
+      "service": "checkout-api",
+      "operation": "POST /api/v1/checkout",
+      "status": "ok",
+      "duration_ms": 42.0,
+      "spans": [
+        { "name": "http.request", "duration_ms": 42.0, "status": "ok" },
+        { "name": "db.pool.acquire", "duration_ms": 1.1, "status": "ok", "pool": "orders-primary" },
+        { "name": "db.query.insert_order", "duration_ms": 7.4, "status": "ok" }
+      ]
+    },
+    {
+      "evidence_id": "ev-trc-0102",
+      "trace_id": "tr-9001",
+      "timestamp": "2026-11-14T18:28:12Z",
+      "service": "checkout-api",
+      "operation": "POST /api/v1/checkout",
+      "status": "error",
+      "duration_ms": 3012.0,
+      "spans": [
+        { "name": "http.request", "duration_ms": 3012.0, "status": "error", "http_status": 500 },
+        { "name": "db.pool.acquire", "duration_ms": 3001.5, "status": "timeout", "pool": "orders-primary" }
+      ]
+    },
+    {
+      "evidence_id": "ev-trc-0103",
+      "trace_id": "tr-9002",
+      "timestamp": "2026-11-14T18:29:44Z",
+      "service": "checkout-api",
+      "operation": "POST /api/v1/checkout",
+      "status": "error",
+      "duration_ms": 3018.0,
+      "spans": [
+        { "name": "http.request", "duration_ms": 3018.0, "status": "error", "http_status": 500 },
+        { "name": "db.pool.acquire", "duration_ms": 3004.2, "status": "timeout", "pool": "orders-primary" }
+      ]
+    },
+    {
+      "evidence_id": "ev-trc-0104",
+      "trace_id": "tr-9003",
+      "timestamp": "2026-11-14T18:29:50Z",
+      "service": "api-gateway",
+      "operation": "GET /api/v1/catalog",
+      "status": "ok",
+      "duration_ms": 28.0,
+      "spans": [
+        { "name": "http.request", "duration_ms": 28.0, "status": "ok" }
+      ]
+    }
+  ]
+}

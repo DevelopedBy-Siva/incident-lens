@@ -1,10 +1,20 @@
-name: Deploy log analyzer to EC2
+name: IncidentLens CI and EC2 Deploy
 
 on:
   push:
     branches: [master]
     paths:
       - "log-analyzer/**"
+      - "log-analyzer-frontend/**"
+      - "log-server/**"
+      - "compose.prod.yaml"
+      - ".github/workflows/deploy-log-analyzer.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "log-analyzer/**"
+      - "log-analyzer-frontend/**"
+      - "log-server/**"
       - "compose.prod.yaml"
       - ".github/workflows/deploy-log-analyzer.yml"
   workflow_dispatch:
@@ -17,7 +27,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  backend-ci:
     runs-on: ubuntu-latest
 
     defaults:
@@ -33,23 +43,86 @@ jobs:
           cache: pip
           cache-dependency-path: log-analyzer/requirements.txt
 
-      - name: Install PyTorch CPU
-        run: >-
-          pip install torch==2.14.0+cpu
-          --index-url https://download.pytorch.org/whl/cpu
-          --extra-index-url https://pypi.org/simple
-
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install pytest==8.3.5
 
-      - name: Install pytest
-        run: pip install pytest==8.3.5
+      - name: Run static syntax and import checks
+        run: |
+          python -m compileall -q app scripts
+          python -c "from app.main import app; from app.data.scenarios import list_scenario_ids; assert len(list_scenario_ids()) >= 18"
 
-      - name: Run tests
-        run: python -m pytest -q
+      - name: Run backend tests (mocked LLMs)
+        env:
+          DD_TRACE_ENABLED: "false"
+          APP_ENV: "test"
+        run: python -m pytest -v
+
+      - name: Run log-server tests
+        env:
+          DD_TRACE_ENABLED: "false"
+        working-directory: log-server
+        run: python -m pytest tests/test_scenarios.py -v
+
+  frontend-ci:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: log-analyzer-frontend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: log-analyzer-frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend component tests
+        env:
+          CI: "true"
+        run: npm test -- --watchAll=false
+
+      - name: Build React frontend
+        env:
+          CI: "true"
+        run: npm run build
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: [backend-ci]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend Docker image
+        run: docker build -t incident-lens-backend:${{ github.sha }} ./log-analyzer
+
+      - name: Build log-server Docker image
+        run: docker build -t incident-lens-log-server:${{ github.sha }} ./log-server
+
+      - name: Verify evaluation references are excluded from Docker images
+        run: |
+          if docker run --rm --entrypoint /bin/sh incident-lens-backend:${{ github.sha }} -c "test -e /app/fixtures/evaluations || test -e /app/app/evaluation"; then
+            echo "ERROR: evaluation files found inside backend Docker image"
+            exit 1
+          fi
+          if docker run --rm --entrypoint /bin/sh incident-lens-log-server:${{ github.sha }} -c "test -e /app/fixtures/evaluations || test -e /app/evaluations"; then
+            echo "ERROR: evaluation files found inside log-server Docker image"
+            exit 1
+          fi
+          docker run --rm --entrypoint /bin/sh incident-lens-backend:${{ github.sha }} -c "test -f /app/fixtures/scenarios/ecom-inc-01.json"
+          docker run --rm --entrypoint /bin/sh incident-lens-log-server:${{ github.sha }} -c "test -f /app/fixtures/scenarios/ecom-inc-01.json"
 
   deploy:
-    needs: test
+    needs: [backend-ci, frontend-ci, docker-build]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/master') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: production
 
@@ -57,17 +130,29 @@ jobs:
       EC2_HOST: ${{ secrets.EC2_HOST }}
       EC2_USER: ${{ secrets.EC2_USER }}
       EC2_DEPLOY_PATH: ${{ secrets.EC2_DEPLOY_PATH }}
-
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       SECRET_KEY: ${{ secrets.SECRET_KEY }}
       CORS_ORIGINS: ${{ secrets.CORS_ORIGINS }}
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      S3_BUCKET: ${{ secrets.S3_BUCKET }}
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-
-      TRAINING_EC2_ENABLED: ${{ secrets.TRAINING_EC2_ENABLED }}
-      TRAINING_EC2_AMI_ID: ${{ secrets.TRAINING_EC2_AMI_ID }}
-      TRAINING_EC2_IAM_INSTANCE_PROFILE: ${{ secrets.TRAINING_EC2_IAM_INSTANCE_PROFILE }}
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'openai' }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || 'gpt-4o-mini' }}
+      LLM_TIMEOUT_SECONDS: ${{ vars.LLM_TIMEOUT_SECONDS || '30' }}
+      LLM_TEMPERATURE: ${{ vars.LLM_TEMPERATURE || '0.0' }}
+      LLM_MAX_TOKENS: ${{ vars.LLM_MAX_TOKENS || '1200' }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      LANGSMITH_TRACING: ${{ vars.LANGSMITH_TRACING || 'true' }}
+      LANGSMITH_ENDPOINT: ${{ vars.LANGSMITH_ENDPOINT || 'https://api.smith.langchain.com' }}
+      LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+      LANGSMITH_PROJECT: ${{ vars.LANGSMITH_PROJECT || 'incident-lens' }}
+      MAX_CONCURRENT_INVESTIGATIONS: ${{ vars.MAX_CONCURRENT_INVESTIGATIONS || '2' }}
+      INVESTIGATION_RATE_LIMIT_PER_MINUTE: ${{ vars.INVESTIGATION_RATE_LIMIT_PER_MINUTE || '20' }}
+      GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE: ${{ vars.GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE || '60' }}
+      MAX_DAILY_LLM_INVESTIGATIONS: ${{ vars.MAX_DAILY_LLM_INVESTIGATIONS || '100' }}
+      MAX_SERVER_LLM_TOKENS_PER_DAY: ${{ vars.MAX_SERVER_LLM_TOKENS_PER_DAY || '500000' }}
+      TRUST_PROXY_HEADERS: ${{ vars.TRUST_PROXY_HEADERS || 'true' }}
+      TRUSTED_PROXY_IPS: ${{ vars.TRUSTED_PROXY_IPS || '127.0.0.1,::1' }}
+      ENABLE_LEGACY_DATADOG_POLLING: ${{ vars.ENABLE_LEGACY_DATADOG_POLLING || 'false' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +164,6 @@ jobs:
           set -euo pipefail
 
           SSH_DIR="${RUNNER_TEMP}/ssh"
-
           mkdir -p "$SSH_DIR"
           chmod 700 "$SSH_DIR"
 
@@ -94,17 +178,11 @@ jobs:
       - name: Test SSH connection
         run: |
           set -euo pipefail
+          ssh -i "$SSH_DIR/id_ec2" -o UserKnownHostsFile="$SSH_DIR/known_hosts" "$EC2_USER@$EC2_HOST" "echo 'SSH connection successful'"
 
-          ssh \
-            -i "$SSH_DIR/id_ec2" \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            "$EC2_USER@$EC2_HOST" \
-            "echo 'SSH connection successful'"
-
-      - name: Build deployment bundle
+      - name: Build deployment bundle (excluding evaluation references)
         run: |
           set -euo pipefail
-
           tar \
             --exclude=.git \
             --exclude='*/.venv*' \
@@ -112,9 +190,13 @@ jobs:
             --exclude='*/.pytest_cache' \
             --exclude='*/.ruff_cache' \
             --exclude='*/node_modules' \
+            --exclude='log-analyzer/fixtures/evaluations' \
+            --exclude='log-analyzer/app/evaluation' \
+            --exclude='log-analyzer/tests' \
+            --exclude='log-analyzer/scripts' \
             -czf /tmp/incident-lens.tar.gz .
 
-      - name: Create environment file
+      - name: Create production environment file
         run: |
           set -euo pipefail
           umask 077
@@ -124,156 +206,103 @@ jobs:
             printf 'DATABASE_URL=%s\n' "$DATABASE_URL"
             printf 'SECRET_KEY=%s\n' "$SECRET_KEY"
             printf 'CORS_ORIGINS=%s\n' "$CORS_ORIGINS"
-
-            printf 'AWS_REGION=%s\n' "${AWS_REGION:-us-east-1}"
-            printf 'S3_BUCKET=%s\n' "$S3_BUCKET"
-            printf 'S3_DATASET_PREFIX=datasets\n'
-            printf 'S3_ARTIFACT_PREFIX=artifacts\n'
-
-            printf 'DATASET_STORAGE_PATH=/app/data/datasets\n'
-            printf 'ARTIFACT_STORAGE_PATH=/app/data/artifacts\n'
-
-            printf 'MODEL_PROVIDER=local\n'
-            printf 'BASE_MODEL=Qwen/Qwen3.5-4B\n'
-            printf 'HF_TOKEN=%s\n' "$HF_TOKEN"
-            printf 'DEVICE=cpu\n'
-            printf 'DTYPE=auto\n'
-
             printf 'RESET_DATA_ON_STARTUP=false\n'
             printf 'POLL_INTERVAL=30\n'
             printf 'DATADOG_LOOKBACK_SECONDS=30\n'
-
-            printf 'DD_LLMOBS_ENABLED=0\n'
-            printf 'DD_LLMOBS_AGENTLESS_ENABLED=0\n'
             printf 'DD_TRACE_ENABLED=0\n'
-
-            printf 'TRAINING_EC2_ENABLED=%s\n' "${TRAINING_EC2_ENABLED:-false}"
-            printf 'TRAINING_EC2_AMI_ID=%s\n' "${TRAINING_EC2_AMI_ID:-}"
-            printf 'TRAINING_EC2_IAM_INSTANCE_PROFILE=%s\n' "${TRAINING_EC2_IAM_INSTANCE_PROFILE:-}"
-            
-            printf 'GIT_COMMIT_SHA=%s\n' "$GITHUB_SHA"
+            printf 'LLM_PROVIDER=%s\n' "$LLM_PROVIDER"
+            printf 'LLM_MODEL=%s\n' "$LLM_MODEL"
+            printf 'LLM_TIMEOUT_SECONDS=%s\n' "$LLM_TIMEOUT_SECONDS"
+            printf 'LLM_TEMPERATURE=%s\n' "$LLM_TEMPERATURE"
+            printf 'LLM_MAX_TOKENS=%s\n' "$LLM_MAX_TOKENS"
+            printf 'LLM_API_KEY=%s\n' "$LLM_API_KEY"
+            printf 'OPENAI_API_KEY=%s\n' "$OPENAI_API_KEY"
+            printf 'ANTHROPIC_API_KEY=%s\n' "$ANTHROPIC_API_KEY"
+            printf 'LANGSMITH_TRACING=%s\n' "$LANGSMITH_TRACING"
+            printf 'LANGSMITH_ENDPOINT=%s\n' "$LANGSMITH_ENDPOINT"
+            printf 'LANGSMITH_API_KEY=%s\n' "$LANGSMITH_API_KEY"
+            printf 'LANGSMITH_PROJECT=%s\n' "$LANGSMITH_PROJECT"
+            printf 'MAX_CONCURRENT_INVESTIGATIONS=%s\n' "$MAX_CONCURRENT_INVESTIGATIONS"
+            printf 'INVESTIGATION_RATE_LIMIT_PER_MINUTE=%s\n' "$INVESTIGATION_RATE_LIMIT_PER_MINUTE"
+            printf 'GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE=%s\n' "$GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE"
+            printf 'MAX_DAILY_LLM_INVESTIGATIONS=%s\n' "$MAX_DAILY_LLM_INVESTIGATIONS"
+            printf 'MAX_SERVER_LLM_TOKENS_PER_DAY=%s\n' "$MAX_SERVER_LLM_TOKENS_PER_DAY"
+            printf 'TRUST_PROXY_HEADERS=%s\n' "$TRUST_PROXY_HEADERS"
+            printf 'TRUSTED_PROXY_IPS=%s\n' "$TRUSTED_PROXY_IPS"
+            printf 'ENABLE_LEGACY_DATADOG_POLLING=%s\n' "$ENABLE_LEGACY_DATADOG_POLLING"
+            printf 'LOG_SERVER_URL=http://log-server:5001\n'
           } > /tmp/.env.production
 
           chmod 600 /tmp/.env.production
 
-      - name: Create remote directory
+      - name: Upload release bundle
         run: |
           set -euo pipefail
-
           RELEASE_PATH="$EC2_DEPLOY_PATH/releases/$GITHUB_SHA"
-
-          ssh \
-            -i "$SSH_DIR/id_ec2" \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            "$EC2_USER@$EC2_HOST" \
-            "mkdir -p '$RELEASE_PATH'"
-
-      - name: Upload files to EC2
-        run: |
-          set -euo pipefail
-
-          RELEASE_PATH="$EC2_DEPLOY_PATH/releases/$GITHUB_SHA"
-
-          scp \
-            -i "$SSH_DIR/id_ec2" \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
+          ssh -i "$SSH_DIR/id_ec2" -o UserKnownHostsFile="$SSH_DIR/known_hosts" "$EC2_USER@$EC2_HOST" "mkdir -p '$RELEASE_PATH'"
+          scp -i "$SSH_DIR/id_ec2" -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
             /tmp/incident-lens.tar.gz \
             /tmp/.env.production \
             "$EC2_USER@$EC2_HOST:$RELEASE_PATH/"
 
-      - name: Deploy application
+      - name: Deploy and run post-deploy health checks (with automatic rollback)
         run: |
           set -euo pipefail
-
-          ssh \
-            -i "$SSH_DIR/id_ec2" \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            "$EC2_USER@$EC2_HOST" \
+          ssh -i "$SSH_DIR/id_ec2" -o UserKnownHostsFile="$SSH_DIR/known_hosts" "$EC2_USER@$EC2_HOST" \
             bash -s -- "$EC2_DEPLOY_PATH" "$GITHUB_SHA" <<'REMOTE'
           set -euo pipefail
 
           DEPLOY_PATH="$1"
           GITHUB_SHA="$2"
           RELEASE_PATH="$DEPLOY_PATH/releases/$GITHUB_SHA"
+          PREV_RELEASE=""
+          if [ -L "$DEPLOY_PATH/current" ]; then
+            PREV_RELEASE=$(readlink -f "$DEPLOY_PATH/current" || true)
+          fi
 
-          echo "Extracting application..."
           cd "$RELEASE_PATH"
-
           tar -xzf incident-lens.tar.gz
           rm incident-lens.tar.gz
 
-          echo "Stopping existing containers..."
-          docker compose \
-            -p incident-lens \
-            -f compose.prod.yaml \
-            down || true
-
-          echo "Starting application..."
-          docker compose \
-            -p incident-lens \
-            -f compose.prod.yaml \
-            up -d --build --remove-orphans
-
-          echo "Waiting for application..."
+          docker compose -p incident-lens -f compose.prod.yaml up -d --build --remove-orphans
 
           for attempt in $(seq 1 30); do
-            if curl \
-              --fail \
-              --silent \
-              http://localhost:8000/ready \
-              >/dev/null 2>&1; then
-
+            if curl --fail --silent http://localhost:8000/health >/dev/null 2>&1 \
+              && curl --fail --silent http://localhost:8000/ready >/dev/null 2>&1 \
+              && curl --fail --silent http://localhost:8000/scenarios >/dev/null 2>&1; then
               ln -sfn "$RELEASE_PATH" "$DEPLOY_PATH/current"
-
-              echo "Deployment successful"
+              echo "Deployment and post-deploy checks succeeded"
               exit 0
             fi
-
-            echo "Attempt $attempt/30 - application not ready"
+            echo "Attempt $attempt/30 - waiting for /health, /ready, and /scenarios"
             sleep 10
           done
 
-          echo "Application failed to become ready"
-
-          docker compose \
-            -p incident-lens \
-            -f compose.prod.yaml \
-            logs --tail=200
-
+          echo "Post-deploy health checks failed; attempting rollback"
+          docker compose -p incident-lens -f compose.prod.yaml logs --tail=200 || true
+          if [ -n "$PREV_RELEASE" ] && [ -d "$PREV_RELEASE" ] && [ "$PREV_RELEASE" != "$RELEASE_PATH" ]; then
+            cd "$PREV_RELEASE"
+            docker compose -p incident-lens -f compose.prod.yaml up -d --build --remove-orphans
+            ln -sfn "$PREV_RELEASE" "$DEPLOY_PATH/current"
+            echo "Rolled back to $PREV_RELEASE"
+          fi
           exit 1
           REMOTE
 
-      - name: Cleanup old releases
+      - name: Cleanup old releases (retain latest 5 for rollback)
         if: success()
         run: |
           set -euo pipefail
-
-          ssh \
-            -i "$SSH_DIR/id_ec2" \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            "$EC2_USER@$EC2_HOST" \
+          ssh -i "$SSH_DIR/id_ec2" -o UserKnownHostsFile="$SSH_DIR/known_hosts" "$EC2_USER@$EC2_HOST" \
             bash -s -- "$EC2_DEPLOY_PATH" <<'REMOTE'
           set -euo pipefail
-
-          DEPLOY_PATH="$1"
-          RELEASES_PATH="$DEPLOY_PATH/releases"
-
-          cd "$RELEASES_PATH"
-
-          ls -dt */ 2>/dev/null \
-            | tail -n +6 \
-            | xargs -r rm -rf
-
-          echo "Old releases cleaned up; latest 5 retained"
+          cd "$1/releases"
+          ls -dt */ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+          echo "Retained latest 5 releases"
           REMOTE
 
       - name: Cleanup failed release
         if: failure()
         run: |
           RELEASE_PATH="$EC2_DEPLOY_PATH/releases/$GITHUB_SHA"
-
-          ssh \
-            -i "$SSH_DIR/id_ec2" \
-            -o UserKnownHostsFile="$SSH_DIR/known_hosts" \
-            "$EC2_USER@$EC2_HOST" \
-            "rm -rf '$RELEASE_PATH'" || true
+          ssh -i "$SSH_DIR/id_ec2" -o UserKnownHostsFile="$SSH_DIR/known_hosts" "$EC2_USER@$EC2_HOST" "rm -rf '$RELEASE_PATH'" || true

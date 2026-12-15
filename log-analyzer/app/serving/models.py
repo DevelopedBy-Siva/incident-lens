@@ -2,8 +2,11 @@ from datetime import datetime
 import uuid
 
 from sqlalchemy import Boolean, Column, DateTime, Float, Integer, JSON, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.shared.database import Base
+
+FLEX_JSON = JSON().with_variant(JSONB(), "postgresql")
 
 
 class Analysis(Base):
@@ -72,3 +75,40 @@ class InvestigationRun(Base):
     final_disposition = Column(String, nullable=True)
     final_confidence = Column(Float, nullable=True)
     final_summary = Column(Text, nullable=True)
+
+
+class ScenarioInvestigation(Base):
+    """Persistent bounded investigation run over a synthetic scenario."""
+
+    __tablename__ = "scenario_investigations"
+
+    id = Column(String, primary_key=True, default=lambda: f"inv-{uuid.uuid4().hex[:12]}")
+    owner_session_hash = Column(String, nullable=True, index=True)
+    project_id = Column(String, nullable=True, index=True)
+    incident_id = Column(String, nullable=True, index=True)
+    display_id = Column(String, nullable=True)
+    scenario_id = Column(String, nullable=False, index=True)
+    telemetry_source = Column(String, nullable=False, default="fixture_replay")
+    log_server_run_id = Column(String, nullable=True)
+    workflow = Column(String, nullable=False, index=True)
+    status = Column(String, nullable=False, default="queued", index=True)
+    diagnosis_status = Column(String, nullable=True)
+    retry_count = Column(Integer, nullable=False, default=0)
+    parent_investigation_id = Column(String, nullable=True, index=True)
+    langsmith_trace_id = Column(String, nullable=True)
+    initial_incident_json = Column(FLEX_JSON, nullable=False)
+    steps_json = Column(FLEX_JSON, nullable=False, default=list)
+    tool_events_json = Column(FLEX_JSON, nullable=False, default=list)
+    evidence_json = Column(FLEX_JSON, nullable=False, default=list)
+    guardrail_json = Column(FLEX_JSON, nullable=True)
+    report_json = Column(FLEX_JSON, nullable=True)
+    metrics_json = Column(FLEX_JSON, nullable=True)
+    linked_pr_json = Column(FLEX_JSON, nullable=True)
+    human_feedback = Column(String, nullable=True)
+    confirmed_root_cause = Column(Text, nullable=True)
+    feedback_updated_at = Column(DateTime, nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)

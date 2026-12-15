@@ -12,14 +12,25 @@ Register in app/main.py:
 """
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import func
-from typing import Optional
+from typing import Any, Literal, Optional
 
-from app.control.models import Project
+from app.control.models import Project, ProjectIntegration
 from app.data.models import Incident
-from app.serving.models import Analysis
+from app.serving.live_incident_runner import (
+    DailyProjectInvestigationLimitError,
+    _collect_project_secrets,
+    _resolve_project_llm_settings,
+    enforce_project_daily_investigation_limit,
+)
+from app.serving.mcp_guardrails import ToolAuthorizationContext
+from app.serving.models import Analysis, ScenarioInvestigation
+from app.serving.remediation import RemediationPatch, run_remediation_workflow
 from app.shared.database import get_db
+from app.shared.llm import configured_llm_settings, has_llm_credentials
+from app.shared.schemas import IncidentInput
 from app.api.routes_auth import get_current_project
 
 router = APIRouter()
@@ -31,26 +42,8 @@ def analyze_existing_incident(
     project: Project = Depends(get_current_project),
     db: Session = Depends(get_db),
 ):
-    """Run a pending incident through the active local model on demand."""
+    """Run an incident through the deterministic investigation pipeline on demand."""
     incident = _get_incident_or_404(incident_id, project.id, db)
-
-    from app.serving.model_runtime import get_model_runtime
-
-    try:
-        runtime = get_model_runtime().resolve_project_model(
-            project.id, project=project
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Model runtime could not be resolved: {exc}",
-        ) from exc
-    if not runtime.provider_available:
-        warnings = "; ".join(runtime.validation_warnings) or "no active loadable adapter"
-        raise HTTPException(
-            status_code=409,
-            detail=f"Model is not ready to analyze this incident: {warnings}",
-        )
 
     try:
         from app.serving.orchestrator import analyze_incident
@@ -87,6 +80,152 @@ def analyze_existing_incident(
     }
 
 
+class LiveInvestigateRequest(BaseModel):
+    workflow: Literal["deterministic", "single_call_llm", "agentic"] = "deterministic"
+
+
+@router.post("/live/incidents/{incident_id}/investigate")
+def investigate_live_incident(
+    incident_id: str,
+    body: LiveInvestigateRequest,
+    project: Project = Depends(get_current_project),
+    db: Session = Depends(get_db),
+):
+    """Run an authenticated live investigation using the project's configured observability provider (Grafana by default)."""
+    from app.serving.agentic_investigator import run_agentic_investigation
+    from app.serving.deterministic_investigator import run_deterministic_investigation
+    from app.serving.evidence_provider import (
+        GrafanaLiveProvider,
+        resolve_project_grafana_config,
+    )
+    from app.serving.single_call_investigator import run_single_call_investigation
+
+    incident = _get_incident_or_404(incident_id, project.id, db)
+    try:
+        enforce_project_daily_investigation_limit(db, project)
+    except DailyProjectInvestigationLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    grafana_config = resolve_project_grafana_config(
+        db, project, service_fallback=incident.source
+    )
+    if grafana_config is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Configure project observability integration (Grafana MCP) in Integrations before running a live investigation.",
+        )
+
+    llm_ready, project_llm_settings = _resolve_project_llm_settings(db, project)
+    if body.workflow != "deterministic" and not llm_ready:
+        raise HTTPException(
+            status_code=503,
+            detail="LLM credentials (Groq) are not configured in Settings or environment.",
+        )
+
+    integrations = (
+        db.query(ProjectIntegration)
+        .filter(ProjectIntegration.project_id == project.id)
+        .all()
+    )
+    extra_secrets = _collect_project_secrets(integrations)
+    auth_context = ToolAuthorizationContext.from_project_integrations(
+        project_id=project.id,
+        workflow="investigation",
+        integrations=integrations,
+        allowed_services=[incident.source],
+        strict_mcp_intersection=True,
+    )
+
+    inc_input = IncidentInput(
+        incident_id=incident.id,
+        project_id=incident.project_id,
+        source=incident.source,
+        environment=incident.environment or "prod",
+        signature=incident.signature,
+        count=int(incident.count or 1),
+        first_seen=incident.first_seen,
+        last_seen=incident.last_seen,
+        sample_lines=list(incident.sample_lines or []),
+        metadata={"telemetry_mode": "live_grafana_loki"},
+    )
+    provider = GrafanaLiveProvider(
+        project=project, incident=inc_input, grafana_config=grafana_config
+    )
+    settings = project_llm_settings or configured_llm_settings()
+
+    if body.workflow == "deterministic":
+        report = run_deterministic_investigation(provider)
+    elif body.workflow == "single_call_llm":
+        report = run_single_call_investigation(provider, settings=settings)
+    else:
+        report = run_agentic_investigation(
+            provider,
+            settings=settings,
+            auth_context=auth_context,
+            extra_secrets=extra_secrets,
+        )
+
+    return {
+        "incident_id": incident.id,
+        "telemetry_mode": "live_grafana_loki",
+        "report": report.model_dump(mode="json"),
+    }
+
+
+class RemediateInvestigationRequest(BaseModel):
+    repository: str = Field(..., min_length=3, max_length=200)
+    base_branch: str = "main"
+    base_sha: str = Field(..., min_length=4, max_length=80)
+    title: str = ""
+    summary: str = ""
+    changed_files: dict[str, str] = Field(default_factory=dict)
+    test_command: list[str] = Field(default_factory=list)
+
+
+@router.post("/investigations/{investigation_id}/remediate")
+def remediate_investigation(
+    investigation_id: str,
+    body: RemediateInvestigationRequest,
+    project: Project = Depends(get_current_project),
+    db: Session = Depends(get_db),
+):
+    """Validate and optionally create a draft PR for an evidence-supported investigation."""
+    inv = (
+        db.query(ScenarioInvestigation)
+        .filter(
+            ScenarioInvestigation.id == investigation_id,
+            ScenarioInvestigation.project_id == project.id,
+        )
+        .first()
+    )
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    incident = (
+        db.query(Incident)
+        .filter(Incident.id == inv.incident_id, Incident.project_id == project.id)
+        .first()
+        if inv.incident_id
+        else None
+    )
+    patch = RemediationPatch(
+        repository=body.repository,
+        base_branch=body.base_branch,
+        base_sha=body.base_sha,
+        title=body.title,
+        summary=body.summary,
+        changed_files=body.changed_files,
+        test_command=body.test_command,
+    )
+    return run_remediation_workflow(
+        db,
+        project=project,
+        investigation=inv,
+        patch=patch,
+        incident=incident,
+    )
+
+
 # ---------------------------------------------------------------------------
 # /incidents/{id}/evidence
 # ---------------------------------------------------------------------------
@@ -121,7 +260,6 @@ def get_evidence(
                 "gathered_at": run.started_at.isoformat(),
                 "evidence_samples": run.evidence_samples,
                 "evidence_related_count": run.evidence_related_count,
-                "evidence_runbook": run.evidence_runbook,
                 "snapshot": run.evidence_snapshot,
                 "tool_calls": run.tool_calls or [],
                 "iterations": run.iterations,
@@ -141,7 +279,6 @@ def get_evidence(
         "gathered_at": evidence.gathered_at.isoformat(),
         "evidence_samples": len(evidence.sample_lines),
         "evidence_related_count": len(evidence.related_incidents),
-        "evidence_runbook": evidence.runbook_name,
         "snapshot": evidence.as_prompt_context(),
         "tool_calls": [],
         "iterations": 0,
@@ -159,16 +296,6 @@ def get_evidence(
             }
             for r in evidence.related_incidents
         ],
-        "runbook": (
-            {
-                "id": evidence.runbook_id,
-                "name": evidence.runbook_name,
-                "score": evidence.runbook_score,
-                "steps": evidence.runbook_steps,
-            }
-            if evidence.runbook_id
-            else None
-        ),
         "root_cause": (
             {
                 "incident_id": evidence.root_cause_id,
@@ -283,7 +410,6 @@ def get_investigation(
             "ticket_title": analysis.ticket_title,
             "ticket_body": analysis.ticket_body,
             "analysis_source": analysis.analysis_source,
-            "matched_runbook_id": analysis.matched_runbook_id,
         }
 
     try:
@@ -302,7 +428,6 @@ def get_investigation(
                 "evidence": {
                     "samples": run.evidence_samples,
                     "related_incidents": run.evidence_related_count,
-                    "runbook_matched": run.evidence_runbook,
                 },
                 "agent": {
                     "iterations": run.iterations,

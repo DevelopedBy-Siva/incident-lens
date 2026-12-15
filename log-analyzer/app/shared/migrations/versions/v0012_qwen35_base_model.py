@@ -1,6 +1,6 @@
 from sqlalchemy import inspect, text
 
-from app.shared.model_config import DEFAULT_BASE_MODEL
+DEFAULT_BASE_MODEL = "Qwen/Qwen3.5-4B"
 
 VERSION = "0012_qwen35_base_model"
 

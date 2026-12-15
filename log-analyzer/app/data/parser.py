@@ -1,4 +1,4 @@
-"""Parse the plain-text log format used by Datadog and the demo streamer."""
+"""Parse the plain-text log format used by observability streams and the testbed streamer."""
 
 from __future__ import annotations
 

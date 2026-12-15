@@ -33,13 +33,6 @@ class EvidenceBundle:
 
     related_incidents: list[RelatedIncident] = field(default_factory=list)
 
-    runbook_id: Optional[str] = None
-    runbook_name: Optional[str] = None
-    runbook_steps: list[str] = field(default_factory=list)
-    runbook_score: float = 0.0
-    runbook_selection_source: Optional[str] = None
-    candidate_runbooks: list[str] = field(default_factory=list)
-
     root_cause_id: Optional[str] = None
     root_cause_signature: Optional[str] = None
     root_cause_explanation: Optional[str] = None

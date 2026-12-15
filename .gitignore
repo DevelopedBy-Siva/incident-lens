@@ -181,5 +181,3 @@ cython_debug/
 .pypirc
 
 .DS_Store
-datasets/
-artifacts/

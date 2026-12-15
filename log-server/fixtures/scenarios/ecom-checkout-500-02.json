@@ -1,0 +1,121 @@
+{
+  "scenario_id": "ecom-checkout-500-02",
+  "title": "checkout-api HTTP 500 spike with incomplete telemetry",
+  "description": "Alert triggered for elevated HTTP 500 responses on checkout-api during a telemetry gap.",
+  "allowed_services": [
+    "checkout-api",
+    "orders-db",
+    "api-gateway",
+    "inventory-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-500-02",
+    "project_id": "ecom-prod",
+    "source": "checkout-api",
+    "environment": "prod",
+    "signature": "checkout-api-http-5xx-spike-2",
+    "count": 19,
+    "first_seen": "2026-11-14T19:08:00Z",
+    "last_seen": "2026-11-14T19:12:00Z",
+    "sample_lines": [
+      "2026-11-14T19:08:10Z ALERT [checkout-api] HTTP 500 error rate elevated at 12.1% (threshold 2.0%).",
+      "2026-11-14T19:09:15Z ERROR [checkout-api] POST /api/v1/checkout status=500 internal error"
+    ],
+    "metadata": {
+      "alert_name": "checkout_http_5xx_high",
+      "http_500_rate_pct": 12.1,
+      "region": "us-east-1"
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [
+    "traces"
+  ],
+  "unavailable_metrics": {
+    "checkout-api": [
+      "db_pool_utilization_pct",
+      "concurrent_requests"
+    ],
+    "orders-db": [
+      "db_cpu_pct",
+      "db_query_latency_ms",
+      "db_active_connections"
+    ]
+  },
+  "logs": [
+    {
+      "evidence_id": "ev-log-0201",
+      "timestamp": "2026-11-14T19:07:30Z",
+      "service": "checkout-api",
+      "level": "WARN",
+      "message": "PromoCodeCache miss for code WINTER10; falling back to origin catalog lookup",
+      "attributes": { "component": "promo-cache" }
+    },
+    {
+      "evidence_id": "ev-log-0202",
+      "timestamp": "2026-11-14T19:09:15Z",
+      "service": "checkout-api",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500 internal server error",
+      "attributes": { "status": 500 }
+    },
+    {
+      "evidence_id": "ev-log-0203",
+      "timestamp": "2026-11-14T19:10:02Z",
+      "service": "checkout-api",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500 request failed during order submission",
+      "attributes": { "status": 500 }
+    },
+    {
+      "evidence_id": "ev-log-0204",
+      "timestamp": "2026-11-14T19:10:45Z",
+      "service": "api-gateway",
+      "level": "ERROR",
+      "message": "Upstream checkout-api returned 500 for POST /api/v1/checkout",
+      "attributes": { "status": 500, "upstream": "checkout-api" }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-met-0201",
+      "timestamp": "2026-11-14T19:05:00Z",
+      "service": "checkout-api",
+      "metric": "request_rate_rps",
+      "value": 195.0,
+      "unit": "req/s",
+      "dimensions": { "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-met-0202",
+      "timestamp": "2026-11-14T19:10:00Z",
+      "service": "checkout-api",
+      "metric": "request_rate_rps",
+      "value": 240.0,
+      "unit": "req/s",
+      "dimensions": { "route": "/api/v1/checkout" }
+    },
+    {
+      "evidence_id": "ev-met-0203",
+      "timestamp": "2026-11-14T19:10:00Z",
+      "service": "checkout-api",
+      "metric": "http_500_rate_pct",
+      "value": 12.1,
+      "unit": "percent",
+      "dimensions": { "route": "/api/v1/checkout" }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-dep-0201",
+      "timestamp": "2026-11-11T14:00:00Z",
+      "service": "checkout-api",
+      "version": "v2.14.3",
+      "status": "succeeded",
+      "summary": "Update receipt email copy template",
+      "author": "ci-bot",
+      "commit": "a1b2c3d"
+    }
+  ],
+  "traces": []
+}

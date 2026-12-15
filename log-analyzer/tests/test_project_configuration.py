@@ -48,57 +48,42 @@ class ProjectConfigurationApiTests(unittest.TestCase):
         self.db.close()
         self.engine.dispose()
 
-    def test_datadog_verification_uses_proposed_values_without_saving(self):
-        captured = {}
-
-        class VerifyingConnector:
-            def __init__(self, config, page_size):
-                captured["config"] = config
-                captured["page_size"] = page_size
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return None
-
-            def verify_access(self, start, end):
-                captured["verified"] = start < end
-
-        payload = {
-            "datadog_api_key": "api-key",
-            "datadog_app_key": "app-key",
-            "datadog_site": "datadoghq.com",
-            "datadog_query": "status:error",
-            "datadog_service": "checkout",
-        }
-        with patch.object(routes_auth, "DatadogLogConnector", VerifyingConnector):
-            response = self.client.post(
-                "/api/auth/settings/datadog/verify", json=payload
-            )
-
+    def test_default_observability_provider_is_grafana_and_unconfigured_by_default(self):
+        response = self.client.get("/api/auth/settings/status")
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["valid"])
-        self.assertTrue(captured["verified"])
-        self.assertEqual(captured["config"].service_filter, "checkout")
-        self.db.refresh(self.project)
-        self.assertIsNone(self.project.datadog_api_key)
+        body = response.json()
+        self.assertEqual(body["observability"]["provider"], "grafana")
+        self.assertFalse(body["observability"]["configured"])
 
-    def test_global_environment_does_not_make_project_configured(self):
-        with patch.dict(
-            "os.environ",
-            {
-                "DATADOG_API_KEY": "global-api",
-                "DATADOG_APP_KEY": "global-app",
-                "DATADOG_SITE": "datadoghq.com",
-                "DATADOG_QUERY": "status:error",
-                "DATADOG_SERVICE": "checkout",
+    def test_update_settings_email_only(self):
+        response = self.client.put(
+            "/api/auth/settings",
+            json={"user_email": "oncall@shopeasy.io"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["project"]["user_email"], "oncall@shopeasy.io")
+
+    def test_update_settings_groq_llm_provider(self):
+        bad = self.client.put(
+            "/api/auth/settings",
+            json={"llm_provider": "openai", "llm_model": "gpt-4o-mini"},
+        )
+        self.assertEqual(bad.status_code, 422)
+
+        ok = self.client.put(
+            "/api/auth/settings",
+            json={
+                "llm_provider": "groq",
+                "llm_model": "llama-3.3-70b-versatile",
+                "llm_api_key": "gsk_test_groq_secret_key_123456",
             },
-        ):
-            response = self.client.get("/api/auth/settings/status")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertFalse(response.json()["datadog"]["configured"])
+        )
+        self.assertEqual(ok.status_code, 200)
+        proj = ok.json()["project"]
+        self.assertEqual(proj["llm_provider"], "groq")
+        self.assertEqual(proj["llm_model"], "llama-3.3-70b-versatile")
+        self.assertTrue(proj["llm_api_key_configured"])
+        self.assertEqual(proj["llm_api_key"], "••••••")
 
     def test_clear_deletes_only_current_project_incident_data(self):
         incident = Incident(

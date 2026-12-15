@@ -1,1 +1,1 @@
-"""Serving plane: runbooks, inference, policy, actions, and verification."""
+"""Serving plane: triage, policy, actions, and verification."""

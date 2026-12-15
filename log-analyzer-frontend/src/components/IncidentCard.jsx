@@ -1,6 +1,8 @@
 import React, { useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
+  ArrowUpRight,
   Clock,
   CheckCircle,
   XCircle,
@@ -12,11 +14,11 @@ import {
   Zap,
   RotateCcw,
   GitBranch,
+  GitPullRequest,
   Terminal,
   BrainCircuit,
 } from "lucide-react";
 import { incidentsAPI } from "../services/api";
-import { displayModelName } from "./modelLifecycle/ModelUi";
 
 const SEVERITY_STYLES = {
   critical: "bg-red-500/15 text-google-red border border-google-red/30",
@@ -87,7 +89,7 @@ function TrailSection({ icon: Icon, label, children, accent = "sky" }) {
   );
 }
 
-function AgentTrail({ incidentId, modelInfo, analysisSource }) {
+function AgentTrail({ incidentId }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -129,45 +131,9 @@ function AgentTrail({ incidentId, modelInfo, analysisSource }) {
 
   return (
     <div className="mt-3 space-y-2">
-      <TrailSection icon={BrainCircuit} label="Model information" accent="blue">
-        <div className="grid grid-cols-2 gap-3 text-xs">
-          <div>
-            <div className="text-google-muted">Inference model</div>
-            <div className="text-google-text mt-0.5 capitalize">
-              {displayModelName(modelInfo?.base_model)}
-            </div>
-          </div>
-          <div>
-            <div className="text-google-muted">Custom model</div>
-            <div className="text-google-text mt-0.5">
-              {modelInfo?.active_artifact_version || "Not used"}
-            </div>
-          </div>
-          <div>
-            <div className="text-google-muted">Custom model version</div>
-            <div className="text-google-text mt-0.5">
-              {modelInfo?.active_artifact_version || "—"}
-            </div>
-          </div>
-          <div>
-            <div className="text-google-muted">Decision source</div>
-            <div className="text-google-text mt-0.5">
-              {analysisSource === "runbook"
-                ? "Runbook"
-                : analysisSource
-                  ? "Local Runtime"
-                  : "Pending"}
-            </div>
-          </div>
-        </div>
-        <p className="text-xs text-google-muted mt-2">
-          The model setup used to analyze this incident.
-        </p>
-      </TrailSection>
-
       {inv && (
         <TrailSection icon={Search} label="Evidence gathered" accent="sky">
-          <div className="grid grid-cols-3 gap-2 text-xs">
+          <div className="grid grid-cols-2 gap-2 text-xs">
             <div className="bg-google-subtle rounded p-2 text-center">
               <div className="text-google-text font-medium">
                 {inv.evidence.samples}
@@ -179,12 +145,6 @@ function AgentTrail({ incidentId, modelInfo, analysisSource }) {
                 {inv.evidence.related_incidents}
               </div>
               <div className="text-google-muted">related incidents</div>
-            </div>
-            <div className="bg-google-subtle rounded p-2 text-center">
-              <div className="text-google-text font-medium">
-                {inv.evidence.runbook_matched || "none"}
-              </div>
-              <div className="text-google-muted">runbook</div>
             </div>
           </div>
         </TrailSection>
@@ -201,18 +161,17 @@ function AgentTrail({ incidentId, modelInfo, analysisSource }) {
               <span>Source</span>
               <span
                 className={`px-1.5 py-0.5 rounded text-xs ${
-                  inv.agent.analysis_source === "runbook"
+                  inv.agent.analysis_source === "rules"
                     ? "bg-green-500/15 text-google-green"
                     : "bg-google-blue/10 text-google-blue"
                 }`}
               >
-                {inv.agent.analysis_source === "runbook"
-                  ? "Runbook match"
+                {inv.agent.analysis_source === "rules"
+                  ? "Deterministic rules"
                   : "AI analysis"}
               </span>
             </div>
-            {inv.agent.analysis_source !== "runbook" && (
-              <>
+            <>
                 <div className="flex justify-between text-google-muted">
                   <span>Analysis steps</span>
                   <span className="text-google-text">{inv.agent.iterations}</span>
@@ -242,8 +201,7 @@ function AgentTrail({ incidentId, modelInfo, analysisSource }) {
                     investigation could not finish.
                   </div>
                 )}
-              </>
-            )}
+            </>
           </div>
         </TrailSection>
       )}
@@ -356,7 +314,7 @@ function AgentTrail({ incidentId, modelInfo, analysisSource }) {
   );
 }
 
-function IncidentCard({ incident, analysis, modelInfo, onClose, onIgnore, onAnalyze }) {
+function IncidentCard({ incident, analysis, onClose, onIgnore, onAnalyze }) {
   const [isProcessing, setIsProcessing] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [trailOpen, setTrailOpen] = useState(false);
@@ -400,6 +358,11 @@ function IncidentCard({ incident, analysis, modelInfo, onClose, onIgnore, onAnal
       <div className="px-5 pt-5 pb-4">
         <div className="flex justify-between items-start mb-4">
           <div className="flex items-center gap-2 flex-wrap">
+            {incident.priority && (
+              <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-google-text text-white">
+                {incident.priority}
+              </span>
+            )}
             <span
               className={`px-2.5 py-1 rounded-full text-xs font-semibold ${severityClass(displaySeverity)}`}
             >
@@ -408,15 +371,29 @@ function IncidentCard({ incident, analysis, modelInfo, onClose, onIgnore, onAnal
             <span className="px-2.5 py-1 bg-google-blue/10 text-google-blue border border-google-blue/20 rounded-full text-xs font-semibold">
               {incident.count}×
             </span>
+            {incident.linked_prs?.length > 0 && (
+              <span className="px-2 py-1 bg-google-subtle text-google-text border border-google-border rounded text-xs flex items-center gap-1">
+                <GitPullRequest size={10} /> PR #{incident.linked_prs[0].pr_number}
+              </span>
+            )}
             {incident.root_cause_incident_id && (
               <span className="px-2 py-1 bg-amber-50 text-amber-700 border border-amber-300/20 rounded text-xs flex items-center gap-1">
                 <GitBranch size={10} /> cascade
               </span>
             )}
           </div>
-          <div className="flex items-center text-xs text-google-muted gap-1">
-            <Clock size={11} />
-            {fmt(incident.last_seen)}
+          <div className="flex items-center text-xs text-google-muted gap-3">
+            <span className="inline-flex items-center gap-1">
+              <Clock size={11} />
+              {fmt(incident.last_seen)}
+            </span>
+            <Link
+              to={`/incidents/${incident.id}`}
+              className="inline-flex items-center gap-1 font-medium text-google-blue hover:underline"
+            >
+              <span>Open</span>
+              <ArrowUpRight size={12} />
+            </Link>
           </div>
         </div>
 
@@ -429,13 +406,43 @@ function IncidentCard({ incident, analysis, modelInfo, onClose, onIgnore, onAnal
         )}
 
         <div className="mb-4">
-          <p className="text-sm font-medium text-google-text">{incident.source || "Unknown service"}</p>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Link
+              to={`/incidents/${incident.id}`}
+              className="text-sm font-semibold text-google-text hover:underline"
+            >
+              {incident.title || incident.monitor_name || incident.source || "Unknown service"}
+            </Link>
+            <span className="text-xs font-mono text-google-muted">
+              {incident.source}
+            </span>
+          </div>
+          {incident.detection_rule && (
+            <p className="mt-1 text-[11px] font-mono text-google-muted truncate">
+              Monitor rule: {incident.detection_rule}
+            </p>
+          )}
           <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-google-muted">
-            {incident.sample_lines?.[0] || "No log sample was retained for this incident."}
+            {incident.sample_lines?.[0] || "No alert sample was retained for this incident."}
           </p>
-          {!hasCompleteAnalysis && (
+          {incident.latest_investigation && (
+            <div className="mt-2">
+              <Link
+                to={`/investigations/${incident.latest_investigation.investigation_id}`}
+                className="inline-flex items-center gap-1.5 rounded-full border border-google-border bg-google-subtle px-2.5 py-0.5 text-[11px] font-medium text-google-text hover:bg-google-hover"
+              >
+                <span>{incident.latest_investigation.display_id}</span>
+                <span>·</span>
+                <span className="capitalize">{incident.latest_investigation.status}</span>
+                {incident.latest_investigation.diagnosis_status && (
+                  <span>({incident.latest_investigation.diagnosis_status})</span>
+                )}
+              </Link>
+            </div>
+          )}
+          {!hasCompleteAnalysis && !incident.latest_investigation && (
             <p className="mt-2 text-xs text-google-muted">
-              Analysis pending — the incident has been recorded and is awaiting a completed agent result.
+              Awaiting investigation — open the incident to trigger or inspect alert history.
             </p>
           )}
         </div>
@@ -454,12 +461,12 @@ function IncidentCard({ incident, analysis, modelInfo, onClose, onIgnore, onAnal
               </div>
               <span
                 className={`ml-3 shrink-0 px-2 py-0.5 rounded text-xs font-medium ${
-                  analysis.analysis_source === "runbook"
+                  analysis.analysis_source === "rules"
                     ? "bg-green-500/15 text-google-green"
                     : "bg-google-blue/10 text-google-blue"
                 }`}
               >
-                {analysis.analysis_source === "runbook" ? "Runbook" : "AI"}
+                {analysis.analysis_source === "rules" ? "Rules" : "AI"}
               </span>
             </div>
 
@@ -583,11 +590,7 @@ function IncidentCard({ incident, analysis, modelInfo, onClose, onIgnore, onAnal
 
       {detailsOpen && trailOpen && (
         <div className="px-5 pb-5 pt-3 border-t border-google-border bg-google-subtle">
-          <AgentTrail
-            incidentId={incident.id}
-            modelInfo={modelInfo}
-            analysisSource={analysis?.analysis_source}
-          />
+          <AgentTrail incidentId={incident.id} />
         </div>
       )}
     </article>

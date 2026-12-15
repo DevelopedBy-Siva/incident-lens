@@ -1,71 +1,22 @@
-# Log Server
+# Synthetic Telemetry Server (`log-server`)
 
-A small FastAPI service that streams realistic application logs from
-`data/data.log` to Datadog Logs.
+Standalone FastAPI telemetry and scenario replay server used by IncidentLens in controlled testbed runs and demos.
 
-## What it does
+## What It Does
+- Loads bounded scenario packs from `fixtures/scenarios/` (never evaluation ground-truth files).
+- Manages isolated, reproducible scenario replay runs (`MAX_ACTIVE_RUNS = 20`) with `POST /runs`, `POST /runs/{run_id}/advance`, `POST /runs/{run_id}/reset`, and `DELETE /runs/{run_id}`.
+- Serves normalized read-only observability and database telemetry endpoints:
+  - `POST /runs/{run_id}/tools/search_logs`
+  - `POST /runs/{run_id}/tools/get_metrics` (and `/query_metrics`)
+  - `POST /runs/{run_id}/tools/get_deployments`
+  - `POST /runs/{run_id}/tools/get_traces`
+  - `POST /runs/{run_id}/tools/get_connection_stats` (Supabase controlled testbed)
+  - `POST /runs/{run_id}/tools/get_lock_waits` (Supabase controlled testbed)
+  - `POST /runs/{run_id}/tools/get_slow_queries` (Supabase controlled testbed)
+- Optionally pushes released scenario logs or `data/data.log` lines to Grafana Loki HTTP intake (`POST /runs/{run_id}/ship-grafana`, `POST /api/start`, `POST /api/stop`).
 
-- Reads one log line at a time from `data/data.log`
-- Preserves the mix of info, warning, and error logs from the file
-- Sends logs directly to the Datadog HTTP intake API
-- Preserves the structured text format consumed by the IncidentLens parser
-
-## Data flow
-
-```text
-data/data.log
-      |
-      v
-Datadog HTTP intake
-      |
-      v
-Datadog Logs
-      |
-      v
-IncidentLens Log Source Connector
-```
-
-The streamer has no environment configuration. The start request supplies its
-write-only Datadog API key and service through request headers. The optional
-site header defaults to `datadoghq.com`. The
-analyzer proxy fills these headers from the authenticated project's database
-configuration. Logs are always tagged as `env:prod`.
-
-## Run locally
-
+## Running Tests
 ```bash
-uvicorn server:app --host 0.0.0.0 --port 5001 --reload
-```
-
-- API: [http://localhost:5001](http://localhost:5001)
-- Docs: [http://localhost:5001/docs](http://localhost:5001/docs)
-
-## API
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| POST | `/api/start` | Start streaming `data/data.log` |
-| POST | `/api/stop` | Stop generation |
-
-Start the file streamer:
-
-```bash
-curl -X POST "http://localhost:5001/api/start?duration=60&interval_seconds=0.25" \
-  -H "X-Datadog-API-Key: your-write-api-key" \
-  -H "X-Datadog-Site: datadoghq.com" \
-  -H "X-Datadog-Service: project-1-api"
-```
-
-## View logs
-
-In Datadog Log Explorer, query:
-
-```text
-service:project-1-api
-```
-
-Useful refinements:
-
-```text
-service:project-1-api status:error
+cd log-server
+../log-analyzer/.venv/bin/python -m pytest tests/test_scenarios.py -v
 ```

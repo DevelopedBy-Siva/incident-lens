@@ -1,0 +1,80 @@
+{
+  "scenario_id": "ecom-inc-15",
+  "title": "checkout-service elevated HTTP 500 error rate",
+  "description": "Automated alert: checkout-service HTTP 5xx error rate and p95 latency breached SLO thresholds.",
+  "allowed_services": [
+    "api-gateway",
+    "checkout-service",
+    "payment-service",
+    "inventory-service",
+    "order-service",
+    "postgresql",
+    "redis",
+    "external-payment-api"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-15",
+    "project_id": "ecom-prod",
+    "source": "checkout-service",
+    "environment": "prod",
+    "signature": "ecom-inc-15-checkout-5xx-slo-breach",
+    "count": 56,
+    "first_seen": "2026-11-17T16:56:00Z",
+    "last_seen": "2026-11-17T17:02:00Z",
+    "sample_lines": [
+      "2026-11-17T16:57:00Z ALERT [checkout-service] HTTP 5xx error rate=21.0% (threshold=2.0%) p95_latency=2840ms",
+      "2026-11-17T16:59:00Z ERROR [checkout-service] POST /api/v1/checkout failed status=500 request_id=req-ecom-inc-15"
+    ],
+    "metadata": {
+      "alert_name": "checkout_http_5xx_slo_breach",
+      "http_5xx_rate_pct": 21.0,
+      "p95_latency_ms": 2840,
+      "region": "us-east-1"
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [
+    "traces"
+  ],
+  "unavailable_metrics": {
+    "redis": [
+      "memory_utilization_pct",
+      "oom_errors_count",
+      "evicted_keys_per_sec"
+    ]
+  },
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-15-log-01",
+      "timestamp": "2026-11-17T16:58:00Z",
+      "service": "checkout-service",
+      "level": "ERROR",
+      "message": "UpstreamDependencyError: service=inventory-service timed out after 2500ms",
+      "attributes": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-15-log-02",
+      "timestamp": "2026-11-17T16:59:00Z",
+      "service": "api-gateway",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500",
+      "attributes": {
+        "status": 500
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-15-met-01",
+      "timestamp": "2026-11-17T16:59:00Z",
+      "service": "checkout-service",
+      "metric": "http_500_rate_pct",
+      "value": 14.6,
+      "unit": "percent",
+      "dimensions": {}
+    }
+  ],
+  "deployments": [],
+  "traces": []
+}

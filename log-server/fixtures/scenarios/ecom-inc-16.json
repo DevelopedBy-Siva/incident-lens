@@ -1,0 +1,247 @@
+{
+  "scenario_id": "ecom-inc-16",
+  "title": "checkout-service elevated HTTP 500 error rate",
+  "description": "Automated alert: checkout-service HTTP 5xx error rate and p95 latency breached SLO thresholds.",
+  "allowed_services": [
+    "api-gateway",
+    "checkout-service",
+    "payment-service",
+    "inventory-service",
+    "order-service",
+    "postgresql",
+    "redis",
+    "external-payment-api"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-16",
+    "project_id": "ecom-prod",
+    "source": "checkout-service",
+    "environment": "prod",
+    "signature": "ecom-inc-16-checkout-5xx-slo-breach",
+    "count": 56,
+    "first_seen": "2026-11-17T17:56:00Z",
+    "last_seen": "2026-11-17T18:02:00Z",
+    "sample_lines": [
+      "2026-11-17T17:57:00Z ALERT [checkout-service] HTTP 5xx error rate=21.0% (threshold=2.0%) p95_latency=2840ms",
+      "2026-11-17T17:59:00Z ERROR [checkout-service] POST /api/v1/checkout failed status=500 request_id=req-ecom-inc-16"
+    ],
+    "metadata": {
+      "alert_name": "checkout_http_5xx_slo_breach",
+      "http_5xx_rate_pct": 21.0,
+      "p95_latency_ms": 2840,
+      "region": "us-east-1"
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-16-log-01",
+      "timestamp": "2026-11-17T17:45:00Z",
+      "service": "inventory-service",
+      "level": "INFO",
+      "message": "POST /api/v1/reserve status=200 duration=14ms sku=sku-4410",
+      "attributes": {
+        "status": 200
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-log-02",
+      "timestamp": "2026-11-17T17:57:00Z",
+      "service": "redis",
+      "level": "ERROR",
+      "message": "OOM command not allowed when used memory > 'maxmemory' (used_memory=4294912000 maxmemory=4294967296)",
+      "attributes": {
+        "error": "OOM"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-log-03",
+      "timestamp": "2026-11-17T17:58:00Z",
+      "service": "inventory-service",
+      "level": "ERROR",
+      "message": "CacheLockError: SET inv:lock:sku-4410 failed error=OOM command not allowed when used memory > 'maxmemory'",
+      "attributes": {
+        "key": "inv:lock:sku-4410"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-log-04",
+      "timestamp": "2026-11-17T17:59:00Z",
+      "service": "checkout-service",
+      "level": "ERROR",
+      "message": "UpstreamDependencyError: service=inventory-service route=/api/v1/reserve status=503 duration_ms=2510",
+      "attributes": {
+        "status": 503,
+        "downstream": "inventory-service"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-log-05",
+      "timestamp": "2026-11-17T18:00:00Z",
+      "service": "api-gateway",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500 upstream=checkout-service",
+      "attributes": {
+        "status": 500
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-log-06",
+      "timestamp": "2026-11-17T17:56:00Z",
+      "service": "payment-service",
+      "level": "INFO",
+      "message": "Gateway health check ok latency=88ms",
+      "attributes": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-log-90",
+      "timestamp": "2026-11-17T17:51:00Z",
+      "service": "payment-service",
+      "level": "WARN",
+      "message": "RetrySucceeded: external-payment-api attempt=2 latency=420ms",
+      "attributes": {}
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-16-met-01",
+      "timestamp": "2026-11-17T17:45:00Z",
+      "service": "redis",
+      "metric": "memory_utilization_pct",
+      "value": 76.4,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-met-02",
+      "timestamp": "2026-11-17T17:58:00Z",
+      "service": "redis",
+      "metric": "memory_utilization_pct",
+      "value": 99.9,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-met-03",
+      "timestamp": "2026-11-17T17:58:00Z",
+      "service": "redis",
+      "metric": "oom_errors_count",
+      "value": 318.0,
+      "unit": "count",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-met-04",
+      "timestamp": "2026-11-17T17:58:00Z",
+      "service": "redis",
+      "metric": "evicted_keys_per_sec",
+      "value": 1420.0,
+      "unit": "keys/s",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-met-05",
+      "timestamp": "2026-11-17T17:59:00Z",
+      "service": "checkout-service",
+      "metric": "http_500_rate_pct",
+      "value": 21.0,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-met-06",
+      "timestamp": "2026-11-17T17:59:00Z",
+      "service": "checkout-service",
+      "metric": "request_rate_rps",
+      "value": 142.0,
+      "unit": "req/s",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-met-07",
+      "timestamp": "2026-11-17T17:59:00Z",
+      "service": "postgresql",
+      "metric": "db_cpu_pct",
+      "value": 31.0,
+      "unit": "percent",
+      "dimensions": {}
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-16-dep-01",
+      "timestamp": "2026-11-16T06:00:00Z",
+      "service": "inventory-service",
+      "version": "v2.3.0",
+      "status": "succeeded",
+      "summary": "Add inventory metrics labels",
+      "author": "dev-2",
+      "commit": "f408c11"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-dep-02",
+      "timestamp": "2026-11-14T18:00:00Z",
+      "service": "checkout-service",
+      "version": "v3.8.1",
+      "status": "succeeded",
+      "summary": "Update order confirmation copy",
+      "author": "dev-1",
+      "commit": "a18c901"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-dep-90",
+      "timestamp": "2026-11-17T14:00:00Z",
+      "service": "order-service",
+      "version": "v2.0.1",
+      "status": "succeeded",
+      "summary": "Add order audit timestamp field",
+      "author": "dev-5",
+      "commit": "91aa102"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-16-trc-01",
+      "trace_id": "tr-ecom-inc-16-chk",
+      "timestamp": "2026-11-17T17:59:00Z",
+      "service": "checkout-service",
+      "operation": "POST /api/v1/checkout",
+      "status": "error",
+      "duration_ms": 2520.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 2520.0,
+          "status": "error",
+          "http_status": 500
+        },
+        {
+          "name": "rpc.inventory-service.reserve",
+          "duration_ms": 2508.0,
+          "status": "error",
+          "http_status": 503
+        }
+      ]
+    },
+    {
+      "evidence_id": "ev-ecom-inc-16-trc-02",
+      "trace_id": "tr-ecom-inc-16-inv",
+      "timestamp": "2026-11-17T17:59:00Z",
+      "service": "inventory-service",
+      "operation": "POST /api/v1/reserve",
+      "status": "error",
+      "duration_ms": 8.4,
+      "spans": [
+        {
+          "name": "redis.command.SET",
+          "duration_ms": 4.2,
+          "status": "error",
+          "error": "OOM command not allowed when used memory > maxmemory"
+        }
+      ]
+    }
+  ]
+}

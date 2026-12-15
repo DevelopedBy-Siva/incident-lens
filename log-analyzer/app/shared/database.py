@@ -26,7 +26,6 @@ def init_db():
     from app.data import models as data_models  # noqa: F401
     from app.serving import models as serving_models  # noqa: F401
     from app.shared.migrations.runner import run_migrations
-    from app.training import models as training_models  # noqa: F401
 
     run_migrations(engine)
     Base.metadata.create_all(bind=engine)

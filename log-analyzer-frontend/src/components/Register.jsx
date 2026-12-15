@@ -22,7 +22,7 @@ function Register() {
       const { access_token, project } = response.data;
       localStorage.setItem("token", access_token);
       localStorage.setItem("project", JSON.stringify(project));
-      navigate("/settings"); // send straight to Settings to complete setup
+      navigate("/integrations"); // send straight to Integrations to connect tools
     } catch (err) {
       const detail = err.response?.data?.detail;
       if (typeof detail === "string") {

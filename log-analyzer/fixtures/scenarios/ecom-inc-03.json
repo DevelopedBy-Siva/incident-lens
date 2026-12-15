@@ -1,0 +1,222 @@
+{
+  "scenario_id": "ecom-inc-03",
+  "title": "checkout-service elevated HTTP 500 error rate",
+  "description": "Automated alert: checkout-service HTTP 5xx error rate and p95 latency breached SLO thresholds.",
+  "allowed_services": [
+    "api-gateway",
+    "checkout-service",
+    "payment-service",
+    "inventory-service",
+    "order-service",
+    "postgresql",
+    "redis",
+    "external-payment-api"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-03",
+    "project_id": "ecom-prod",
+    "source": "checkout-service",
+    "environment": "prod",
+    "signature": "ecom-inc-03-checkout-5xx-slo-breach",
+    "count": 52,
+    "first_seen": "2026-11-16T11:56:00Z",
+    "last_seen": "2026-11-16T12:02:00Z",
+    "sample_lines": [
+      "2026-11-16T11:57:00Z ALERT [checkout-service] HTTP 5xx error rate=19.6% (threshold=2.0%) p95_latency=2810ms",
+      "2026-11-16T11:59:00Z ERROR [checkout-service] POST /api/v1/checkout failed status=500 request_id=req-ecom-inc-03"
+    ],
+    "metadata": {
+      "alert_name": "checkout_http_5xx_slo_breach",
+      "http_5xx_rate_pct": 19.6,
+      "p95_latency_ms": 2810,
+      "region": "us-east-1"
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-03-log-01",
+      "timestamp": "2026-11-16T11:42:00Z",
+      "service": "payment-service",
+      "level": "INFO",
+      "message": "POST /api/v1/payments/authorize status=200 gateway_latency_ms=112",
+      "attributes": {
+        "status": 200
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-log-02",
+      "timestamp": "2026-11-16T11:58:00Z",
+      "service": "payment-service",
+      "level": "ERROR",
+      "message": "ExternalPaymentGatewayError: HTTP 401 unauthorized code=invalid_client_credential client_id=merch_prod_9b4 duration_ms=19",
+      "attributes": {
+        "status": 401,
+        "error_code": "invalid_client_credential",
+        "client_id": "merch_prod_9b4"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-log-03",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "checkout-service",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500 downstream=payment-service status_upstream=502",
+      "attributes": {
+        "status": 500,
+        "downstream": "payment-service"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-log-04",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "external-payment-api",
+      "level": "WARN",
+      "message": "auth_rejected merchant=merch_prod_9b4 status=401 reason=invalid_credential",
+      "attributes": {
+        "http_status": 401
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-log-05",
+      "timestamp": "2026-11-16T12:00:00Z",
+      "service": "api-gateway",
+      "level": "ERROR",
+      "message": "POST /api/v1/checkout status=500 upstream=checkout-service",
+      "attributes": {
+        "status": 500
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-log-06",
+      "timestamp": "2026-11-16T11:55:00Z",
+      "service": "inventory-service",
+      "level": "INFO",
+      "message": "Stock reservation health check ok latency=11ms",
+      "attributes": {}
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-03-met-01",
+      "timestamp": "2026-11-16T11:42:00Z",
+      "service": "payment-service",
+      "metric": "payment_auth_401_rate_pct",
+      "value": 0.0,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-met-02",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "payment-service",
+      "metric": "payment_auth_401_rate_pct",
+      "value": 99.4,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-met-03",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "checkout-service",
+      "metric": "http_500_rate_pct",
+      "value": 19.6,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-met-04",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "checkout-service",
+      "metric": "request_rate_rps",
+      "value": 96.0,
+      "unit": "req/s",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-met-05",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "checkout-service",
+      "metric": "db_pool_utilization_pct",
+      "value": 34.0,
+      "unit": "percent",
+      "dimensions": {}
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-met-06",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "postgresql",
+      "metric": "db_cpu_pct",
+      "value": 28.0,
+      "unit": "percent",
+      "dimensions": {}
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-03-dep-01",
+      "timestamp": "2026-11-16T11:54:00Z",
+      "service": "payment-service",
+      "version": "v4.12.0",
+      "status": "succeeded",
+      "summary": "Rotate merchant client credential configuration and payment SDK",
+      "author": "rel-eng-2",
+      "commit": "d904e2a"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-dep-02",
+      "timestamp": "2026-11-14T12:00:00Z",
+      "service": "checkout-service",
+      "version": "v3.8.1",
+      "status": "succeeded",
+      "summary": "Adjust checkout button spacing",
+      "author": "fe-1",
+      "commit": "f120b08"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-03-trc-01",
+      "trace_id": "tr-ecom-inc-03-chk",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "checkout-service",
+      "operation": "POST /api/v1/checkout",
+      "status": "error",
+      "duration_ms": 42.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 42.0,
+          "status": "error",
+          "http_status": 500
+        },
+        {
+          "name": "rpc.payment-service.authorize",
+          "duration_ms": 28.0,
+          "status": "error"
+        }
+      ]
+    },
+    {
+      "evidence_id": "ev-ecom-inc-03-trc-02",
+      "trace_id": "tr-ecom-inc-03-pay",
+      "timestamp": "2026-11-16T11:59:00Z",
+      "service": "payment-service",
+      "operation": "POST /api/v1/payments/authorize",
+      "status": "error",
+      "duration_ms": 19.0,
+      "spans": [
+        {
+          "name": "http.external-payment-api.charges",
+          "duration_ms": 15.0,
+          "status": "error",
+          "http_status": 401,
+          "error_code": "invalid_client_credential"
+        }
+      ]
+    }
+  ]
+}

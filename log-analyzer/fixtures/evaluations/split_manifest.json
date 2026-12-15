@@ -1,0 +1,36 @@
+{
+  "dev": [
+    "ecom-inc-01",
+    "ecom-inc-02",
+    "ecom-inc-03",
+    "ecom-inc-04",
+    "ecom-inc-05",
+    "ecom-inc-06",
+    "ecom-inc-07",
+    "ecom-inc-08",
+    "ecom-inc-09",
+    "ecom-inc-10",
+    "ecom-inc-11",
+    "ecom-inc-12",
+    "ecom-inc-13",
+    "ecom-inc-14",
+    "ecom-inc-15",
+    "ecom-inc-16",
+    "ecom-inc-17",
+    "ecom-inc-18"
+  ],
+  "held_out": [
+    "ecom-inc-19",
+    "ecom-inc-20",
+    "ecom-inc-21",
+    "ecom-inc-22",
+    "ecom-inc-23",
+    "ecom-inc-24",
+    "ecom-inc-25",
+    "ecom-inc-26",
+    "ecom-inc-27",
+    "ecom-inc-28",
+    "ecom-inc-29",
+    "ecom-inc-30"
+  ]
+}

@@ -237,7 +237,7 @@ def _project(project_id: str):
 
 
 def _provider_event_is_processed(project_id: str, provider_id: str) -> bool:
-    """Return whether a completed Datadog event is already in the ledger."""
+    """Return whether a completed provider event is already in the ledger."""
     from app.data.models import IngestedLog
 
     db = SessionLocal()

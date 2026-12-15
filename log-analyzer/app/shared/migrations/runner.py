@@ -14,6 +14,13 @@ from app.shared.migrations.versions import (
     v0012_qwen35_base_model,
     v0013_ingested_log_ledger,
     v0014_analysis_root_cause,
+    v0015_remove_training_and_local_models,
+    v0016_phase7_scenario_investigations,
+    v0017_scenario_investigation_owner_session,
+    v0018_scenario_telemetry_source,
+    v0019_alerts_integrations_rules_feedback,
+    v0020_grafana_supabase_cleanup,
+    v0021_guardrails_and_remediation_settings,
 )
 
 MIGRATIONS = (
@@ -30,6 +37,13 @@ MIGRATIONS = (
     v0012_qwen35_base_model,
     v0013_ingested_log_ledger,
     v0014_analysis_root_cause,
+    v0015_remove_training_and_local_models,
+    v0016_phase7_scenario_investigations,
+    v0017_scenario_investigation_owner_session,
+    v0018_scenario_telemetry_source,
+    v0019_alerts_integrations_rules_feedback,
+    v0020_grafana_supabase_cleanup,
+    v0021_guardrails_and_remediation_settings,
 )
 
 

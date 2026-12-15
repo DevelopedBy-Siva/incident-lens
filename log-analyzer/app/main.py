@@ -15,11 +15,16 @@ from app.api import (
     routes_auth,
     routes_incidents,
     routes_ingest,
+    routes_integrations,
     routes_investigation,
-    routes_model_management,
+    routes_monitors,
+    routes_phase7,
 )
 from app.control.maintenance import cleanup_all_data
-from app.serving.model_runtime import get_model_runtime
+from app.serving.scenario_runner import (
+    get_investigation_manager,
+    mark_interrupted_investigations,
+)
 from app.shared.database import SessionLocal, init_db
 
 
@@ -30,7 +35,7 @@ def _validate_production_config() -> None:
     }:
         return
 
-    required = ("DATABASE_URL", "CORS_ORIGINS", "SECRET_KEY", "S3_BUCKET")
+    required = ("DATABASE_URL", "CORS_ORIGINS", "SECRET_KEY")
     missing = [name for name in required if not os.getenv(name, "").strip()]
     if missing:
         raise RuntimeError(
@@ -62,40 +67,30 @@ def _should_reset_data_on_startup() -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
-def start_worker():
-    try:
-        from app.data.ingestion.log_source_watcher import run as run_worker
-
-        run_worker()
-    except Exception:
-        logger.exception("[MAIN] Log source watcher stopped unexpectedly")
-
-
-def start_verifier():
-    try:
-        from app.serving.verification import run as run_verifier
-
-        run_verifier()
-    except Exception:
-        logger.exception("[MAIN] Verifier stopped unexpectedly")
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("[MAIN] Starting IncidentLens")
     _validate_production_config()
     init_db()
-    get_model_runtime().initialize()
-    logger.info("[MODEL] Shared local base model loaded")
     if _should_reset_data_on_startup():
         cleanup_all_data()
         logger.warning("[MAIN] RESET_DATA_ON_STARTUP enabled; cleared incident-processing data")
 
-    threading.Thread(target=start_worker, daemon=True).start()
-    threading.Thread(target=start_verifier, daemon=True).start()
-    logger.info("[MAIN] Worker and verifier threads started")
+    db = SessionLocal()
+    try:
+        interrupted_count = mark_interrupted_investigations(db)
+        if interrupted_count:
+            logger.warning(
+                "[MAIN] Marked %d stale scenario investigation(s) as interrupted",
+                interrupted_count,
+            )
+    finally:
+        db.close()
+
+    logger.info("[MAIN] IncidentLens startup complete (alert-driven & testbed mode)")
 
     yield
+    get_investigation_manager().shutdown(wait=False)
     logger.info("[MAIN] Shutting down")
 
 
@@ -116,8 +111,14 @@ app.include_router(routes_auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(routes_ingest.router, prefix="/api", tags=["ingest"])
 app.include_router(routes_incidents.router, prefix="/api", tags=["incidents"])
 app.include_router(routes_investigation.router, prefix="/api", tags=["investigation"])
+app.include_router(routes_integrations.router, prefix="/api", tags=["integrations"])
+app.include_router(routes_monitors.router, prefix="/api", tags=["monitors-and-rules"])
+app.include_router(routes_phase7.router, tags=["scenarios-investigations-evaluations"])
 app.include_router(
-    routes_model_management.router, prefix="/api", tags=["model-management"]
+    routes_phase7.router,
+    prefix="/api",
+    tags=["scenarios-investigations-evaluations"],
+    include_in_schema=False,
 )
 
 
@@ -133,7 +134,14 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    manager = get_investigation_manager()
+    return {
+        "status": "healthy",
+        "worker": {
+            "max_workers": manager.max_workers,
+            "max_concurrent": manager.max_concurrent,
+        },
+    }
 
 
 @app.get("/ready")

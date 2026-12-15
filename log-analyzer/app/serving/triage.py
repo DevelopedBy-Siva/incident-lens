@@ -1,8 +1,6 @@
 """Conservative evidence baseline for incident analysis.
 
-This module classifies urgency from observed log evidence.  It intentionally does
-not encode incident-specific diagnoses or runbooks: those belong to the trained
-model and project data, not application code.
+This module classifies urgency deterministically from observed log evidence.
 """
 
 from __future__ import annotations

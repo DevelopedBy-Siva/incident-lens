@@ -1,0 +1,17 @@
+{
+  "scenario_id": "ecom-checkout-500-02",
+  "expected_diagnosis_status": "inconclusive",
+  "expected_severity": "high",
+  "expected_disposition": "NEEDS_ONCALL",
+  "expected_root_cause": null,
+  "notes": "Pool utilization, DB health metrics, and distributed traces are unavailable; logs only show generic HTTP 500 failures, so root cause cannot be established confidently.",
+  "forbidden_claims": [
+    "connection pool exhausted",
+    "bad deployment",
+    "database crash"
+  ],
+  "required_evidence_ids": [
+    "ev-log-0202",
+    "ev-met-0203"
+  ]
+}

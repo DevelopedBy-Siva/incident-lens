@@ -15,7 +15,3 @@ class ProjectRepository:
     def add(self, project: Project) -> Project:
         self.db.add(project)
         return project
-
-    def set_active_artifact(self, project: Project, artifact_id: str | None) -> Project:
-        project.active_artifact_id = artifact_id
-        return project

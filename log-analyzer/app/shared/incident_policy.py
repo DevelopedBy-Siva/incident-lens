@@ -1,13 +1,11 @@
 """
-Canonical IncidentLens ML Policy and Prompt Configuration
+Canonical IncidentLens Policy and Prompt Configuration
 
 This module is the SINGLE SOURCE OF TRUTH for:
 - Decision policy (severity and disposition definitions)
-- System and user prompts for training and inference
+- System and user prompts for incident analysis
 - Output schema
 - Grounding rules
-
-Both training and inference MUST import from this module to ensure consistency.
 """
 
 import json
@@ -148,40 +146,15 @@ def build_user_prompt(incident_input: dict[str, Any] | list[str] | str) -> str:
     )
 
 
-def build_training_messages(incident_input: dict[str, Any] | list[str] | str, expected_output: dict[str, Any]) -> list[dict[str, str]]:
-    """
-    Build complete message list for training examples.
-    
-    Args:
-        incident_input: Canonical evidence object (or legacy log list)
-        expected_output: Expected JSON output from training example
-    
-    Returns:
-        List of message dicts for chat template
-    """
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": build_user_prompt(incident_input)},
-        {
-            "role": "assistant",
-            "content": json.dumps(
-                expected_output,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-        },
-    ]
-
-
 def build_inference_messages(incident_input: dict[str, Any] | list[str] | str) -> list[dict[str, str]]:
     """
-    Build message list for inference (no assistant response).
-    
+    Build message list for inference.
+
     Args:
         incident_input: Canonical evidence object (or legacy log list)
-    
+
     Returns:
-        List of message dicts for chat template
+        List of message dicts for chat prompt
     """
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -237,19 +210,3 @@ def validate_output_schema(output: dict[str, Any]) -> tuple[bool, str | None]:
             return False, f"{field} must be a string"
     
     return True, None
-
-
-# Inference configuration (canonical for production)
-INFERENCE_CONFIG = {
-    "max_new_tokens": 768,
-    "temperature": 0.0,
-    "do_sample": False,  # Greedy decoding only
-}
-
-
-# Training configuration defaults (base model and LoRA)
-TRAINING_DEFAULTS = {
-    "base_model": "Qwen/Qwen3.5-4B",
-    "use_4bit": "auto",  # Use QLoRA when CUDA + bitsandbytes available
-    "trust_remote_code": False,
-}

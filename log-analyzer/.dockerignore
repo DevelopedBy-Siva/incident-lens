@@ -24,5 +24,11 @@ coverage.xml
 *.db
 data/
 .env
+.env.*
 *.md
 docs/
+tests/
+scripts/
+evals/
+fixtures/evaluations/
+app/evaluation/

@@ -1,0 +1,84 @@
+name: Manual Phase 6 Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Use local mocked LLMs (true) or hosted LLM API (false)"
+        type: boolean
+        required: true
+        default: true
+      confirm_paid_run:
+        description: "Explicit confirmation required when dry_run=false"
+        type: boolean
+        required: true
+        default: false
+      publish_langsmith:
+        description: "Publish dataset and experiment scores to LangSmith"
+        type: boolean
+        required: true
+        default: false
+      llm_model:
+        description: "Hosted LLM model identifier"
+        type: string
+        required: false
+        default: "gpt-4o-mini"
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: log-analyzer
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: log-analyzer/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Phase 6 evaluation suite
+        env:
+          DD_TRACE_ENABLED: "false"
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'openai' }}
+          LLM_MODEL: ${{ inputs.llm_model }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          LANGSMITH_TRACING: ${{ inputs.publish_langsmith }}
+          LANGSMITH_ENDPOINT: ${{ vars.LANGSMITH_ENDPOINT || 'https://api.smith.langchain.com' }}
+          LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+          LANGSMITH_PROJECT: ${{ vars.LANGSMITH_PROJECT || 'incident-lens' }}
+        run: |
+          ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          else
+            ARGS="$ARGS --real"
+            if [ "${{ inputs.confirm_paid_run }}" = "true" ]; then
+              ARGS="$ARGS --confirm-paid-run"
+            fi
+          fi
+          if [ "${{ inputs.publish_langsmith }}" = "true" ]; then
+            ARGS="$ARGS --publish-langsmith"
+          fi
+          python scripts/run_phase6_eval.py $ARGS \
+            --output-json evals/results/phase6_${{ github.run_id }}.json \
+            --output-md evals/results/phase6_${{ github.run_id }}.md
+
+      - name: Upload evaluation artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase6-evaluation-${{ github.run_id }}
+          path: log-analyzer/evals/results/phase6_${{ github.run_id }}.*

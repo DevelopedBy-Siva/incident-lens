@@ -109,7 +109,6 @@ def _verify_one(log_entry, db):
         checked_at=datetime.utcnow(),
         db=db,
     )
-    _maybe_tune_runbook(incident, log_entry, went_quiet, db)
 
 
 def _estimate_count_at_action(log_entry, incident) -> int:
@@ -158,33 +157,6 @@ def _maybe_reescalate(incident, log_entry):
             logger.info("[VERIFIER] Re-analysis triggered for %s", incident.id)
     except Exception as e:
         logger.warning("[VERIFIER] Re-escalation failed for %s: %s", incident.id, e)
-
-
-def _maybe_tune_runbook(incident, log_entry, went_quiet: bool, db):
-    """
-    If a runbook-sourced analysis said OBSERVE but the incident kept firing,
-    the observe_threshold in the runbook is too high. Log it.
-    (Full YAML rewrite is a manual step — we just emit a tuning hint here.)
-    """
-    from app.serving.models import Analysis
-
-    analysis = (
-        db.query(Analysis)
-        .filter(Analysis.incident_id == incident.id)
-        .order_by(Analysis.created_at.desc())
-        .first()
-    )
-    if not analysis or analysis.analysis_source != "runbook":
-        return
-
-    if not went_quiet and analysis.disposition == "OBSERVE":
-        logger.warning(
-            "[VERIFIER] Tuning hint: runbook '%s' used OBSERVE for incident %s "
-            "but it kept firing (count=%d). Consider lowering observe_threshold.count.",
-            analysis.matched_runbook_id,
-            incident.id,
-            incident.count,
-        )
 
 
 def _update_investigation_verifier_state(incident_id: str, outcome: str, checked_at, db):

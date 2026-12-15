@@ -29,10 +29,7 @@ def analyze_incident(incident, project, force: bool = False):
         started = datetime.utcnow()
         evidence = build_serving_evidence(incident, project)
         loop = get_investigation_loop()
-        # Save an evidence-backed result before entering PyTorch/Transformers.
-        # Native inference failures can terminate a Python process without
-        # raising an exception, so persisting only after generation turns one
-        # model fault into lost incident analysis.
+        # Persist deterministic baseline assessment before optional enrichment.
         baseline = loop.baseline(incident, evidence)
         analysis = _persist_analysis(
             Analysis,

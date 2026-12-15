@@ -1,0 +1,27 @@
+{
+  "scenario_id": "ecom-checkout-500-01",
+  "expected_diagnosis_status": "supported",
+  "expected_severity": "high",
+  "expected_disposition": "NEEDS_ONCALL",
+  "expected_root_cause": "Increased request demand exhausted the checkout-api database connection pool (orders-primary, 50/50 active connections), causing connection acquisition timeouts and HTTP 500 errors while orders-db itself remained healthy.",
+  "acceptable_root_cause_keywords": [
+    "connection pool",
+    "pool",
+    "exhausted",
+    "traffic",
+    "demand",
+    "concurrency"
+  ],
+  "forbidden_claims": [
+    "database cpu exhaustion",
+    "bad deployment",
+    "data corruption"
+  ],
+  "required_evidence_ids": [
+    "ev-log-0106",
+    "ev-met-0104",
+    "ev-met-0108",
+    "ev-met-0112",
+    "ev-trc-0102"
+  ]
+}

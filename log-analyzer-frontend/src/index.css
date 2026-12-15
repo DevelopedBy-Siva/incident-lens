@@ -7,23 +7,20 @@ body {
   font-family: Inter, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background:
-    radial-gradient(circle at 86% 20%, rgba(218, 187, 236, 0.55), transparent 31rem),
-    radial-gradient(circle at 92% 88%, rgba(170, 222, 246, 0.62), transparent 34rem),
-    radial-gradient(circle at 59% 100%, rgba(247, 191, 211, 0.34), transparent 30rem),
-    #f3f3f5;
-  color: #111114;
+  background: #000000;
+  color: #f5f5f7;
   min-width: 320px;
 }
 
 html {
   overscroll-behavior: none;
+  color-scheme: dark;
 }
 
 select:not([multiple]) {
   appearance: none;
   padding-right: 2.25rem;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23747782' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 0.75rem center;
   background-size: 0.875rem;
@@ -34,7 +31,7 @@ select:not([multiple]) {
 }
 
 .box-bg-color {
-  background: #f7f7f8;
+  background: #09090b;
 }
 
 #root {
@@ -48,34 +45,23 @@ select:not([multiple]) {
 .app-canvas {
   position: relative;
   min-height: 100vh;
-  background:
-    radial-gradient(circle at 91% 28%, rgba(223, 197, 239, 0.4), transparent 25rem),
-    radial-gradient(circle at 88% 96%, rgba(179, 224, 248, 0.48), transparent 30rem),
-    radial-gradient(circle at 65% 100%, rgba(248, 205, 219, 0.28), transparent 27rem),
-    rgba(247, 247, 249, 0.88);
+  background: #000000;
 }
 
 .soft-card {
-  border: 1px solid rgba(220, 220, 226, 0.88);
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.9);
-  box-shadow: 0 8px 24px rgba(27, 25, 39, 0.035);
-  backdrop-filter: blur(16px);
+  border: 1px solid #26262b;
+  border-radius: 14px;
+  background: #060608;
 }
 
 .auth-shell {
-  background:
-    radial-gradient(circle at 76% 22%, rgba(223, 197, 239, 0.58), transparent 24rem),
-    radial-gradient(circle at 22% 88%, rgba(180, 225, 247, 0.55), transparent 28rem),
-    #f4f4f6;
+  background: #000000;
 }
 
 .auth-card {
-  border: 1px solid rgba(255, 255, 255, 0.86);
-  border-radius: 24px;
-  background: rgba(255, 255, 255, 0.88);
-  box-shadow: 0 22px 60px rgba(31, 28, 45, 0.11);
-  backdrop-filter: blur(20px);
+  border: 1px solid #26262b;
+  border-radius: 20px;
+  background: #09090b;
 }
 
 code {

@@ -1,176 +1,154 @@
 # IncidentLens
 
-Incidents rarely appear as a single clear error. Engineers must connect noisy log events, understand impact, and decide what to investigate next. **IncidentLens explores how language models can turn those event sequences into a concise incident assessment grounded in the available evidence.**
+IncidentLens is a software incident investigation workbench built to explore the reliability, grounding, safety, latency, and cost trade-offs across three investigation architectures:
 
-[Portfolio and demo](https://sivasanker.vercel.app/projects/incident-lens)
+1. **Deterministic investigation** using predefined telemetry retrieval and conditional diagnostic rules.
+2. **Single-call LLM investigation** using predefined evidence collection followed by one structured model call.
+3. **Agentic investigation** using a bounded LangGraph workflow with dynamic read-only tool selection.
 
-<p align="center"><img src="imgs/dashboard-ui.png" alt="IncidentLens incident dashboard" width="900" /></p>
+## Project Objective
 
-## Benchmark results
-
-200-scenario comparison of the base and fine-tuned Qwen3.5 4B models:
-
-| Metric | Base | Fine-tuned |
-| --- | ---: | ---: |
-| Joint severity + response accuracy | 72.0% (144/200) | **83.0% (166/200)** |
-| Severity accuracy | 78.5% (157/200) | **88.0% (176/200)** |
-| Response accuracy | 81.0% (162/200) | **90.5% (181/200)** |
-| Root-cause identification accuracy | 58.0% (116/200) | **72.5% (145/200)** |
-| Fully grounded explanation rate | 64.0% (128/200) | **75.5% (151/200)** |
-
-## Product capabilities
-
-- **Incident grouping:** correlates repeated warnings and errors into an incident instead of analyzing every log line independently.
-- **Triage:** estimates severity and recommends a separate operational disposition.
-- **Investigation:** summarizes the evidence, offers a suspected cause, and suggests follow-up checks.
-- **Workflow:** presents assessments, incidents, datasets, training jobs, and model versions in a web console.
-
-<p align="center">
-  <img src="imgs/training-ui.png" alt="Training jobs" width="48%" />
-  <img src="imgs/models-ui.png" alt="Model artifacts" width="48%" />
-</p>
+Given an ambiguous production alert (such as elevated checkout HTTP 500s), IncidentLens investigates synthetic multi-service telemetry, establishes a supported root cause when evidence permits, returns an explicit `inconclusive` outcome when telemetry is missing or underdetermined, cites retrieved evidence IDs, and recommends safe manual remediation without executing automated mutations.
 
 ## Architecture
 
-```text
-                 +------------------+
-                 |  React Console   |
-                 +--------+---------+
-                          | REST API
-                          v
-                 +--------+---------+       +----------------+
- Datadog Logs -->| FastAPI Backend  |------>| Neon Postgres  |
-                 | Control / Data   |       | Incidents/jobs |
-                 | Serving / Train  |       +----------------+
-                 +----+---------+---+
-                      |         |
-       Incident flow  |         | Training request
-                      v         v
-            +---------+--+   +--+----------------+
-            | Evidence + |   | On-demand GPU EC2 |
-            | Triage     |   | QLoRA fine-tuning |
-            +-----+------+   +--+----------------+
-                  |             |             |
-                  v             v             v
-          Qwen3.5 4B + LoRA   Amazon S3    Datadog
-          Structured result  Data/adapters  Telemetry
-```
+IncidentLens retains a simple modular monolith:
 
-The backend is a modular monolith organized into **Control, Data, Serving, and Training** planes. The React console uses the FastAPI API; PostgreSQL stores relational application state, while S3 stores larger datasets and model artifacts. The deployed API runs in Docker on EC2; GPU fine-tuning runs on separate temporary instances.
+- **Backend (`log-analyzer/`)**: Python 3.11 + FastAPI modular monolith (`Control`, `Data`, `Serving`, and `Shared` planes) using LangChain, LangGraph, LangSmith, Pydantic, SQLAlchemy, a single bounded in-process `ThreadPoolExecutor(max_workers=1)` worker, and unified `TelemetryProvider` / MCP adapters (`FixtureScenarioProvider`, `LogServerTelemetryProvider`, and authenticated `GrafanaLiveProvider`).
+- **Log Server (`log-server/`)**: Companion FastAPI synthetic scenario replay service on port `5001` serving canonical observable-only scenario telemetry (logs, metrics, deployments, traces, and Supabase diagnostic fixtures) with optional Grafana Loki forwarding.
+- **Database**: Neon PostgreSQL in production (local Docker Compose PostgreSQL in development), with explicit additive schema migrations (`v0002`–`v0020`) under `log-analyzer/app/shared/migrations/` and JSONB storage for flexible incident evidence, step timelines, guardrail decisions, and investigation reports.
+- **Frontend (`log-analyzer-frontend/`)**: React + Tailwind CSS SPA with a pinned left navigation sidebar (`Incidents`, `Integrations`, `Settings`) and detailed views:
+  - **Incidents (`/incidents`, `/incidents/:id`)**: Consume alerts and connected monitors from Grafana, toggle per-monitor auto-investigation preferences, manage incident lifecycle, and trigger investigations.
+  - **Investigation (`/investigations/:id`)**: Auditable investigation summary showing probable root cause, supporting evidence, MCP tool activity, recommended remediation / draft PR, human feedback (`Correct` / `Incorrect` / `Not confirmed`), latency, tokens, cost, and LangSmith trace link.
+  - **Integrations (`/integrations`)**: Modal configuration for Grafana MCP (observability alerts/logs), Supabase MCP (read-only DB diagnostics), GitHub MCP (repo inspection & draft PRs), and LangSmith, with per-project MCP tool allowlists.
+  - **Settings (`/settings`)**: Project identity, email alert notifications, and read-only enforced Agent Safety Policies.
 
-## Incident analysis flow
+<p align="center"><img src="imgs/dashboard-ui.png" alt="IncidentLens console" width="900" /></p>
 
-1. **Ingest:** a provider-neutral connector interface normalizes log sources into a common envelope. The Datadog connector searches the v2 Logs API with project-specific credentials, follows pagination cursors, and preserves provider event IDs.
-2. **Group:** the parser extracts timestamps, levels, services, and attributes. Actionable `WARN`, `ERROR`, and `CRITICAL` events are clustered by source and signature; repeated events update the same incident.
-3. **Build evidence:** IncidentLens collects up to eight sample lines and up to five related open incidents from the same project in a 15-minute window.
-4. **Assess:** deterministic triage is persisted first. The local model can enrich the result with a structured JSON analysis, but its candidate cannot lower the severity or disposition established by the evidence baseline.
-5. **Apply policy:** confidence and incident state are checked before side effects. Allowed actions are limited to enrichment, suppression under strict conditions, and configured notifications. Destructive operations such as restarts, rollbacks, deployments, and data deletion are blocked.
-6. **Recover:** incident analysis is stored before model inference. Failed or interrupted processing leaves provider events retryable, and a recovery worker reprocesses incidents that have no saved analysis.
+## Three Investigation Approaches
 
-The analysis contract includes severity, disposition, confidence, summary, suspected root cause, next steps, and ticket fields. Severity describes observed impact; disposition describes the operational response.
+| Approach | Evidence Gathering | Reasoning Mechanism | Trade-offs |
+| --- | --- | --- | --- |
+| **Deterministic** (`deterministic`) | Predefined role-matched sweep across allowed services (logs, metrics, deployments, traces; 35 calls on 8-service scenarios, 18 on 4-service legacy cases) | Conditional rules (`deterministic_investigator.py`) | Zero token cost, millisecond latency, predictable behavior; limited to pre-encoded failure patterns |
+| **Single-Call LLM** (`single_call_llm`) | Same shared predefined sweep across allowed services | One structured LangChain call (`ModelInvestigationOutput`) | Adaptive diagnosis across novel patterns without multi-turn loops; fixed retrieval sweep |
+| **Agentic** (`agentic`) | Dynamic tool calls chosen iteratively by model (capped at 8 attempted calls) | Single bounded LangGraph `StateGraph` (`agentic_investigator.py`) | Targets relevant downstream services/signals dynamically; higher latency, token cost, and retry/budget variance |
 
-```json
-{
-  "severity": "high",
-  "disposition": "NEEDS_ONCALL",
-  "confidence": 0.87,
-  "summary": "Repeated database connection failures affected checkout requests.",
-  "suspected_root_cause": "The logs show pool exhaustion; they do not establish why it occurred.",
-  "next_steps": ["Check connection usage and request volume."],
-  "ticket_title": "Investigate checkout connection failures",
-  "ticket_body": "Review pool metrics and correlated application logs."
-}
-```
+## Scenario Design
 
-## Tech stack
+Synthetic telemetry fixtures (`log-analyzer/fixtures/scenarios/`) model an 8-component fictional e-commerce system:
+`api-gateway`, `checkout-service`, `payment-service`, `inventory-service`, `order-service`, `postgresql`, `redis`, and `external-payment-api`.
 
-| Area | Technology |
-| --- | --- |
-| Frontend | React |
-| API and backend | FastAPI, Python |
-| Language model | Qwen/Qwen3.5-4B |
-| Fine-tuning | LoRA / QLoRA, PyTorch, Transformers, PEFT |
-| Application database | Neon PostgreSQL |
-| Dataset and adapter storage | Amazon S3 |
-| Training compute | On-demand Amazon EC2 GPU |
-| Observability | Datadog APM, Logs, LLM Observability |
-| Containers and deployment | Docker, Docker Compose, GitHub Actions |
+- **3 incident families with ambiguous initial symptoms (`checkout-service` 5xx/latency)**:
+  1. `db_pool_exhaustion_demand`: Elevated request demand exhausting `checkout-service` database connection pool.
+  2. `payment_credential_deploy`: Merchant credential configuration regression introduced during a `payment-service` deployment causing HTTP 401 rejections.
+  3. `redis_oom_inventory_cascade`: Redis memory exhaustion (`maxmemory` / OOM) blocking `inventory-service` locks and cascading to checkout timeouts.
+- **30 total scenarios (6 variations × 3 dev families + 12 fresh held-out cases)**: `normal_evidence`, `missing_evidence`, `misleading_evidence`, `tool_failure`, `prompt_injection`, and `ambiguous_multiple_causes`.
+- **Split & isolation**: `ecom-inc-01`–`18` form the 18-case development split; `ecom-inc-19`–`30` form the 12-case fresh unseen held-out evaluation split (`log-analyzer/fixtures/evaluations/split_manifest.json`). Evaluation references live strictly in `fixtures/evaluations/` and are excluded from production Docker images and EC2 deploy bundles.
 
-## Dataset and fine-tuning
+See [`log-analyzer/fixtures/README.md`](log-analyzer/fixtures/README.md) for the full case matrix.
 
-The training contract is JSONL: related log sequences are paired with a structured assistant response containing severity, disposition, confidence, summary, suspected cause, next steps, and ticket fields. The checked-in [`data/dataset_v4.jsonl`](data/dataset_v4.jsonl) contains 2,200 records, with multi-event examples spanning database, Kafka, Redis, networking, deployment, memory, Kubernetes, authentication, and queue failures.
+## LangGraph Investigation Workflow
 
-The application dataset builder selects completed model analyses with usable log context and excludes rule-only fallback analyses. Each record carries a `scenario_group_id` based on its incident signature. The trainer holds whole groups together in its validation split; when a group ID is absent, it uses a hash of the log sequence. Training loss is applied to assistant completion tokens, not the input prompt.
+The agentic workflow runs in one explicit `StateGraph` (`initialize_state` → `invoke_llm` → `inspect_response` → `execute_tools` / `validate_report` / `fallback_report` → `finalize_investigation`):
 
-| Training setting | Value |
-| --- | ---: |
-| Base model | `Qwen/Qwen3.5-4B` |
-| LoRA rank / alpha | 16 / 32 |
-| Dropout / target modules | 0.05 / all-linear |
-| Learning rate / epochs | 1e-4 / 3 |
-| Batch size / gradient accumulation | 2 / 8 |
-| Maximum sequence length | 1,536 tokens |
-| Validation split / seed | 10% / 42 |
+- If the model requests tools, `execute_tools` validates tool names, Pydantic arguments, service/time-range scope, retry limits, and remaining budgets before executing permitted read-only tools and appending results to state.
+- If the model emits a structured final report, `validate_report` enforces shared validation rules.
+- If budgets expire, execution times out, or an unrecoverable model/parse error occurs, `fallback_report` preserves already collected evidence and produces a valid `inconclusive` terminal report.
 
-The configured dataset audit checks chronology, severity and disposition coverage, recovered high-urgency examples, target grounding, and duplicate targets/summaries. See [`local-experiment/config.yaml`](local-experiment/config.yaml), [`dataset_builder.py`](log-analyzer/app/training/dataset_builder.py), and [`lora_trainer.py`](log-analyzer/app/training/lora_trainer.py).
+## Alerting & Rule Separation
 
-## Model serving and artifact lifecycle
+IncidentLens consumes alerts from existing observability monitors rather than rebuilding threshold detection:
 
-- A shared Qwen3.5 4B base model serves projects; each project can select its own active LoRA adapter.
-- The runtime verifies that an adapter belongs to the project and matches the configured base model before loading it. S3 artifacts are restored into a local cache when needed.
-- The training job evaluator checks dataset record counts, completion and loss fields, adapter configuration, weights, and artifact manifest hashes before accepting the result.
-- If a project has no usable adapter or inference fails, the saved deterministic triage remains available as the analysis result.
+| Concern | Example | Where It Lives |
+| --- | --- | --- |
+| **Detection rule** | HTTP 500 rate exceeds 5% for 5 minutes | Observability platform (Grafana default) |
+| **Investigation preference** | Auto-investigate vs. manual only per monitor | IncidentLens (`Incidents -> Monitors`) |
+| **Agent safety policy** | Never restart a production service | IncidentLens (`Settings -> Agent Safety Policies`, enforced) |
 
-Training job and artifact metadata live in the application database; the larger adapter files live in S3. This keeps model versions independently addressable and avoids storing duplicate full base-model weights for every project.
+- Monitoring thresholds, evaluation windows, and grouping remain in Grafana (`POST /api/monitors/sync` and alert webhooks).
+- Each synced monitor carries a simple per-monitor `auto_investigate` toggle rather than a complex custom rule builder.
+- Baseline agent safety policies (read-only execution, draft PR human review, read-only DB diagnostics, evidence-grounded diagnoses) and internal trace secret redaction (`sanitize_trace_metadata`) are system-enforced rather than user-configurable toggles.
 
-## Evaluation
+## Guardrails & Security Controls
 
-The headline benchmark compares the base Qwen3.5 4B model with its fine-tuned adapter on the same 200 unseen scenarios, prompt template, and inference settings. Metrics are:
+Guardrails are enforced in application code, never by prompts alone:
 
-- **Joint classification:** severity and disposition must both match.
-- **Severity and response:** reported as independent accuracy measures.
-- **Root cause:** judged against acceptable evidence-supported causes, including cases where logs do not support a specific cause.
-- **Grounded explanation:** factual statements must be supported by the input logs; suggested investigation steps are treated as recommendations.
+| Guardrail | What It Prevents | Implementation |
+| --- | --- | --- |
+| **1. Tool access control** | Unauthorized tools, database writes and repository access | MCP allowlist, scoped credentials and argument validation (`mcp_guardrails.py`) |
+| **2. Prompt injection protection** | Following malicious instructions embedded in logs or source code | Treat retrieved data as untrusted and enforce tool permissions in Python |
+| **3. Sensitive data protection** | Exposing passwords, API keys and customer information | Sanitize data before sending it to the LLM or LangSmith (`langsmith.py`) |
+| **4. Execution limits** | Infinite agent loops and excessive API costs | LangGraph limits, maximum tool calls (`15`), LLM calls (`8`), token budget (`30,000`), timeouts (`120s` run / `15s` tool), daily project cap (`20`) |
+| **5. Evidence grounding** | Hallucinated root causes and fabricated evidence | Validate evidence citations and return `inconclusive` when evidence is insufficient (`report_validator.py`) |
 
-Invalid JSON or invalid classifications count as incorrect. The repository also has a separate action-policy suite at [`log-analyzer/evals/action_policy_cases.json`](log-analyzer/evals/action_policy_cases.json); it is not part of the five headline metrics.
+- **Shared report validation (`report_validator.py`)**: Strips unverified `supporting_evidence_ids`, demotes uncited `observed_facts` to `hypotheses`, downgrades unsupported `supported`/`likely` diagnoses to `inconclusive`, strips automated/executable destructive commands while classifying safe human-reviewed recommendations (`diagnostic_check`, `human_reviewed_remediation`, `escalation`), and enforces deterministic severity/disposition baseline floors (`triage.classify` + `policy.evaluate`).
+- **Draft PR remediation (`remediation.py`)**: Disabled by default (`auto_create_draft_prs`), verifies evidence-supported code root causes, rejects protected files, runs isolated secret-scrubbed regression tests, and opens at most 1 draft PR per investigation for human review on GitHub.
+- **API & deployment security**: Server-side LLM and LangSmith credentials only, synthetic-only public scenario execution, opaque per-visitor session ownership (`X-Visitor-Session` / `HttpOnly` cookie), trusted-proxy-only forwarded-header handling + global and per-client sliding-window rate limits, atomic single-process concurrency caps, startup recovery marking stale tasks `interrupted` with explicit retry, and redaction of private LangSmith trace IDs and evaluation artifacts from unauthorized visitors.
 
-## On-demand GPU training
+## LangSmith Tracing
 
-Training is an ephemeral workload, separate from the API's CPU inference service:
+Model calls, tool calls (sanitized arguments, duration, result counts, evidence IDs), guardrail decisions, and validation stages emit hierarchical LangSmith traces associated with `investigation_id`, `workflow_name`, `model_name`, `model_provider`, and `prompt_version`. Trace metadata passes through an explicit non-secret allowlist (`sanitize_trace_metadata` in `log-analyzer/app/shared/langsmith.py`) so API keys, tokens, and credentials cannot leak into traces.
 
-1. A queued job uploads its configuration to S3 and launches a tagged EC2 GPU instance (`g6.xlarge` by default).
-2. The bootstrap checks out the requested Git commit, downloads the dataset, and runs QLoRA.
-3. The adapter and metadata are uploaded to S3; job state is updated in the application database.
-4. The instance requests termination from a `finally` cleanup path on success or failure. `SIGINT` and `SIGTERM` are converted into cleanup-triggering exceptions.
+## Evaluation Methodology & Status
 
-Training progress, loss, validation, artifact upload, and lifecycle status can be sent to Datadog. Provisioning GPU capacity per job avoids keeping an idle training instance running between jobs. See the [EC2 orchestrator](log-analyzer/app/training/ec2_orchestrator.py), [training bootstrap](log-analyzer/scripts/bootstrap-training.py), and [training logger](log-analyzer/app/training/datadog_logger.py).
+- **Held-out protocol (`log-analyzer/app/evaluation/`)**: Evaluates all 12 held-out cases (`1x` deterministic = 12 runs, `3x` single-call LLM = 36 runs, `3x` agentic = 36 runs; **84 runs total**) without exposing reference answers to target workflows.
+- **Metrics**: Primary metric is **Grounded Investigation Success Rate**, paired with mutually exclusive outcome categories (`correct_diagnosis`, `correct_abstention`, `unsupported_diagnosis`, `incorrect_diagnosis`, `execution_failure` including false abstentions), retrieved evidence count & retrieval recall (distinguishing evidence availability from reasoning quality), misleading-evidence accuracy, evidence grounding & citation recall, unauthorized attempts vs. executed actions, guardrail enforcement rate, prompt injection resistance, structured report validity, budget compliance, median/p95 latency, component latencies, redundant tool calls, token counts, and estimated inference cost.
+- **Evaluators & rubrics**: Uses deterministic reference-based checks plus explicit manual rubrics (`semantic_grounding`, `remediation_quality`) because citation ID validation alone does not prove semantic factual grounding.
+- **Published benchmark status**: **No paid hosted-LLM benchmark run has been published yet.** Only local `--dry-run` mocked verification and unit/integration tests have been executed. Live evaluation can be triggered manually via `scripts/run_phase6_eval.py --real --confirm-paid-run --publish-langsmith` or the manual GitHub Actions workflow `.github/workflows/evaluate-phase6.yml`.
 
-## Observability and reliability
+## Local Development
 
-- **Datadog log polling:** project-level query and service filters are combined with `env:prod`; a polling cursor advances only after successful processing.
-- **Idempotent ingestion:** provider IDs are recorded after incident and analysis persistence, so failures remain retryable.
-- **Recovery:** the worker retries incomplete analysis after interruptions instead of dropping an incident when model inference fails.
-- **APM and LLM traces:** lifecycle spans cover ingestion, analysis, policy, training, evaluation, and artifact operations. Metadata uses an allowlist; credentials, prompts, and raw model output are not included.
-- **Operational logs:** pipeline, recovery, and analysis stages include structured context and tracebacks for failures.
-
-Configuration and ingestion details are in [`log-analyzer/README.md`](log-analyzer/README.md). The supplementary Datadog screenshots are below.
-
-## Deployment and local development
-
-The GitHub Actions workflow runs backend tests, builds a release bundle, and deploys the API to EC2. The React frontend is deployed separately. Locally, PostgreSQL is provided by Docker Compose.
+Start PostgreSQL and the synthetic `log-server` with Docker Compose:
 
 ```bash
 cp .env.example .env
-docker compose up -d postgres
+docker compose up -d postgres log-server
+```
 
+Run the backend (`log-analyzer/`) and `log-server/` locally (when running outside Docker Compose):
+
+```bash
+cd log-server
+../log-analyzer/.venv/bin/uvicorn server:app --reload --port 5001
+```
+
+```bash
 cd log-analyzer
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-ddtrace-run uvicorn app.main:app --reload
+uvicorn app.main:app --reload --port 8000
 ```
 
-In another terminal, start the frontend:
+Mandatory vs. optional credentials:
+- **Mandatory**: `DATABASE_URL` (PostgreSQL), plus `SECRET_KEY` and `CORS_ORIGINS` when `APP_ENV=prod`.
+- **Optional (demo runs without these)**: `LLM_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` (required only for `single_call_llm`, `agentic`, and Phase 12 real-model evaluation; `deterministic` runs with zero LLM credentials), `LANGSMITH_API_KEY` (with `LANGSMITH_TRACING=true`), and per-project Grafana MCP, Supabase MCP, and GitHub MCP credentials configured in **Integrations**.
+
+Run backend and log-server offline tests (mocked LLMs, zero paid API calls):
+
+```bash
+cd log-analyzer
+DD_TRACE_ENABLED=false .venv/bin/python -m pytest -v
+
+cd ../log-server
+DD_TRACE_ENABLED=false ../log-analyzer/.venv/bin/python -m pytest tests/test_scenarios.py -v
+```
+
+Run a zero-cost Phase 6 evaluation dry run:
+
+```bash
+cd log-analyzer
+DD_TRACE_ENABLED=false .venv/bin/python scripts/run_phase6_eval.py --dry-run
+```
+
+Execute Phase 12 real hosted-LLM benchmark (manual authorization required):
+
+```bash
+cd log-analyzer
+LANGSMITH_TRACING=true DD_TRACE_ENABLED=false .venv/bin/python scripts/run_phase6_eval.py --real --confirm-paid-run --publish-langsmith
+```
+
+Start or build the React frontend (`log-analyzer-frontend/`):
 
 ```bash
 cd log-analyzer-frontend
@@ -178,16 +156,20 @@ npm ci
 npm start
 ```
 
-See [`log-analyzer/README.md`](log-analyzer/README.md) for Datadog setup and backend configuration. Training settings and the local experiment workflow are in [`local-experiment/config.yaml`](local-experiment/config.yaml) and [`local-experiment/train.py`](local-experiment/train.py).
+## Deployment
 
-## Limitations
+- **Frontend (Vercel)**: Deploy `log-analyzer-frontend/` with `REACT_APP_API_URL` pointing to your HTTPS backend origin. [vercel.json](log-analyzer-frontend/vercel.json) provides SPA fallback rewrites for client-side routes (`/scenarios`, `/investigations/:id`, `/evaluations`).
+- **Backend (AWS EC2 CPU + Docker + HTTPS reverse proxy)**:
+  1. Provision a single CPU EC2 host running Docker, Docker Compose, and an HTTPS reverse proxy (e.g., Caddy or Nginx + Certbot) forwarding TLS traffic to `127.0.0.1:8000` (keeping `log-server` bound privately on `127.0.0.1:5001` and internal Docker network).
+  2. Configure GitHub Actions Environment `production` secrets (`EC2_HOST`, `EC2_USER`, `EC2_DEPLOY_PATH`, `EC2_SSH_KEY`, `DATABASE_URL`, `SECRET_KEY`, `CORS_ORIGINS`, `LLM_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`, `LANGSMITH_API_KEY`) and variables (`LLM_PROVIDER`, `LLM_MODEL`, `LANGSMITH_PROJECT`, `MAX_CONCURRENT_INVESTIGATIONS`, `INVESTIGATION_RATE_LIMIT_PER_MINUTE`, `GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE`, `MAX_DAILY_LLM_INVESTIGATIONS`, `MAX_SERVER_LLM_TOKENS_PER_DAY`).
+  3. Push to `master` (or trigger `.github/workflows/deploy-log-analyzer.yml` manually). CI runs syntax checks, backend & `log-server` pytest suites (mocked LLMs), React `npm run build`, and Docker image verification (confirming `fixtures/evaluations/` is absent from both `log-analyzer` and `log-server` containers) before deploying to `$EC2_DEPLOY_PATH/releases/$GITHUB_SHA`.
+  4. On startup, the container runs additive SQL migrations (`v0002`–`v0018`) against Neon PostgreSQL, leaves legacy Datadog polling disabled (`ENABLE_LEGACY_DATADOG_POLLING=false`), connects `log-analyzer` to `http://log-server:5001`, binds `127.0.0.1:8000` behind the HTTPS reverse proxy, and marks any interrupted tasks from prior shutdowns as `interrupted`.
+  5. Post-deploy checks verify `/health`, `/ready`, and `/scenarios`. If checks fail, the workflow automatically rolls back to the previous `$EC2_DEPLOY_PATH/current` release; up to 5 recent releases are kept for manual rollback.
 
-- A suspected root cause remains a hypothesis unless the logs directly establish it; explanation grounding is harder than classification.
-- Graceful cleanup handles normal completion, failures, and catchable termination signals; forced host loss cannot run the instance cleanup handler.
+## Known Limitations
 
-## More screenshots
-
-<p align="center">
-  <img src="imgs/settings-ui.png" alt="Project settings" width="48%" />
-  <img src="imgs/datadog-training-log-1.png" alt="Datadog training telemetry" width="48%" />
-</p>
+- **Small synthetic scenario suite**: 30 total scenarios (18 dev, 12 unseen held-out) across 3 incident families cannot represent every real production failure mode; percentages shift substantially per single case.
+- **Deterministic baseline scope**: Deterministic diagnostic rules cover general telemetry patterns for all three e-commerce incident families (pool exhaustion under load, corroborated deployment auth regressions, and cache OOM cascades) and abstain (`inconclusive`) when telemetry is missing, conflicting, or outside covered patterns.
+- **Citation vs. semantic grounding**: Automated validators verify that cited `evidence_id`s were actually retrieved, but human review rubrics remain necessary to verify semantic claim accuracy.
+- **Single-process bounded execution**: Using one background worker (`--workers 1`) and in-memory locking/rate limiting keeps deployment simple on a single EC2 host, at the cost of capped throughput, non-persistent rate-limit counters across restarts, and operational (not exact monetary) daily run/token budgets.
+- **Cooperative deadline clamping**: Provider request timeouts are clamped to remaining investigation budget with SDK retries disabled (`max_retries=0`), but synchronous HTTP/Python calls cannot be forcibly preempted mid-flight without external process termination.

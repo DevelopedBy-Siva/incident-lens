@@ -1,139 +1,34 @@
-import React, { useEffect, useState } from "react";
+import React from "react";
 import {
   BrowserRouter as Router,
   Routes,
   Route,
   Navigate,
 } from "react-router-dom";
-import { API_BASE_URL, isAuthenticated } from "./services/api";
-import Login from "./components/Login";
-import Register from "./components/Register";
-import Dashboard from "./components/Dashboard";
-import Models from "./components/Models";
-import Training from "./components/Training";
+import { MockStoreProvider } from "./data/MockStoreContext";
+import IncidentsPage from "./components/IncidentsPage";
+import IncidentDetailPage from "./components/IncidentDetailPage";
+import InvestigationPage from "./components/InvestigationPage";
+import IntegrationsPage from "./components/IntegrationsPage";
 import Settings from "./components/Settings";
-import axios from "axios";
-import { MdError } from "react-icons/md";
-
-function ProtectedRoute({ children }) {
-  return isAuthenticated() ? children : <Navigate to="/login" />;
-}
-
-function PublicRoute({ children }) {
-  return !isAuthenticated() ? children : <Navigate to="/dashboard" />;
-}
 
 function App() {
-  const [status, setStatus] = useState("pending");
+  return (
+    <MockStoreProvider>
+      <Router>
+        <Routes>
+          <Route path="/" element={<Navigate to="/incidents" replace />} />
+          <Route path="/incidents" element={<IncidentsPage />} />
+          <Route path="/incidents/:id" element={<IncidentDetailPage />} />
+          <Route path="/investigations" element={<InvestigationPage />} />
+          <Route path="/investigations/:id" element={<InvestigationPage />} />
+          <Route path="/integrations" element={<IntegrationsPage />} />
+          <Route path="/settings" element={<Settings />} />
 
-  useEffect(() => {
-    const wake = async () => {
-      try {
-        await axios.get(`${API_BASE_URL}/health`, { timeout: 120000 });
-        setStatus("up");
-      } catch {
-        setStatus("down");
-      }
-    };
-    wake();
-  }, []);
-
-  return status !== "up" ? (
-    <div className="server-loading">
-      {status === "pending" ? (
-        <>
-          <span className="loader"></span>
-          <p>
-            Please allow a few seconds for everything to initialize, as the
-            servers are on free instances.
-          </p>
-        </>
-      ) : status === "down" ? (
-        <>
-          <MdError />
-          <p>Failed to initialize the server. Please try again later. </p>
-        </>
-      ) : (
-        <p>Initialize Successful </p>
-      )}
-      <p></p>
-    </div>
-  ) : (
-    <Router>
-      <Routes>
-        <Route
-          path="/login"
-          element={
-            <PublicRoute>
-              <Login />
-            </PublicRoute>
-          }
-        />
-        <Route
-          path="/register"
-          element={
-            <PublicRoute>
-              <Register />
-            </PublicRoute>
-          }
-        />
-
-        <Route
-          path="/dashboard"
-          element={
-            <ProtectedRoute>
-              <Dashboard />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/models"
-          element={
-            <ProtectedRoute>
-              <Models />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/training"
-          element={
-            <ProtectedRoute>
-              <Training />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/settings"
-          element={
-            <ProtectedRoute>
-              <Settings />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route path="/" element={<Navigate to="/dashboard" />} />
-
-        <Route
-          path="*"
-          element={
-            <div className="min-h-screen flex items-center justify-center">
-              <div className="text-center">
-                <h1 className="text-7xl font-semibold text-google-muted mb-4">
-                  404
-                </h1>
-                <p className="text-google-muted mb-10">Page not available.</p>
-                <a
-                  href="/dashboard"
-                  className="text-sm px-8 py-3 bg-google-blue text-white font-normal rounded-lg hover:bg-google-blue-dark"
-                >
-                  Return to Home
-                </a>
-              </div>
-            </div>
-          }
-        />
-      </Routes>
-    </Router>
+          <Route path="*" element={<Navigate to="/incidents" replace />} />
+        </Routes>
+      </Router>
+    </MockStoreProvider>
   );
 }
 
