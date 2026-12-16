@@ -185,6 +185,14 @@ def has_llm_credentials(settings: LLMSettings | None = None) -> bool:
     return bool(provider_env_api_key(resolved.provider))
 
 
+def supports_structured_output(provider: str | None) -> bool:
+    """Return True if the provider's native json_schema structured output is reliable."""
+    normalized = _PROVIDER_ALIASES.get(str(provider or "").strip().lower(), str(provider or "").strip().lower())
+    # NVIDIA NIM models frequently hit LengthFinishReasonError on OpenAI json_schema mode;
+    # plain JSON prompting + schema validation is far more reliable there.
+    return normalized != "nvidia"
+
+
 def get_chat_model(
     settings: LLMSettings | None = None,
     *,
@@ -192,6 +200,7 @@ def get_chat_model(
     timeout: float | None = None,
     max_tokens: int | None = None,
     max_retries: int | None = None,
+    reasoning_budget: int | None = None,
 ) -> BaseChatModel:
     """Instantiate the shared LangChain chat model adapter for the selected provider."""
     resolved = settings or configured_llm_settings()
@@ -242,10 +251,14 @@ def get_chat_model(
             raise ValueError("NVIDIA API key is not configured. Configure it in Settings.")
         kwargs["api_key"] = nvidia_key
         kwargs["base_url"] = NVIDIA_OPENAI_BASE_URL
-        reasoning_budget = min(1_024, max(0, resolved_max_tokens // 4)) if resolved_max_tokens > 256 else 0
+        resolved_reasoning_budget = (
+            max(0, int(reasoning_budget))
+            if reasoning_budget is not None
+            else (min(1_024, max(0, resolved_max_tokens // 4)) if resolved_max_tokens > 256 else 0)
+        )
         kwargs["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": reasoning_budget > 0},
-            "reasoning_budget": reasoning_budget,
+            "chat_template_kwargs": {"enable_thinking": resolved_reasoning_budget > 0},
+            "reasoning_budget": resolved_reasoning_budget,
         }
     elif resolved.api_key:
         kwargs["api_key"] = resolved.api_key

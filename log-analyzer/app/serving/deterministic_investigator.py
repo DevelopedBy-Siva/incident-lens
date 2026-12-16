@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Any
 
@@ -30,12 +30,17 @@ WORKFLOW_NAME = "deterministic_investigation"
 def _metric_series(
     records: list[EvidenceRecord], metric_name: str
 ) -> list[EvidenceRecord]:
-    return [
-        rec
-        for rec in records
-        if rec.source_type == "metric"
-        and rec.metadata.get("metric") == metric_name
+    matches = [
+        rec for rec in records
+        if rec.source_type == "metric" and rec.metadata.get("metric") == metric_name
     ]
+    # Providers need not return data chronologically; “latest” must be based on
+    # the observation timestamp rather than retrieval or fixture insertion order.
+    def observed_at(rec: EvidenceRecord) -> datetime:
+        value = rec.timestamp or datetime.min.replace(tzinfo=timezone.utc)
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+    return sorted(matches, key=observed_at)
 
 
 def _numeric_values(records: list[EvidenceRecord]) -> list[float]:
@@ -608,6 +613,14 @@ def run_deterministic_investigation(
             model_name="deterministic",
             provider="rules",
         )
+        queried_services = sorted(
+            {
+                str((ev.get("request") or {}).get("arguments", {}).get("service") or "").strip()
+                for ev in bundle.tool_events
+                if (ev.get("request") or {}).get("arguments", {}).get("service")
+                and (ev.get("result") or {}).get("status") != ToolOutcomeStatus.INVALID_QUERY.value
+            }
+        )
         report = validate_and_finalize_report(
             investigation_id=inv_id,
             workflow_name=WORKFLOW_NAME,
@@ -618,6 +631,8 @@ def run_deterministic_investigation(
             execution_status=ExecutionStatus.COMPLETED,
             metrics=metrics,
             project_id=bundle.incident.project_id,
+            allowed_services=scenario.allowed_services,
+            queried_services=queried_services,
         )
         _emit(
             on_event,

@@ -67,7 +67,7 @@ class IncidentInput(BaseModel):
     incident_id: str = Field(min_length=1)
     project_id: Optional[str] = None
     source: str = Field(min_length=1)
-    environment: str = "prod"
+    environment: str = "unknown"
     signature: Optional[str] = None
     count: int = Field(default=1, ge=1)
     first_seen: Optional[datetime] = None
@@ -209,6 +209,8 @@ class ModelInvestigationOutput(BaseModel):
         description="Missing telemetry, ambiguities, or remaining open questions.",
     )
     supporting_evidence_ids: list[str] = Field(default_factory=list)
+    provisional_evidence_ids: list[str] = Field(default_factory=list)
+    citations_validated: bool = False
     retrieved_evidence_ids: list[str] = Field(default_factory=list)
     recommended_remediation: list[str] = Field(default_factory=list)
     structured_remediation: list[StructuredRemediationStep] = Field(default_factory=list)
@@ -224,6 +226,16 @@ class ModelInvestigationOutput(BaseModel):
     @classmethod
     def _check_disposition(cls, value: str) -> DispositionLevel:
         return _normalize_disposition(value)
+
+    @field_validator("recommended_remediation", mode="before")
+    @classmethod
+    def _normalize_recommended_remediation(cls, value: Any) -> Any:
+        # Some model responses return one recommendation as a scalar string even
+        # though the response schema requests a list. Preserve it as one item.
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        return value
 
     @field_validator(
         "observed_facts",
@@ -253,6 +265,8 @@ class InvestigationReport(BaseModel):
     hypotheses: list[str] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
     supporting_evidence_ids: list[str] = Field(default_factory=list)
+    provisional_evidence_ids: list[str] = Field(default_factory=list)
+    citations_validated: bool = False
     retrieved_evidence_ids: list[str] = Field(default_factory=list)
     recommended_remediation: list[str] = Field(default_factory=list)
     structured_remediation: list[dict[str, str]] = Field(default_factory=list)

@@ -706,7 +706,9 @@ def test_model_failure_and_overall_timeout_preserve_collected_evidence():
     assert failed_report.execution_status == ExecutionStatus.FAILED
     assert failed_report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
     assert failed_report.metrics.tool_calls == 1
-    assert "ev-ecom-inc-01-log-04" in failed_report.supporting_evidence_ids
+    assert failed_report.citations_validated is False
+    assert failed_report.supporting_evidence_ids == []
+    assert "ev-ecom-inc-01-log-04" in failed_report.provisional_evidence_ids
     assert any("503" in u or "failed" in u.lower() for u in failed_report.uncertainties)
 
     # Overall timeout preserves state and ends cleanly as TIMED_OUT.

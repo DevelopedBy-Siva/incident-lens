@@ -56,11 +56,14 @@ function ActivityTimelineTab({ detail, evidenceIndex, safety: passedSafety, onSe
   if (isFailedRun) {
     validationMessage = "Validation incomplete (execution did not finish)";
     validationTone = "text-amber-300";
+  } else if (safety.invalidCitationRemoved) {
+    validationMessage = "Invalid or unverified evidence citations removed during validation";
+    validationTone = "text-amber-300";
   } else if (safety.evidenceDemoted) {
     validationMessage = "Uncited claims demoted; citations do not confirm cause";
     validationTone = "text-amber-300";
   } else if (isSupported) {
-    validationMessage = "Confirmed root cause supported by cited evidence";
+    validationMessage = "Supported explanation backed by cited evidence";
     validationTone = "text-emerald-300";
   } else if (evidenceIndex.totalCount > 0) {
     validationMessage =

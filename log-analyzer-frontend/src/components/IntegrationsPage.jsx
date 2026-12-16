@@ -357,6 +357,22 @@ function IntegrationsPage() {
               />
             </div>
           </div>
+          <div>
+            <FieldLabel id="grafana-service-scope">
+              Authorized services
+            </FieldLabel>
+            <input
+              id="grafana-service-scope"
+              type="text"
+              value={Array.isArray(draftConfig.service_scope) ? draftConfig.service_scope.join(", ") : (draftConfig.service_scope || "")}
+              onChange={(e) => updateField("service_scope", e.target.value)}
+              placeholder="checkout, payment, inventory"
+              className={`${INPUT_CLASS} font-mono`}
+            />
+            <p className="mt-1 text-xs text-google-muted">
+              Comma-separated service names the investigation may query. The affected service must be included.
+            </p>
+          </div>
           <SecretField
             label="Service Account Token"
             id="grafana-service-account-token"

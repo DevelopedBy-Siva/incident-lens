@@ -84,21 +84,25 @@ def test_integrations_crud_and_mcp_tool_exposure():
         assert keys == ["grafana_mcp", "supabase_mcp", "github_mcp", "langsmith"]
 
         # Configure Supabase MCP with custom tool exposure
-        sb = client.put(
-            "/api/integrations/supabase_mcp",
-            json={
-                "enabled": True,
-                "config": {
-                    "project_ref": "shopeasy-testbed",
-                    "endpoint": "https://mcp.shopeasy.internal/supabase",
-                    "auth_token": "sb-secret",
-                    "tools": [
-                        {"name": "get_connection_stats", "exposed": True},
-                        {"name": "mutate_schema", "exposed": False},
-                    ],
+        with patch(
+            "app.api.routes_integrations.discover_mcp_tools",
+            return_value=[{"name": "get_connection_stats", "inputSchema": {"type": "object"}}],
+        ):
+            sb = client.put(
+                "/api/integrations/supabase_mcp",
+                json={
+                    "enabled": True,
+                    "config": {
+                        "project_ref": "shopeasy-testbed",
+                        "endpoint": "https://mcp.shopeasy.internal/supabase",
+                        "auth_token": "sb-secret",
+                        "tools": [
+                            {"name": "get_connection_stats", "exposed": True},
+                            {"name": "mutate_schema", "exposed": False},
+                        ],
+                    },
                 },
-            },
-        )
+            )
         assert sb.status_code == 200
         assert sb.json()["integration"]["connected"] is True
         assert sb.json()["integration"]["config"]["auth_token"] == "••••••"
@@ -118,16 +122,21 @@ def test_integrations_crud_and_mcp_tool_exposure():
         assert v_sb.json()["valid"] is True
 
         # Configure GitHub MCP & disconnect
-        gh = client.put(
-            "/api/integrations/github_mcp",
-            json={
-                "enabled": True,
-                "config": {
-                    "repositories": ["shopeasy/checkout-service"],
-                    "auth_token": "ghp_secret123",
+        with patch(
+            "app.api.routes_integrations.discover_mcp_tools",
+            return_value=[{"name": "list_commits", "inputSchema": {"type": "object"}}],
+        ):
+            gh = client.put(
+                "/api/integrations/github_mcp",
+                json={
+                    "enabled": True,
+                    "config": {
+                        "server_url": "https://mcp.shopeasy.internal/github",
+                        "repositories": ["shopeasy/checkout-service"],
+                        "auth_token": "ghp_secret123",
+                    },
                 },
-            },
-        )
+            )
         assert gh.status_code == 200
         assert gh.json()["integration"]["connected"] is True
 
@@ -457,3 +466,41 @@ def test_webhook_query_secret_is_redacted_from_access_logs():
     )
     assert _RedactWebhookQuerySecret().filter(record)
     assert record.args[2].endswith("secret=%5BREDACTED%5D")
+
+
+def test_webhook_without_environment_does_not_infer_prod():
+    client, _, project, engine = _make_client()
+    try:
+        client.put(
+            "/api/integrations/grafana_mcp",
+            json={
+                "enabled": True,
+                "config": {
+                    "provider": "grafana",
+                    "grafana_url": "https://shopeasy.grafana.net",
+                    "auth_token": "gf-tok-1",
+                },
+            },
+        )
+        webhook_secret = client.get(
+            "/api/integrations/grafana_mcp/webhook-secret"
+        ).json()["webhook_secret"]
+        resp = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={
+                "status": "firing",
+                "alerts": [{
+                    "status": "firing",
+                    "labels": {"alertname": "Checkout latency elevated", "service": "checkout", "severity": "warning"},
+                    "annotations": {"summary": "p95 > 5.5s"},
+                    "startsAt": "2026-12-16T02:48:10Z",
+                }],
+            },
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert resp.status_code == 200
+        inc = client.get(f"/api/incidents/{resp.json()['incident_id']}").json()
+        assert inc["environment"] == "unknown"
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()

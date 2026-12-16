@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from app.data.ingestion.grafana_connector import normalize_log_severity_filter
 from pydantic import BaseModel, Field, model_validator
 
 from app.shared.schemas import EvidenceRecord, IncidentInput
@@ -152,21 +153,35 @@ class ScenarioEnvironment:
         service: str,
         start: datetime,
         end: datetime,
-        query: str,
+        query: str | None,
+        severity: str | list[str] | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
         limit: int,
         max_content_chars: int,
     ) -> tuple[list[EvidenceRecord], int]:
         self.raise_if_tool_failing("search_logs")
         start_utc = _utc(start)
         end_utc = _utc(end)
-        needle = query.strip().lower()
+        needle = (query or "").strip().lower()
+        requested_levels = set(normalize_log_severity_filter(severity))
         matches: list[EvidenceRecord] = []
         for entry in sorted(self._fixture.logs, key=lambda item: _utc(item.timestamp)):
             ts = _utc(entry.timestamp)
             if entry.service != service or not (start_utc <= ts <= end_utc):
                 continue
             searchable = f"{entry.level} {entry.message} {json.dumps(entry.attributes, sort_keys=True)}".lower()
-            if needle not in searchable:
+            if needle and needle not in searchable:
+                continue
+            level = entry.level.strip().lower()
+            if level == "warning":
+                level = "warn"
+            if requested_levels and level not in requested_levels:
+                continue
+            searchable_ids = json.dumps(entry.attributes, sort_keys=True) + " " + entry.message
+            if correlation_id and correlation_id not in searchable_ids:
+                continue
+            if trace_id and trace_id not in searchable_ids:
                 continue
             matches.append(
                 EvidenceRecord(

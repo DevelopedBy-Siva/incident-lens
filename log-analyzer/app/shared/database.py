@@ -17,16 +17,19 @@ if DATABASE_URL.startswith("postgres://"):
 
 # Supabase session pooler connections are reused and checked before checkout.
 # Bound the application pool so concurrent requests cannot consume the project limit.
+_connect_args = {"connect_timeout": 10, "application_name": "incident-lens"} if DATABASE_URL.startswith("postgresql") else {}
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
-    pool_recycle=300,
+    # Supabase transaction/session poolers and hosted PostgreSQL can close idle
+    # sockets without notifying the client. Recycle well before their idle limit.
+    pool_recycle=int(os.getenv("DB_POOL_RECYCLE_SECONDS", "240")),
     pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
     max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "2")),
     pool_timeout=int(os.getenv("DB_POOL_TIMEOUT_SECONDS", "30")),
-    connect_args={"connect_timeout": 10},
+    connect_args=_connect_args,
 )
-SessionLocal = sessionmaker(bind=engine)
+SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 Base = declarative_base()
 
 

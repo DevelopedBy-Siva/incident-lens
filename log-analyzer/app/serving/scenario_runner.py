@@ -432,6 +432,83 @@ class ScenarioInvestigationManager:
             execute_async=execute_async,
         )
 
+    def submit_live_investigation(
+        self,
+        db: Session,
+        *,
+        incident: Any,
+        project_id: str,
+        workflow: str,
+        client_key: str = "anonymous",
+        execute_async: bool = True,
+    ) -> ScenarioInvestigation:
+        """Persist and enqueue an authenticated live incident investigation."""
+        if workflow not in ALLOWED_WORKFLOWS:
+            raise InvestigationRejectedError(f"Invalid workflow {workflow!r}")
+        existing = (
+            db.query(ScenarioInvestigation)
+            .filter(
+                ScenarioInvestigation.project_id == project_id,
+                ScenarioInvestigation.incident_id == incident.incident_id,
+                ScenarioInvestigation.workflow == workflow,
+                ScenarioInvestigation.status.in_(ACTIVE_STATUSES),
+            )
+            .order_by(ScenarioInvestigation.created_at.desc())
+            .first()
+        )
+        if existing is not None:
+            return existing
+
+        inv_id = f"inv-{uuid.uuid4().hex[:12]}"
+        bind = db.get_bind()
+        session_maker = sessionmaker(bind=bind, expire_on_commit=False) if bind is not None else SessionLocal
+        now = _utc_now_naive()
+        with self._lock:
+            existing = (
+                db.query(ScenarioInvestigation)
+                .filter(
+                    ScenarioInvestigation.project_id == project_id,
+                    ScenarioInvestigation.incident_id == incident.incident_id,
+                    ScenarioInvestigation.workflow == workflow,
+                    ScenarioInvestigation.status.in_(ACTIVE_STATUSES),
+                )
+                .order_by(ScenarioInvestigation.created_at.desc())
+                .first()
+            )
+            if existing is not None:
+                return existing
+            if self.active_count(db) >= self._max_concurrent:
+                raise ConcurrencyLimitError(
+                    f"Investigation concurrency limit reached ({self._max_concurrent} active tasks). Please retry shortly."
+                )
+            self._check_server_usage_budget_locked(db, workflow)
+            row = ScenarioInvestigation(
+                id=inv_id,
+                project_id=project_id,
+                incident_id=incident.incident_id,
+                scenario_id=f"live-{incident.incident_id}",
+                telemetry_source="live_grafana_loki",
+                workflow=workflow,
+                status="queued",
+                initial_incident_json=incident.model_dump(mode="json"),
+                steps_json=[{
+                    "step_index": 1, "stage": "queued", "status": "queued",
+                    "title": "Investigation queued",
+                    "detail": f"Scheduled {workflow} workflow for {incident.source}.",
+                    "timestamp": _iso_utc(now),
+                }],
+                tool_events_json=[], evidence_json=[], created_at=now, updated_at=now,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            if execute_async:
+                self._futures[inv_id] = self._executor.submit(self._run_worker_task, inv_id, session_maker)
+        if not execute_async:
+            self._run_worker_task(inv_id, session_maker)
+            db.refresh(row)
+        return row
+
     def wait_for_investigation(self, investigation_id: str, timeout: float = 10.0) -> None:
         with self._lock:
             future = self._futures.get(investigation_id)
@@ -526,8 +603,49 @@ class ScenarioInvestigationManager:
                     target.updated_at = now
                     db.commit()
 
-            provider = load_telemetry_provider(row.scenario_id)
+            live_project_id = row.project_id if row.telemetry_source == "live_grafana_loki" else None
+            if live_project_id:
+                from app.control.models import ProjectIntegration
+                from app.serving.evidence_provider import GrafanaLiveProvider, resolve_project_grafana_config
+                from app.serving.mcp_guardrails import ToolAuthorizationContext
+                from app.shared.schemas import IncidentInput
+
+                incident_input = IncidentInput.model_validate(row.initial_incident_json)
+                from types import SimpleNamespace
+                project = SimpleNamespace(id=live_project_id)
+                integrations = db.query(ProjectIntegration).filter(ProjectIntegration.project_id == live_project_id).all()
+                grafana_config = resolve_project_grafana_config(db, project, service_fallback=incident_input.source)
+                if grafana_config is None:
+                    raise RuntimeError("Project Grafana integration is unavailable")
+                integration = next((i for i in integrations if i.integration_type == "grafana_mcp" and i.enabled), None)
+                cfg = dict(integration.config_json or {}) if integration else {}
+                raw_scope = cfg.get("service_scope") or cfg.get("authorized_services") or cfg.get("service") or [incident_input.source]
+                if isinstance(raw_scope, str):
+                    raw_scope = [s.strip() for s in raw_scope.split(",") if s.strip()]
+                allowed_services = tuple(dict.fromkeys(str(s).strip() for s in raw_scope if str(s).strip()))
+                if incident_input.source not in allowed_services:
+                    raise RuntimeError("Affected service is outside the project's authorized Grafana service scope")
+                provider = GrafanaLiveProvider(project=project, incident=incident_input, grafana_config=grafana_config, allowed_services=allowed_services)
+                auth_context = ToolAuthorizationContext.from_project_integrations(
+                    project_id=live_project_id, workflow="investigation", integrations=integrations,
+                    allowed_services=allowed_services, strict_mcp_intersection=True,
+                )
+                extra_secrets = []
+                from app.serving.live_incident_runner import _collect_project_secrets
+                extra_secrets = _collect_project_secrets(integrations)
+            else:
+                provider = load_telemetry_provider(row.scenario_id)
+                auth_context = None
+                extra_secrets = []
             settings = configured_llm_settings()
+            if live_project_id and row.workflow != "deterministic":
+                from app.serving.live_incident_runner import _resolve_project_llm_settings
+                project_settings = _resolve_project_llm_settings(db, project)[1]
+                if project_settings is not None:
+                    settings = project_settings
+            # End the setup transaction before any provider or model call. Each
+            # progress callback opens and commits only its short persistence unit.
+            db.commit()
             chat_model = (
                 self._chat_model_factory(row.workflow)
                 if self._chat_model_factory is not None
@@ -540,6 +658,8 @@ class ScenarioInvestigationManager:
                     report = run_deterministic_investigation(
                         provider,
                         investigation_id=row.id,
+                        auth_context=auth_context,
+                        extra_secrets=extra_secrets,
                         on_event=_on_event,
                     )
                 elif row.workflow == "single_call_llm":
@@ -548,6 +668,8 @@ class ScenarioInvestigationManager:
                         investigation_id=row.id,
                         settings=settings,
                         chat_model=chat_model,
+                        auth_context=auth_context,
+                        extra_secrets=extra_secrets,
                         on_event=_on_event,
                     )
                 else:
@@ -560,6 +682,8 @@ class ScenarioInvestigationManager:
                         max_model_calls=MAX_MODEL_CALLS,
                         timeout_seconds=MAX_INVESTIGATION_SECONDS,
                         max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
+                        auth_context=auth_context,
+                        extra_secrets=extra_secrets,
                         on_event=_on_event,
                     )
             finally:

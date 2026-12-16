@@ -41,7 +41,7 @@ class Incident(Base):
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     project_id = Column(String, nullable=False, index=True)
     source = Column(String, nullable=False, index=True)
-    environment = Column(String, default="prod")
+    environment = Column(String, default="unknown")
     signature = Column(String, nullable=False, index=True)
     title = Column(String, nullable=True)
     priority = Column(String, nullable=True)

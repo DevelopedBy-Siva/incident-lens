@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
-import { incidentsAPI } from "../services/api";
+import { incidentsAPI, investigationsAPI } from "../services/api";
 import { formatLocalDateTime, formatMetricValue, isSafeHttpUrl } from "../utils/dateTime";
 import {
   executionStatusStyle,
@@ -17,6 +17,7 @@ import {
   GitPullRequest,
   Loader2,
   Play,
+  Activity,
 } from "lucide-react";
 
 const RECENT_INVESTIGATIONS_LIMIT = 5;
@@ -58,6 +59,41 @@ function IncidentDetailPage() {
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [activeInvestigationId, setActiveInvestigationId] = useState(null);
+  const [activeInvestigationStatus, setActiveInvestigationStatus] = useState(null);
+
+  useEffect(() => {
+    setActiveInvestigationId(null);
+    setActiveInvestigationStatus(null);
+  }, [id]);
+
+  useEffect(() => {
+    if (!activeInvestigationId) return undefined;
+    let active = true;
+    let timer;
+    const poll = async () => {
+      try {
+        const response = await investigationsAPI.get(activeInvestigationId);
+        if (!active) return;
+        const status = String(response.data?.status || "queued").toLowerCase();
+        setActiveInvestigationStatus(status);
+        if (["completed", "failed", "timed_out", "interrupted"].includes(status)) {
+          incidentsAPI.get(id).then((latest) => {
+            if (active) setIncident(latest.data);
+          }).catch(() => {});
+          return;
+        }
+      } catch (_requestError) {
+        // Retry transient progress read failures; they don't indicate worker failure.
+      }
+      if (active) timer = window.setTimeout(poll, 2000);
+    };
+    poll();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [activeInvestigationId, id]);
 
   useEffect(() => {
     let active = true;
@@ -72,6 +108,13 @@ function IncidentDetailPage() {
         if (active) {
           setIncident(response.data);
           setLoadedIncidentId(id);
+          const currentRun = (response.data.investigations || []).find((run) =>
+            ["queued", "running"].includes(String(run.status || "").toLowerCase())
+          );
+          if (currentRun) {
+            setActiveInvestigationId(currentRun.investigation_id);
+            setActiveInvestigationStatus(String(currentRun.status).toLowerCase());
+          }
         }
       })
       .catch((requestError) => {
@@ -130,6 +173,10 @@ function IncidentDetailPage() {
     ? incidentInvestigations
     : incidentInvestigations.slice(0, RECENT_INVESTIGATIONS_LIMIT);
   const olderCount = Math.max(0, incidentInvestigations.length - RECENT_INVESTIGATIONS_LIMIT);
+  const investigationIsActive = ["queued", "running"].includes(activeInvestigationStatus);
+  const investigationIsFinished = Boolean(
+    activeInvestigationId && activeInvestigationStatus && !investigationIsActive
+  );
 
   const changeStatus = async (status) => {
     try {
@@ -141,11 +188,19 @@ function IncidentDetailPage() {
   };
 
   const handleTrigger = async () => {
+    if (investigationIsFinished) {
+      navigate(`/investigations/${activeInvestigationId}`);
+      return;
+    }
+    if (activeInvestigationId) return;
     setBusy(true);
     setError("");
     try {
       const invId = await triggerInvestigation(incident.id, selectedWorkflow);
-      if (invId) navigate(`/investigations/${invId}`);
+      if (invId) {
+        setActiveInvestigationId(invId);
+        setActiveInvestigationStatus("queued");
+      }
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Could not start the investigation.");
     } finally {
@@ -193,7 +248,7 @@ function IncidentDetailPage() {
                   aria-label="Investigation approach"
                   value={selectedWorkflow}
                   onChange={(e) => setSelectedWorkflow(e.target.value)}
-                  disabled={busy}
+                  disabled={busy || investigationIsActive}
                   className="rounded-lg border border-google-border bg-black/60 px-2.5 py-2 text-xs font-medium text-neutral-200 focus:border-neutral-500 focus:outline-none"
                 >
                   {WORKFLOW_OPTIONS.map((opt) => (
@@ -205,16 +260,39 @@ function IncidentDetailPage() {
                 <button
                   type="button"
                   onClick={handleTrigger}
-                  disabled={busy}
+                  disabled={busy || investigationIsActive}
+                  title={activeInvestigationStatus === "queued" ? "Investigation accepted and queued" : undefined}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-neutral-200 transition-colors disabled:opacity-60"
                 >
                   {busy ? (
                     <Loader2 size={13} className="animate-spin" />
+                  ) : investigationIsActive ? (
+                    <Activity size={13} />
+                  ) : investigationIsFinished ? (
+                    <ArrowRight size={13} />
                   ) : (
                     <Play size={12} className="fill-current" />
                   )}
-                  <span>{busy ? "Starting…" : "Investigate"}</span>
+                  <span>
+                    {busy
+                      ? "Starting…"
+                      : investigationIsActive
+                      ? "Investigating…"
+                      : investigationIsFinished
+                      ? activeInvestigationStatus === "completed"
+                        ? "View results"
+                        : "View investigation"
+                      : "Investigate"}
+                  </span>
                 </button>
+                {investigationIsActive && (
+                  <Link
+                    to={`/investigations/${activeInvestigationId}`}
+                    className="text-[11px] text-neutral-400 underline-offset-2 hover:text-white hover:underline"
+                  >
+                    View live progress
+                  </Link>
+                )}
               </div>
             </div>
           </header>

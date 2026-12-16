@@ -105,7 +105,7 @@ function InvestigationOverviewTab({
     summaryText && summaryText !== rootCauseText
       ? summaryText
       : isSupported
-      ? "Confirmed root cause identified from collected telemetry."
+      ? "A supported explanation is backed by collected telemetry; its underlying cause may still be uncertain."
       : isFailedRun
       ? "Execution stopped before an investigation summary was completed."
       : "No investigation summary recorded.";
@@ -142,7 +142,11 @@ function InvestigationOverviewTab({
       {/* 2. Root cause or suspected cause */}
       <section className="space-y-1.5 border-b border-google-border pb-4">
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-          {isSuspected ? "Suspected cause" : "Root cause"}
+          {isSuspected
+            ? "Suspected cause"
+            : isSupported
+            ? "Supported explanation"
+            : "Diagnosis"}
         </h2>
         <p className="text-[15px] font-semibold text-white leading-snug break-words [overflow-wrap:anywhere]">
           {isSupported || isSuspected

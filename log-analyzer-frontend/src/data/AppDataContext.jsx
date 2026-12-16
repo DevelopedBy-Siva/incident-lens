@@ -100,8 +100,11 @@ export function AppDataProvider({ children }) {
 
   const triggerInvestigation = useCallback(async (incidentId, workflow = "agentic") => {
     const response = await incidentsAPI.investigate(incidentId, { workflow });
-    await refresh();
-    return response.data.investigation_id;
+    const investigationId = response.data.investigation_id;
+    // The endpoint acknowledges a durable queue record. Don't make the UI wait
+    // for unrelated settings, integrations, and incident-list reads to finish.
+    void refresh();
+    return investigationId;
   }, [refresh]);
 
   const submitInvestigationFeedback = useCallback(

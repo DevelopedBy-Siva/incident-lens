@@ -242,7 +242,9 @@ def test_grafana_connector_pushes_query_to_logql():
             query="WARN",
         )
     assert len(rows) == 1
-    assert captured_queries == ['{service_name="checkout"} |~ "(?i)WARN"']
+    assert captured_queries == [
+        '{service_name="checkout"} |= "WARN"'
+    ]
 
 
 def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm():
@@ -355,7 +357,7 @@ def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm
                             "start": "2026-12-16T02:40:00Z",
                             "end": "2026-12-16T02:55:00Z",
                         },
-                        "query": "WARN",
+                        "severity": ["warn"],
                     },
                 }
             ],
@@ -412,7 +414,9 @@ def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm
         assert "tool_execution" in stages
         assert "report_validation" in stages
         assert [s["step_index"] for s in ag_row.steps_json] == list(range(1, len(ag_row.steps_json) + 1))
-        assert inc.status == "investigating"
+        # Workflow execution status lives on the investigation row; live telemetry
+        # execution does not overwrite the incident lifecycle state.
+        assert inc.status == "open"
         assert db.query(Analysis).filter(Analysis.incident_id == inc.id).count() >= 1
     finally:
         db.close()

@@ -8,6 +8,7 @@ import { authAPI, incidentsAPI, integrationsAPI, investigationsAPI, monitorsAPI,
 jest.mock("./AppLayout", () => ({ children }) => <div>{children}</div>);
 
 const mockTriggerInvestigation = jest.fn();
+const mockNavigate = jest.fn();
 jest.mock("../data/AppDataContext", () => ({
   useAppData: () => ({
     investigations: {},
@@ -86,7 +87,7 @@ jest.mock(
         {children}
       </a>
     ),
-    useNavigate: () => jest.fn(),
+    useNavigate: () => mockNavigate,
     useParams: () => ({ id: mockRouteId }),
   }),
   { virtual: true }
@@ -257,6 +258,36 @@ describe("Phase 1 UI safety, status, and workflow accuracy", () => {
     expect(
       screen.queryByText("run_agentic_investigation() got an unexpected keyword argument 'on_tool_event'")
     ).not.toBeInTheDocument();
+  });
+
+  test("accepted investigation changes from Starting to Investigating without navigating away", async () => {
+    incidentsAPI.get.mockResolvedValue({
+      data: {
+        id: "inc-1",
+        display_id: "INC-1",
+        title: "Checkout latency",
+        source: "checkout",
+        priority: "P3",
+        status: "open",
+        first_seen: "2026-12-16T02:48:10+00:00",
+        alert_timeline: [],
+        investigations: [],
+      },
+    });
+    mockTriggerInvestigation.mockResolvedValue("inv-queued-1");
+    investigationsAPI.get.mockResolvedValue({ data: { status: "queued" } });
+
+    render(<IncidentDetailPage />);
+    const startButton = await screen.findByRole("button", { name: "Investigate" });
+    fireEvent.click(startButton);
+
+    expect(await screen.findByRole("button", { name: "Investigating…" })).toBeDisabled();
+    expect(screen.queryByText("Starting…")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View live progress" })).toHaveAttribute(
+      "href",
+      "/investigations/inv-queued-1"
+    );
+    expect(mockNavigate).not.toHaveBeenCalled();
   });
 
   test("Dashboard investigate action uses supported 'agentic' workflow instead of 'auto'", async () => {

@@ -1,0 +1,460 @@
+"""Lightweight deterministic evidence aggregation and diversity selection.
+
+Groups structurally similar retrieved evidence records before passing context
+to an LLM without dropping or altering underlying stored EvidenceRecords.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Any, Iterable, Mapping, Sequence
+
+from app.shared.schemas import EvidenceRecord
+
+_NUMERIC_DIAGNOSTIC_KEYS = (
+    "elapsed_ms",
+    "duration_ms",
+    "configured_timeout_ms",
+    "db_duration_ms",
+    "latency_ms",
+    "value",
+)
+_NOISY_COMPACT_KEYS = frozenset({"span_id", "service_version"})
+_UUID_OR_HEX_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{12,}\b",
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+
+
+def _as_dict(rec: EvidenceRecord | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(rec, EvidenceRecord):
+        return rec.model_dump(mode="json")
+    return dict(rec)
+
+
+def _parse_json_content(rec: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw = str(rec.get("content") or rec.get("summary") or "").strip()
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                return loaded
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _parse_ts(value: Any) -> str | None:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            return value.strip()
+    return None
+
+
+def _normalized_level(parsed: Mapping[str, Any] | None, meta: Mapping[str, Any]) -> str:
+    raw = (
+        (parsed or {}).get("level")
+        or (parsed or {}).get("severity")
+        or meta.get("level")
+        or meta.get("severity")
+        or ""
+    )
+    lvl = str(raw).strip().lower()
+    if lvl == "warning":
+        return "warn"
+    if lvl == "fatal":
+        return "critical"
+    return lvl
+
+
+def _normalize_message_skeleton(text: str) -> str:
+    cleaned = _UUID_OR_HEX_RE.sub("<ID>", " ".join(text.split()))
+    cleaned = _NUMBER_RE.sub("<N>", cleaned)
+    return cleaned.strip()[:140]
+
+
+def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> dict[str, Any]:
+    """Extract compact, high-signal fields from an evidence record for LLM context."""
+    rec_dict = _as_dict(rec)
+    source_type = str(rec_dict.get("source_type") or "")
+    source = rec_dict.get("source")
+    outer_ts = _parse_ts(rec_dict.get("timestamp"))
+    compact: dict[str, Any] = {
+        "evidence_id": rec_dict.get("evidence_id"),
+        "source_type": source_type,
+        "source": source,
+    }
+    if outer_ts:
+        compact["timestamp"] = outer_ts
+
+    raw_content = str(rec_dict.get("content") or rec_dict.get("summary") or "").strip()
+    parsed_json = _parse_json_content(rec_dict)
+
+    if parsed_json is not None:
+        filtered: dict[str, Any] = {}
+        for k, v in parsed_json.items():
+            if v is None or v == "":
+                continue
+            if k in _NOISY_COMPACT_KEYS:
+                continue
+            if k == "timestamp" and outer_ts:
+                continue
+            if k == "severity" and "level" in parsed_json:
+                continue
+            if k == "service_name" and v == source:
+                continue
+            if k == "environment" and str(v).strip().lower() == "unknown":
+                continue
+            if isinstance(v, str) and len(v) > 200:
+                filtered[k] = v[:197] + "..."
+            else:
+                filtered[k] = v
+        if not filtered:
+            filtered = {
+                k: (v[:197] + "..." if isinstance(v, str) and len(v) > 200 else v)
+                for k, v in list(parsed_json.items())[:8]
+                if v not in (None, "")
+            }
+        compact["data"] = filtered
+    else:
+        if len(raw_content) > 320:
+            compact["content"] = f"{raw_content[:210]} ... {raw_content[-90:]}"
+        else:
+            compact["content"] = raw_content
+
+    meta = rec_dict.get("metadata")
+    if isinstance(meta, dict):
+        useful_meta = {
+            k: v
+            for k, v in meta.items()
+            if k not in {"provider", "integration"}
+            and v not in (None, "", [], {})
+            and not (k == "environment" and str(v).strip().lower() == "unknown")
+        }
+        if useful_meta:
+            compact["metadata"] = useful_meta
+    return compact
+
+
+def record_pattern_key(rec: EvidenceRecord | Mapping[str, Any]) -> str:
+    """Compute a structural pattern key for grouping equivalent evidence events."""
+    rec_dict = _as_dict(rec)
+    source_type = str(rec_dict.get("source_type") or "")
+    source = str(rec_dict.get("source") or "")
+    meta = rec_dict.get("metadata") if isinstance(rec_dict.get("metadata"), dict) else {}
+    parsed = _parse_json_content(rec_dict)
+    if parsed is not None:
+        level = _normalized_level(parsed, meta)
+        event_or_msg = str(
+            parsed.get("event_name")
+            or _normalize_message_skeleton(str(parsed.get("message") or parsed.get("msg") or ""))
+        )
+        error_type = str(parsed.get("error_type") or parsed.get("error_code") or parsed.get("error") or "")
+        downstream = str(parsed.get("downstream") or parsed.get("peer") or parsed.get("dependency") or "")
+        status = str(parsed.get("status_code") or parsed.get("payment_status") or parsed.get("result") or "")
+        route = str(parsed.get("route") or "")
+        return "|".join(
+            [source_type, source, level, event_or_msg, error_type, downstream, status, route]
+        ).lower()
+
+    metric_name = str(meta.get("metric") or "")
+    if source_type == "metric" and metric_name:
+        return f"metric|{source}|{metric_name}".lower()
+
+    raw_text = str(rec_dict.get("content") or rec_dict.get("summary") or "")
+    return f"{source_type}|{source}|{_normalize_message_skeleton(raw_text).lower()}"
+
+
+def find_cross_service_correlation_ids(
+    records: Iterable[EvidenceRecord | Mapping[str, Any]],
+) -> tuple[set[str], set[str]]:
+    """Return (correlation_ids, trace_ids) observed across 2+ distinct services."""
+    corr_services: dict[str, set[str]] = defaultdict(set)
+    trace_services: dict[str, set[str]] = defaultdict(set)
+    for rec in records:
+        rec_dict = _as_dict(rec)
+        svc = str(rec_dict.get("source") or "").strip().lower()
+        if not svc:
+            continue
+        meta = rec_dict.get("metadata") if isinstance(rec_dict.get("metadata"), dict) else {}
+        parsed = _parse_json_content(rec_dict) or {}
+        corr = str(
+            parsed.get("correlation_id")
+            or parsed.get("correlationId")
+            or meta.get("correlation_id")
+            or meta.get("correlationId")
+            or ""
+        ).strip()
+        trace = str(
+            parsed.get("trace_id")
+            or parsed.get("traceId")
+            or meta.get("trace_id")
+            or meta.get("traceId")
+            or ""
+        ).strip()
+        if corr:
+            corr_services[corr].add(svc)
+        if trace:
+            trace_services[trace].add(svc)
+    shared_corr = {k for k, svcs in corr_services.items() if len(svcs) >= 2}
+    shared_trace = {k for k, svcs in trace_services.items() if len(svcs) >= 2}
+    return shared_corr, shared_trace
+
+
+def aggregate_evidence_records(
+    records: Sequence[EvidenceRecord | Mapping[str, Any]],
+    *,
+    max_groups: int = 12,
+    max_sample_ids: int = 3,
+) -> list[dict[str, Any]]:
+    """Deterministically group retrieved evidence records with counts and numeric stats."""
+    if not records:
+        return []
+
+    shared_corr, shared_trace = find_cross_service_correlation_ids(records)
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        rec_dict = _as_dict(rec)
+        grouped[record_pattern_key(rec_dict)].append(rec_dict)
+
+    summaries: list[dict[str, Any]] = []
+    for pkey, items in grouped.items():
+        first_rec = items[0]
+        meta0 = first_rec.get("metadata") if isinstance(first_rec.get("metadata"), dict) else {}
+        parsed0 = _parse_json_content(first_rec)
+
+        timestamps = [ts for item in items if (ts := _parse_ts(item.get("timestamp")))]
+        timestamps_sorted = sorted(timestamps)
+
+        corr_ids: list[str] = []
+        trace_ids: list[str] = []
+        environments: list[str] = []
+        numeric_buckets: dict[str, list[float]] = defaultdict(list)
+        scored_items: list[tuple[tuple[int, float, str], dict[str, Any]]] = []
+
+        for item in items:
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            parsed = _parse_json_content(item) or {}
+            corr = str(
+                parsed.get("correlation_id")
+                or parsed.get("correlationId")
+                or meta.get("correlation_id")
+                or meta.get("correlationId")
+                or ""
+            ).strip()
+            trace = str(
+                parsed.get("trace_id")
+                or parsed.get("traceId")
+                or meta.get("trace_id")
+                or meta.get("traceId")
+                or ""
+            ).strip()
+            env = str(parsed.get("environment") or meta.get("environment") or "").strip()
+            if corr and corr not in corr_ids:
+                corr_ids.append(corr)
+            if trace and trace not in trace_ids:
+                trace_ids.append(trace)
+            if env and env.lower() != "unknown" and env not in environments:
+                environments.append(env)
+
+            max_metric_val = 0.0
+            for num_key in _NUMERIC_DIAGNOSTIC_KEYS:
+                val = parsed.get(num_key)
+                if val is None and num_key == "value":
+                    val = meta.get("value")
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    fval = float(val)
+                    numeric_buckets[num_key].append(fval)
+                    if fval > max_metric_val:
+                        max_metric_val = fval
+
+            cross_hit = 1 if (corr in shared_corr or trace in shared_trace) else 0
+            eid = str(item.get("evidence_id") or "")
+            scored_items.append(((cross_hit, max_metric_val, _parse_ts(item.get("timestamp")) or ""), {"eid": eid, "item": item}))
+
+        # Prioritize shared cross-service correlation IDs and extreme numeric values
+        corr_ids.sort(key=lambda c: (0 if c in shared_corr else 1, c))
+        trace_ids.sort(key=lambda t: (0 if t in shared_trace else 1, t))
+
+        scored_items.sort(key=lambda entry: entry[0], reverse=True)
+        rep_ids: list[str] = []
+        # Include top scored (shared corr / max metric), earliest, and latest if distinct
+        for _, entry in scored_items:
+            eid = entry["eid"]
+            if eid and eid not in rep_ids:
+                rep_ids.append(eid)
+            if len(rep_ids) >= max_sample_ids:
+                break
+        if len(items) > 1 and len(rep_ids) < max_sample_ids:
+            for boundary_item in (items[0], items[-1]):
+                eid = str(boundary_item.get("evidence_id") or "")
+                if eid and eid not in rep_ids:
+                    rep_ids.append(eid)
+                if len(rep_ids) >= max_sample_ids:
+                    break
+
+        numeric_stats: dict[str, dict[str, Any]] = {}
+        for num_key, vals in numeric_buckets.items():
+            numeric_stats[num_key] = {
+                "min": round(min(vals), 2),
+                "max": round(max(vals), 2),
+                "avg": round(sum(vals) / len(vals), 2),
+                "count": len(vals),
+            }
+
+        summary_obj: dict[str, Any] = {
+            "service": str(first_rec.get("source") or ""),
+            "source_type": str(first_rec.get("source_type") or ""),
+            "observed_count": len(items),
+            "representative_evidence_ids": rep_ids,
+        }
+        level = _normalized_level(parsed0, meta0)
+        if level:
+            summary_obj["severity"] = level
+        if parsed0 is not None:
+            for attr in ("event_name", "error_type", "error_code", "downstream", "payment_status", "status_code", "route"):
+                val = parsed0.get(attr)
+                if val not in (None, ""):
+                    summary_obj[attr] = val
+            msg = str(parsed0.get("message") or parsed0.get("msg") or "").strip()
+            if msg:
+                summary_obj["message"] = msg[:140]
+        else:
+            if meta0.get("metric"):
+                summary_obj["metric"] = meta0.get("metric")
+            summary_obj["sample_summary"] = str(first_rec.get("summary") or "")[:140]
+
+        if environments:
+            summary_obj["environments"] = environments[:3]
+        if timestamps_sorted:
+            summary_obj["first_seen"] = timestamps_sorted[0]
+            summary_obj["last_seen"] = timestamps_sorted[-1]
+        if numeric_stats:
+            summary_obj["numeric_stats"] = numeric_stats
+        if corr_ids:
+            summary_obj["correlation_ids"] = corr_ids[:4]
+        if trace_ids:
+            summary_obj["trace_ids"] = trace_ids[:3]
+
+        summaries.append((-(1 if any(c in shared_corr for c in corr_ids) else 0), -len(items), pkey, summary_obj))
+
+    summaries.sort(key=lambda t: (t[0], t[1], t[2]))
+    return [entry[3] for entry in summaries[:max_groups]]
+
+
+def select_diverse_records_for_llm(
+    raw_recs: Sequence[Mapping[str, Any]],
+    *,
+    seen_llm_ids: set[str],
+    shared_correlation_ids: set[str] | None = None,
+    shared_trace_ids: set[str] | None = None,
+    max_records: int = 3,
+    max_chars: int = 1200,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Select compact, diverse, correlation-preserving records for LLM context."""
+    shared_corr = shared_correlation_ids or set()
+    shared_trace = shared_trace_ids or set()
+    new_compacts: list[tuple[str, float, int, dict[str, Any]]] = []
+    dup_count = 0
+
+    for rec in raw_recs:
+        if not isinstance(rec, Mapping):
+            continue
+        eid = str(rec.get("evidence_id") or "").strip()
+        if eid and eid in seen_llm_ids:
+            dup_count += 1
+            continue
+        compact = compact_evidence_record_for_llm(rec)
+        pkey = record_pattern_key(rec)
+        data = compact.get("data") if isinstance(compact.get("data"), dict) else {}
+        meta = compact.get("metadata") if isinstance(compact.get("metadata"), dict) else {}
+        corr = str(data.get("correlation_id") or meta.get("correlation_id") or "").strip()
+        trace = str(data.get("trace_id") or meta.get("trace_id") or "").strip()
+        cross_hit = 1 if (corr in shared_corr or trace in shared_trace) else 0
+        max_num = 0.0
+        for num_key in _NUMERIC_DIAGNOSTIC_KEYS:
+            val = data.get(num_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                max_num = max(max_num, float(val))
+        new_compacts.append((pkey, max_num, cross_hit, compact))
+
+    if not new_compacts:
+        return [], 0, dup_count, 0
+
+    # Group by pattern key and pick the best representative per distinct pattern first.
+    by_pattern: dict[str, list[tuple[int, float, dict[str, Any]]]] = defaultdict(list)
+    for pkey, max_num, cross_hit, compact in new_compacts:
+        by_pattern[pkey].append((cross_hit, max_num, compact))
+
+    prioritized_reps: list[dict[str, Any]] = []
+    overflow_reps: list[dict[str, Any]] = []
+    for pkey in sorted(by_pattern.keys()):
+        entries = by_pattern[pkey]
+        # Prefer cross-service correlation hits first; preserve earliest chronological
+        # representative on ties, followed by the highest-magnitude outlier if distinct.
+        cross_entries = [e for e in entries if e[0] > 0]
+        first_entry = cross_entries[0] if cross_entries else entries[0]
+        prioritized_reps.append(first_entry[2])
+        outlier_entry = max(entries, key=lambda item: (item[0], item[1]))
+        if outlier_entry[2].get("evidence_id") != first_entry[2].get("evidence_id"):
+            overflow_reps.append(outlier_entry[2])
+        for entry in entries:
+            eid = entry[2].get("evidence_id")
+            if eid not in {first_entry[2].get("evidence_id"), outlier_entry[2].get("evidence_id")}:
+                overflow_reps.append(entry[2])
+
+    ordered = [*prioritized_reps, *overflow_reps]
+    selected: list[dict[str, Any]] = []
+    running_chars = 0
+    for compact in ordered[:max_records]:
+        serialized = json.dumps(compact, separators=(",", ":"), default=str)
+        if running_chars + len(serialized) > max_chars and selected:
+            break
+        selected.append(compact)
+        running_chars += len(serialized)
+        eid = str(compact.get("evidence_id") or "").strip()
+        if eid:
+            seen_llm_ids.add(eid)
+
+    omitted_similar = max(0, len(new_compacts) - len(selected))
+    return selected, len(new_compacts), dup_count, omitted_similar
+
+
+def build_evidence_digest_for_llm(
+    records: Sequence[EvidenceRecord | Mapping[str, Any]],
+    *,
+    max_groups: int = 10,
+    max_chars: int = 2400,
+) -> dict[str, Any]:
+    """Build a compact deterministic digest of all retrieved evidence for finalization/repair."""
+    if not records:
+        return {"total_collected": 0, "groups": [], "valid_evidence_ids": []}
+    shared_corr, shared_trace = find_cross_service_correlation_ids(records)
+    groups = aggregate_evidence_records(records, max_groups=max_groups, max_sample_ids=3)
+    valid_ids = [
+        str(_as_dict(rec).get("evidence_id") or "").strip()
+        for rec in records
+        if str(_as_dict(rec).get("evidence_id") or "").strip()
+    ]
+    digest: dict[str, Any] = {
+        "total_collected": len(records),
+        "services": sorted({str(_as_dict(rec).get("source") or "") for rec in records if _as_dict(rec).get("source")}),
+        "shared_correlation_ids": sorted(shared_corr)[:5],
+        "shared_trace_ids": sorted(shared_trace)[:5],
+        "groups": groups,
+        "valid_evidence_ids": valid_ids[:40],
+    }
+    while len(json.dumps(digest, separators=(",", ":"), default=str)) > max_chars and len(digest["groups"]) > 1:
+        digest["groups"] = digest["groups"][:-1]
+    return digest

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
@@ -11,6 +12,7 @@ from typing import Any, Protocol, runtime_checkable
 from app.data.ingestion.grafana_connector import (
     GrafanaConfig,
     GrafanaLogConnector,
+    normalize_log_severity_filter,
 )
 from app.data.scenarios import ScenarioEnvironment, load_scenario
 from app.shared.langsmith import sanitize_sensitive_text
@@ -25,6 +27,23 @@ def _utc(dt: datetime) -> datetime:
 
 def _iso_utc(dt: datetime) -> str:
     return _utc(dt).isoformat().replace("+00:00", "Z")
+
+
+def _json_log_fields(message: str) -> dict[str, Any]:
+    try:
+        value = json.loads(message)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _normalize_record_level(value: Any) -> str:
+    level = str(value or "").strip().lower()
+    if level == "warning":
+        return "warn"
+    if level == "fatal":
+        return "critical"
+    return level
 
 
 @runtime_checkable
@@ -45,7 +64,10 @@ class TelemetryProvider(Protocol):
         service: str,
         start: datetime,
         end: datetime,
-        query: str,
+        query: str | None,
+        severity: str | list[str] | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
         limit: int,
         max_content_chars: int,
     ) -> tuple[list[EvidenceRecord], int]: ...
@@ -101,6 +123,7 @@ class GrafanaLiveProvider:
         self._incident = incident
         self._config = grafana_config
         self._connector_factory = connector_factory
+        self.last_query: str | None = None
         self.scenario_id = f"live-{incident.incident_id}"
         self.title = f"Live Grafana Investigation: {incident.source}"
         self.description = "Authenticated live investigation backed by Grafana Loki."
@@ -130,56 +153,143 @@ class GrafanaLiveProvider:
         service: str,
         start: datetime,
         end: datetime,
-        query: str,
+        query: str | None,
+        severity: str | list[str] | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
         limit: int,
         max_content_chars: int,
     ) -> tuple[list[EvidenceRecord], int]:
+        if service not in self.allowed_services:
+            raise ValueError(f"service {service!r} is outside the live provider's allowed scope")
+        cleaned_query = (query or "").strip()
+        requested_levels = set(normalize_log_severity_filter(severity))
         factory = self._connector_factory or GrafanaLogConnector
         with factory(self._config) as connector:
             fetch_params = inspect.signature(connector.fetch).parameters
-            if "query" in fetch_params or "service" in fetch_params:
-                envelopes = connector.fetch(
-                    _utc(start),
-                    _utc(end),
-                    service=service,
-                    query=query,
-                )
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in fetch_params.values()
+            )
+            if has_varkw or "query" in fetch_params or "service" in fetch_params:
+                fetch_args = {"service": service, "query": query}
+                for key, value in (
+                    ("severity", severity),
+                    ("correlation_id", correlation_id),
+                    ("trace_id", trace_id),
+                ):
+                    if value and (has_varkw or key in fetch_params):
+                        fetch_args[key] = value
+                envelopes = connector.fetch(_utc(start), _utc(end), **fetch_args)
             else:
                 envelopes = connector.fetch(_utc(start), _utc(end))
+            self.last_query = getattr(connector, "last_query", None)
 
-        needle = query.strip().lower()
         target_svc = service.strip().lower()
-        matches: list[EvidenceRecord] = []
+        window_start = _utc(start)
+        window_end = _utc(end)
+        ranked_matches: list[tuple[tuple[int, float, datetime], EvidenceRecord]] = []
+        anchor = self._incident.last_seen or self._incident.first_seen
+        if anchor is None:
+            anchor = start + (end - start) / 2
+        anchor = _utc(anchor)
+        seen_raw_identity: dict[str, int] = {}
         for idx, env in enumerate(envelopes):
+            timestamp = _utc(env.timestamp)
+            if not (window_start <= timestamp <= window_end):
+                continue
             env_service = (env.source or "").strip().lower()
-            if (
-                env_service
-                and env_service != target_svc
-                and self._config.service_filter
-                and target_svc != self._config.service_filter.lower()
-            ):
+            if env_service and env_service != target_svc:
                 continue
             sanitized_msg = sanitize_sensitive_text(env.message)
-            if needle not in sanitized_msg.lower():
+            if cleaned_query and cleaned_query not in sanitized_msg:
                 continue
-            raw_id = env.provider_id or hashlib.sha1(
-                f"{env.timestamp.isoformat()}:{idx}:{sanitized_msg}".encode("utf-8")
-            ).hexdigest()[:12]
-            ev_id = f"ev-gf-{raw_id}"[:48]
-            matches.append(
-                EvidenceRecord(
-                    evidence_id=ev_id,
-                    source_type="log",
-                    source=env.source or service,
-                    timestamp=_utc(env.timestamp),
-                    summary=sanitized_msg[:140],
-                    content=sanitized_msg[:max_content_chars],
-                    metadata={
-                        "environment": env.environment,
-                        "provider": "grafana_loki",
-                    },
-                )
+            fields = _json_log_fields(env.message)
+            level = _normalize_record_level(
+                fields.get("severity")
+                or fields.get("level")
+                or (env.attributes or {}).get("severity")
+                or (env.attributes or {}).get("level")
             )
+            if requested_levels and level not in requested_levels:
+                continue
+            searchable = f"{sanitized_msg} {json.dumps(env.attributes or {}, sort_keys=True)}"
+            if correlation_id and correlation_id not in searchable:
+                continue
+            if trace_id and trace_id not in searchable:
+                continue
+            if env.provider_id:
+                raw_id = env.provider_id
+            else:
+                corr_val = fields.get("correlation_id") or (env.attributes or {}).get("correlation_id") or ""
+                trace_val = fields.get("trace_id") or (env.attributes or {}).get("trace_id") or ""
+                req_val = fields.get("request_id") or (env.attributes or {}).get("request_id") or ""
+                order_val = fields.get("order_id") or (env.attributes or {}).get("order_id") or ""
+                base_sig = f"{timestamp.isoformat()}:{env.source}:{corr_val}:{trace_val}:{req_val}:{order_val}:{sanitized_msg}"
+                occ = seen_raw_identity.get(base_sig, 0)
+                seen_raw_identity[base_sig] = occ + 1
+                suffix = f":{occ}" if occ > 0 else ""
+                raw_id = hashlib.sha1(f"{base_sig}{suffix}".encode("utf-8")).hexdigest()[:12]
+            ev_id = f"ev-gf-{raw_id}"[:48]
+            metadata = {
+                key: value
+                for key, value in (env.attributes or {}).items()
+                if key.lower()
+                in {
+                    "correlation_id",
+                    "correlationid",
+                    "trace_id",
+                    "traceid",
+                    "request_id",
+                    "requestid",
+                    "span_id",
+                    "dependency",
+                    "upstream_service",
+                    "downstream_service",
+                }
+                and value not in (None, "")
+            }
+            for key in (
+                "correlation_id",
+                "correlationId",
+                "trace_id",
+                "traceId",
+                "request_id",
+                "requestId",
+                "dependency",
+                "downstream",
+                "peer",
+            ):
+                value = fields.get(key)
+                if value not in (None, ""):
+                    metadata[key] = value
+            record_env = str(
+                env.environment
+                if env.environment and env.environment.strip().lower() != "unknown"
+                else fields.get("environment")
+                or fields.get("env")
+                or (env.attributes or {}).get("environment")
+                or (env.attributes or {}).get("env")
+                or env.environment
+                or "unknown"
+            ).strip()
+            record = EvidenceRecord(
+                evidence_id=ev_id,
+                source_type="log",
+                source=env.source or service,
+                timestamp=_utc(env.timestamp),
+                summary=sanitized_msg[:140],
+                content=sanitized_msg[:max_content_chars],
+                metadata={
+                    "environment": record_env,
+                    "provider": "grafana_loki",
+                    **metadata,
+                },
+            )
+            level_priority = {"critical": 0, "error": 1, "warn": 2, "info": 3, "debug": 4}.get(level, 5)
+            distance = abs((timestamp - anchor).total_seconds())
+            ranked_matches.append(((level_priority, distance, timestamp), record))
+        ranked_matches.sort(key=lambda item: item[0])
+        matches = [record for _, record in ranked_matches]
         return matches[:limit], len(matches)
 
     def query_metrics(self, **_kwargs: Any) -> tuple[list[EvidenceRecord], int]:

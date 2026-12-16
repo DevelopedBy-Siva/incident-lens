@@ -46,7 +46,7 @@ export function formatStatusLabel(status) {
 export function formatDiagnosisLabel(diagnosisStatus) {
   switch (String(diagnosisStatus || "").toLowerCase()) {
     case "supported":
-      return "Root cause confirmed";
+      return "Supported explanation";
     case "likely":
       return "Suspected root cause";
     case "inconclusive":
@@ -308,7 +308,7 @@ function buildTypePreview(typeKey, rec, parsed) {
   return { headline: String(genericHeadline), previewItems: attrs };
 }
 
-export function normalizeEvidenceRecord(rec, shortRef, cited) {
+export function normalizeEvidenceRecord(rec, shortRef, cited, provisional = false) {
   const parsed = tryParseJson(rec?.content);
   const typeKey = normalizeEvidenceTypeKey(rec?.source_type);
   const typeLabel = EVIDENCE_TYPE_LABELS[typeKey] || formatStatusLabel(rec?.source_type || "Record");
@@ -346,6 +346,7 @@ export function normalizeEvidenceRecord(rec, shortRef, cited) {
     rawId: rec?.evidence_id || shortRef,
     shortRef,
     cited: Boolean(cited),
+    provisional: Boolean(provisional) && !Boolean(cited),
     typeKey,
     typeLabel,
     service: service ? String(service) : null,
@@ -375,10 +376,29 @@ export function normalizeEvidenceRecord(rec, shortRef, cited) {
 export function buildEvidenceIndex(detail) {
   const evidence = Array.isArray(detail?.evidence) ? detail.evidence : [];
   const report = detail?.report || {};
-  const citedList = Array.isArray(report?.supporting_evidence_ids)
+  const isIncomplete = ["failed", "timed_out", "interrupted"].includes(
+    String(detail?.status || "").toLowerCase()
+  );
+  const citationsValidated =
+    report?.citations_validated !== undefined
+      ? Boolean(report.citations_validated)
+      : !isIncomplete;
+
+  const rawSupporting = Array.isArray(report?.supporting_evidence_ids)
     ? report.supporting_evidence_ids
     : [];
+  const rawProvisional = Array.isArray(report?.provisional_evidence_ids)
+    ? report.provisional_evidence_ids
+    : [];
+
+  const citedList = citationsValidated ? rawSupporting : [];
+  const provisionalList = !citationsValidated
+    ? rawProvisional.length > 0
+      ? rawProvisional
+      : rawSupporting
+    : [];
   const citedSet = new Set(citedList.filter(Boolean));
+  const provisionalSet = new Set(provisionalList.filter(Boolean));
 
   const refsByRawId = {};
   const recordsByRef = {};
@@ -393,12 +413,17 @@ export function buildEvidenceIndex(detail) {
       refsByRawId[rawId] = `E${counter}`;
     }
     const shortRef = refsByRawId[rawId];
-    const norm = normalizeEvidenceRecord(rec, shortRef, citedSet.has(rawId));
+    const norm = normalizeEvidenceRecord(
+      rec,
+      shortRef,
+      citedSet.has(rawId),
+      provisionalSet.has(rawId)
+    );
     recordsByRef[shortRef] = norm;
     normalizedRecords.push(norm);
   }
 
-  for (const rawId of citedList) {
+  for (const rawId of [...citedList, ...provisionalList]) {
     const cleaned = String(rawId || "").trim();
     if (cleaned && !refsByRawId[cleaned]) {
       counter += 1;
@@ -406,14 +431,20 @@ export function buildEvidenceIndex(detail) {
     }
   }
 
+  const validCitedCount = citedList.filter((id) => Boolean(refsByRawId[id])).length;
+  const validProvisionalCount = provisionalList.filter((id) => Boolean(refsByRawId[id])).length;
+
   return {
     refsByRawId,
     recordsByRef,
     normalizedRecords,
     citedIds: citedList,
+    provisionalIds: provisionalList,
+    citationsValidated,
     totalCount: evidence.length,
-    citedCount: citedList.filter((id) => Boolean(refsByRawId[id])).length,
-    uncitedCount: Math.max(0, evidence.length - citedList.filter((id) => Boolean(refsByRawId[id])).length),
+    citedCount: validCitedCount,
+    provisionalCount: validProvisionalCount,
+    uncitedCount: Math.max(0, evidence.length - validCitedCount - validProvisionalCount),
   };
 }
 
@@ -639,11 +670,37 @@ export function groupUncertainties(uncertainties, summaryText = "") {
   return { capabilityGroups, generalItems };
 }
 
+const REPORT_VALIDATION_EVENT_TYPES = new Set([
+  "invalid_evidence_citation_removed",
+  "diagnosis_downgraded_inconclusive",
+  "causal_certainty_downgraded",
+  "unqueried_service_claim_corrected",
+  "unverified_environment_claim_corrected",
+]);
+
+const NON_SECURITY_GUARDRAIL_TAGS = new Set([
+  "low_confidence",
+  "severity_floor_enforced",
+  "disposition_floor_enforced",
+  "uncited_fact_demoted_to_hypothesis",
+  "unverified_evidence_id_removed",
+  "downgraded_missing_evidence_citations",
+  "downgraded_missing_root_cause",
+  "causal_certainty_downgraded",
+  "unqueried_service_claim_corrected",
+  "unverified_environment_claim_corrected",
+]);
+
 export function evaluateSafetyAndConfidence(detail) {
   const guardrail = detail?.guardrail_decision;
   const report = detail?.report || {};
   const events = Array.isArray(guardrail?.events) ? guardrail.events : [];
-  const blockedEvents = events.filter((ev) => ev && ev.outcome === "blocked");
+  const citationValidationEvents = events.filter(
+    (ev) => ev && ev.event_type === "invalid_evidence_citation_removed"
+  );
+  const blockedEvents = events.filter(
+    (ev) => ev && ev.outcome === "blocked" && !REPORT_VALIDATION_EVENT_TYPES.has(ev.event_type)
+  );
   const tags = Array.isArray(guardrail?.tags) ? guardrail.tags : [];
   const metrics = detail?.metrics || {};
   const hasGuardrail = guardrail != null && typeof guardrail === "object";
@@ -654,9 +711,7 @@ export function evaluateSafetyAndConfidence(detail) {
 
   const unauthorizedAttempts = Number(metrics.unauthorized_tool_attempts || 0);
   const blockedCount = blockedEvents.length;
-  const policyViolationTags = tags.filter(
-    (t) => !["low_confidence", "severity_floor_enforced", "disposition_floor_enforced", "uncited_fact_demoted_to_hypothesis"].includes(t)
-  );
+  const policyViolationTags = tags.filter((t) => !NON_SECURITY_GUARDRAIL_TAGS.has(t));
   const hasSecurityViolation =
     blockedCount > 0 || unauthorizedAttempts > 0 || policyViolationTags.length > 0;
 
@@ -704,6 +759,8 @@ export function evaluateSafetyAndConfidence(detail) {
       (confidenceValue != null && thresholdValue != null && confidenceValue < thresholdValue));
 
   const evidenceDemoted = tags.includes("uncited_fact_demoted_to_hypothesis");
+  const invalidCitationRemoved =
+    tags.includes("unverified_evidence_id_removed") || citationValidationEvents.length > 0;
 
   let automationEligible = null;
   let eligibilityLabel = "Unavailable";
@@ -765,6 +822,7 @@ export function evaluateSafetyAndConfidence(detail) {
     subtitle,
     tone,
     blockedEvents,
+    citationValidationEvents,
     hasSecurityViolation,
     toolSafetyState,
     toolSafetySummary,
@@ -773,6 +831,7 @@ export function evaluateSafetyAndConfidence(detail) {
     thresholdValue,
     lowConfidenceGate,
     evidenceDemoted,
+    invalidCitationRemoved,
     automationEligible,
     eligibilityLabel,
     guardrailReason: guardrail?.reason || null,
@@ -889,14 +948,12 @@ export function normalizeToolExecution(item, detail, refsByRawId) {
   if (duplicateSkipped) {
     outcomeLabel = "Skipped duplicate";
     outcomeTone = "text-amber-300 border-amber-500/30 bg-amber-500/10";
+  } else if (statusRaw === "empty" || (statusRaw === "ok" && resultCount === 0)) {
+    outcomeLabel = "Empty result";
+    outcomeTone = "text-google-muted border-google-border bg-google-surface";
   } else if (statusRaw === "ok") {
-    if (resultCount === 0) {
-      outcomeLabel = "Empty result";
-      outcomeTone = "text-google-muted border-google-border bg-google-surface";
-    } else {
-      outcomeLabel = "Successful";
-      outcomeTone = "text-emerald-300 border-emerald-500/30 bg-emerald-500/10";
-    }
+    outcomeLabel = "Successful";
+    outcomeTone = "text-emerald-300 border-emerald-500/30 bg-emerald-500/10";
   } else if (errLower.includes("outside allowed scope") || errLower.includes("unauthorized") || errLower.includes("blocked")) {
     outcomeLabel = "Unauthorized request";
     outcomeTone = "text-red-300 border-red-500/30 bg-red-500/10";
@@ -1050,7 +1107,12 @@ export function buildActivityTimeline(detail, evidenceIndex) {
             kind: "tool",
             id: `tool-${toolItem.callId}-${idx}`,
             timestamp: toolItem.timestamp || step?.timestamp || null,
-            status: toolItem.statusRaw === "ok" ? "completed" : "warning",
+            status:
+              toolItem.statusRaw === "ok" || toolItem.statusRaw === "empty"
+                ? "completed"
+                : toolItem.statusRaw === "execution_failure"
+                ? "failed"
+                : "warning",
             modelCallNumber: assocModelCall,
             tool: assocModelCall != null && toolItem.modelCallNumber == null
               ? { ...toolItem, modelCallNumber: assocModelCall }
@@ -1078,7 +1140,12 @@ export function buildActivityTimeline(detail, evidenceIndex) {
       kind: "tool",
       id: `tool-${toolItem.callId}-${idx}`,
       timestamp: toolItem.timestamp || null,
-      status: toolItem.statusRaw === "ok" ? "completed" : "warning",
+      status:
+        toolItem.statusRaw === "ok" || toolItem.statusRaw === "empty"
+          ? "completed"
+          : toolItem.statusRaw === "execution_failure"
+          ? "failed"
+          : "warning",
       modelCallNumber: toolItem.modelCallNumber ?? null,
       tool: toolItem,
     });

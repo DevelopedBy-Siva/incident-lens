@@ -189,6 +189,60 @@ def ensure_default_safety_policies(db: Session, project_id: str) -> list[AgentSa
     return existing
 
 
+def _resolve_incident_environment(
+    incident: Incident,
+    alert_events: Sequence[IncidentAlertEvent] = (),
+) -> str:
+    """Return incident environment without inferring prod unless metadata supports it."""
+    raw_env = str(getattr(incident, "environment", None) or "").strip()
+    if not raw_env:
+        return "unknown"
+    if raw_env.lower() not in {"prod", "production"}:
+        return raw_env
+
+    # If the incident has alert events, verify whether alert metadata actually
+    # specified an environment rather than relying on legacy 'prod' ingestion defaults.
+    if alert_events:
+        for evt in alert_events:
+            norm = getattr(evt, "normalized_json", None) or {}
+            labels = norm.get("labels") if isinstance(norm, dict) else {}
+            if isinstance(labels, dict):
+                for key in ("environment", "env"):
+                    val = str(labels.get(key) or "").strip()
+                    if val:
+                        return val
+            raw = getattr(evt, "raw_payload_json", None) or {}
+            if isinstance(raw, dict):
+                for key in ("environment", "env"):
+                    val = str(raw.get(key) or "").strip()
+                    if val:
+                        return val
+                raw_labels = raw.get("labels") or raw.get("commonLabels") or {}
+                if isinstance(raw_labels, dict):
+                    for key in ("environment", "env"):
+                        val = str(raw_labels.get(key) or "").strip()
+                        if val:
+                            return val
+                for alert in raw.get("alerts") or []:
+                    if isinstance(alert, dict):
+                        alabels = alert.get("labels") or {}
+                        if isinstance(alabels, dict):
+                            for key in ("environment", "env"):
+                                val = str(alabels.get(key) or "").strip()
+                                if val:
+                                    return val
+        for tag in getattr(incident, "auto_tags", None) or []:
+            text = str(tag or "").strip()
+            for prefix in ("environment:", "env:"):
+                if text.lower().startswith(prefix):
+                    val = text[len(prefix) :].strip()
+                    if val:
+                        return val
+        return "unknown"
+
+    return raw_env
+
+
 class AlertSnapshotProvider:
     """Grounded TelemetryProvider built strictly from an incident's alert timeline and sample lines."""
 
@@ -206,7 +260,7 @@ class AlertSnapshotProvider:
             incident_id=incident.id,
             project_id=incident.project_id,
             source=incident.source,
-            environment=incident.environment or "prod",
+            environment=_resolve_incident_environment(incident, alert_events),
             signature=incident.signature,
             count=max(1, int(incident.count or 1)),
             first_seen=incident.first_seen,
@@ -606,12 +660,37 @@ def run_incident_investigation_sync(
         .filter(ProjectIntegration.project_id == project.id)
         .all()
     )
+    grafana_integration = next(
+        (
+            row for row in integrations
+            if row.integration_type == "grafana_mcp" and row.enabled
+        ),
+        None,
+    )
+    grafana_scope_config = dict(grafana_integration.config_json or {}) if grafana_integration else {}
+    raw_allowed_services = (
+        grafana_scope_config.get("service_scope")
+        or grafana_scope_config.get("authorized_services")
+        or [incident.source]
+    )
+    if isinstance(raw_allowed_services, str):
+        raw_allowed_services = [
+            service.strip()
+            for service in raw_allowed_services.split(",")
+            if service.strip()
+        ]
+    allowed_services = tuple(
+        dict.fromkeys(
+            [incident.source]
+            + [str(service).strip() for service in raw_allowed_services if str(service).strip()]
+        )
+    )
     extra_secrets = _collect_project_secrets(integrations)
     auth_context = ToolAuthorizationContext.from_project_integrations(
         project_id=project.id,
         workflow="investigation",
         integrations=integrations,
-        allowed_services=[incident.source],
+        allowed_services=allowed_services,
         strict_mcp_intersection=any(
             row.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
             and row.enabled
@@ -640,7 +719,7 @@ def run_incident_investigation_sync(
         incident_id=incident.id,
         project_id=incident.project_id,
         source=incident.source,
-        environment=incident.environment or "prod",
+        environment=_resolve_incident_environment(incident, alert_events),
         signature=incident.signature,
         count=max(1, int(incident.count or 1)),
         first_seen=incident.first_seen,
@@ -726,7 +805,10 @@ def run_incident_investigation_sync(
 
     if grafana_config is not None:
         provider: Any = GrafanaLiveProvider(
-            project=project, incident=inc_input, grafana_config=grafana_config
+            project=project,
+            incident=inc_input,
+            grafana_config=grafana_config,
+            allowed_services=allowed_services,
         )
         telemetry_source = "grafana_mcp"
     else:
@@ -946,9 +1028,6 @@ def run_incident_investigation_sync(
             analysis_source=resolved_workflow,
         )
         db.add(analysis)
-
-        if incident.status == "open":
-            incident.status = "investigating"
 
     db.commit()
     db.refresh(row)

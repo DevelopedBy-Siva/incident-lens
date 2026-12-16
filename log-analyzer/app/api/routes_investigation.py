@@ -94,7 +94,7 @@ class LiveInvestigateRequest(BaseModel):
     workflow: Literal["deterministic", "single_call_llm", "agentic"] = "deterministic"
 
 
-@router.post("/live/incidents/{incident_id}/investigate")
+@router.post("/live/incidents/{incident_id}/investigate", status_code=202)
 def investigate_live_incident(
     incident_id: str,
     body: LiveInvestigateRequest,
@@ -102,15 +102,35 @@ def investigate_live_incident(
     db: Session = Depends(get_db),
 ):
     """Run an authenticated live investigation using the project's configured observability provider (Grafana by default)."""
-    from app.serving.agentic_investigator import run_agentic_investigation
-    from app.serving.deterministic_investigator import run_deterministic_investigation
     from app.serving.evidence_provider import (
-        GrafanaLiveProvider,
         resolve_project_grafana_config,
     )
-    from app.serving.single_call_investigator import run_single_call_investigation
+    from app.serving.scenario_runner import (
+        InvestigationRejectedError,
+        get_investigation_manager,
+    )
 
     incident = _get_incident_or_404(incident_id, project.id, db)
+    duplicate = (
+        db.query(ScenarioInvestigation)
+        .filter(
+            ScenarioInvestigation.project_id == project.id,
+            ScenarioInvestigation.incident_id == incident.id,
+            ScenarioInvestigation.workflow == body.workflow,
+            ScenarioInvestigation.status.in_(("queued", "running")),
+        )
+        .order_by(ScenarioInvestigation.created_at.desc())
+        .first()
+    )
+    if duplicate is not None:
+        return {
+            "investigation_id": duplicate.id,
+            "incident_id": incident.id,
+            "telemetry_mode": "live_grafana_loki",
+            "workflow": duplicate.workflow,
+            "status": duplicate.status,
+            "created_at": _iso_utc(duplicate.created_at),
+        }
     try:
         enforce_project_daily_investigation_limit(db, project)
     except DailyProjectInvestigationLimitError as exc:
@@ -138,20 +158,25 @@ def investigate_live_incident(
         .filter(ProjectIntegration.project_id == project.id)
         .all()
     )
-    extra_secrets = _collect_project_secrets(integrations)
-    auth_context = ToolAuthorizationContext.from_project_integrations(
-        project_id=project.id,
-        workflow="investigation",
-        integrations=integrations,
-        allowed_services=[incident.source],
-        strict_mcp_intersection=True,
+    grafana_integration = next(
+        (item for item in integrations if item.integration_type == "grafana_mcp" and item.enabled),
+        None,
     )
-
+    grafana_settings = dict(grafana_integration.config_json or {}) if grafana_integration else {}
+    service_scope = grafana_settings.get("service_scope") or grafana_settings.get("authorized_services") or grafana_settings.get("service") or [incident.source]
+    if isinstance(service_scope, str):
+        service_scope = [value.strip() for value in service_scope.split(",") if value.strip()]
+    authorized_services = {str(value).strip() for value in service_scope if str(value).strip()}
+    if incident.source not in authorized_services:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Affected service {incident.source!r} is outside the project's authorized Grafana service scope.",
+        )
     inc_input = IncidentInput(
         incident_id=incident.id,
         project_id=incident.project_id,
         source=incident.source,
-        environment=incident.environment or "prod",
+        environment=incident.environment or "unknown",
         signature=incident.signature,
         count=int(incident.count or 1),
         first_seen=incident.first_seen,
@@ -159,36 +184,22 @@ def investigate_live_incident(
         sample_lines=list(incident.sample_lines or []),
         metadata={"telemetry_mode": "live_grafana_loki"},
     )
-    provider = GrafanaLiveProvider(
-        project=project, incident=inc_input, grafana_config=grafana_config
-    )
-    settings = project_llm_settings or configured_llm_settings()
-
-    if body.workflow == "deterministic":
-        report = run_deterministic_investigation(
-            provider,
-            auth_context=auth_context,
-            extra_secrets=extra_secrets,
+    try:
+        row = get_investigation_manager().submit_live_investigation(
+            db,
+            incident=inc_input,
+            project_id=project.id,
+            workflow=body.workflow,
         )
-    elif body.workflow == "single_call_llm":
-        report = run_single_call_investigation(
-            provider,
-            settings=settings,
-            auth_context=auth_context,
-            extra_secrets=extra_secrets,
-        )
-    else:
-        report = run_agentic_investigation(
-            provider,
-            settings=settings,
-            auth_context=auth_context,
-            extra_secrets=extra_secrets,
-        )
-
+    except InvestigationRejectedError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     return {
+        "investigation_id": row.id,
         "incident_id": incident.id,
         "telemetry_mode": "live_grafana_loki",
-        "report": report.model_dump(mode="json"),
+        "workflow": row.workflow,
+        "status": row.status,
+        "created_at": _iso_utc(row.created_at),
     }
 
 

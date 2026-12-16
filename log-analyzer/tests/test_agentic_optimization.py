@@ -179,7 +179,7 @@ def test_repeated_and_equivalent_queries_avoid_reexecution():
                     }
                 ]
             ),
-            # Equivalent query: different case/whitespace & +00:00 timestamp format, plus narrower window
+            # Equivalent literal query: extra whitespace and +00:00 timestamp format, plus narrower window
             _ai_msg(
                 tool_calls=[
                     {
@@ -191,7 +191,7 @@ def test_repeated_and_equivalent_queries_avoid_reexecution():
                                 "start": "2026-11-14T18:22:00+00:00",
                                 "end": "2026-11-14T18:32:00+00:00",
                             },
-                            "query": " error ",
+                            "query": " ERROR ",
                         },
                     }
                 ]
@@ -315,7 +315,7 @@ def test_duplicate_evidence_filtered_and_compact_diagnostic_fields_preserved():
     # All 12 unique sanitized records preserved for storage/UI citations
     assert len(report.retrieved_evidence_ids) == 12
 
-    # Turn 2 ToolMessage preserves ReadTimeout/downstream/elapsed_ms while stripping noisy IDs
+    # Turn 2 ToolMessage preserves diagnostic fields and correlation identifiers while stripping span IDs
     turn2_msgs = bound.invoke.call_args_list[1].args[0]
     turn2_tool = json.loads([m for m in turn2_msgs if m.type == "tool"][0].content)
     first_rec = turn2_tool["output"]["records"][0]
@@ -323,8 +323,8 @@ def test_duplicate_evidence_filtered_and_compact_diagnostic_fields_preserved():
     assert first_rec["data"]["downstream"] == "payment"
     assert first_rec["data"]["elapsed_ms"] == 5600.0
     assert "span_id" not in first_rec["data"]
-    assert "request_id" not in first_rec["data"]
-    assert "correlation_id" not in first_rec["data"]
+    assert first_rec["data"]["request_id"] == "req-0000-1111-2222-3333-444444444444"
+    assert first_rec["data"]["correlation_id"] == "corr-0000-aaaa-bbbb-cccc-dddddddddddd"
     assert "evidence_ids" not in turn2_tool["output"]
 
     # Turn 3 ToolMessage for "ERROR" does NOT re-supply the same 12 records
@@ -559,3 +559,117 @@ def test_graceful_finalization_and_activity_event_association():
     assert tool_steps[1]["model_call_number"] == 2
     assert tool_steps[1]["tool_events"][0]["request"]["model_call_number"] == 2
     assert tool_steps[1]["tool_events"][0]["request"]["model_tool_call_id"] == "call-from-m2"
+
+
+def test_severity_empty_allows_bounded_alternative_search_before_finalizing():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from app.data.ingestion.grafana_connector import GrafanaConfig
+    from app.data.ingestion.log_source import LogEnvelope
+    from app.serving.evidence_provider import GrafanaLiveProvider
+    from app.shared.schemas import IncidentInput
+
+    start = datetime(2026, 12, 16, 2, 45, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 16, 2, 55, tzinfo=timezone.utc)
+
+    class StubConnector:
+        def __init__(self, _cfg):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def fetch(self, _start, _end, *, service, query=None, severity=None, correlation_id=None, trace_id=None):
+            if service == "checkout":
+                return [
+                    LogEnvelope(
+                        provider_id="co-1",
+                        timestamp=datetime(2026, 12, 16, 2, 48, 33, tzinfo=timezone.utc),
+                        message=json.dumps({
+                            "level": "warn",
+                            "severity": "WARNING",
+                            "service_name": "checkout",
+                            "environment": "demo",
+                            "message": "payment outcome requires reconciliation",
+                            "correlation_id": "corr-fallback-1",
+                        }),
+                        source="checkout",
+                        environment="demo",
+                    )
+                ]
+            if service == "payment" and severity:
+                return []
+            if service == "payment":
+                return [
+                    LogEnvelope(
+                        provider_id="pay-1",
+                        timestamp=datetime(2026, 12, 16, 2, 48, 35, tzinfo=timezone.utc),
+                        message=json.dumps({
+                            "level": "info",
+                            "severity": "INFO",
+                            "service_name": "payment",
+                            "environment": "demo",
+                            "message": "payment authorized",
+                            "correlation_id": "corr-fallback-1",
+                            "duration_ms": 6500.0,
+                        }),
+                        source="payment",
+                        environment="demo",
+                    )
+                ]
+            return []
+
+    provider = GrafanaLiveProvider(
+        project=SimpleNamespace(id="proj-1"),
+        incident=IncidentInput(
+            incident_id="inc-fallback-1",
+            project_id="proj-1",
+            source="checkout",
+            environment="unknown",
+            signature="alert:latency",
+            first_seen=start,
+            last_seen=end,
+        ),
+        grafana_config=GrafanaConfig("http://grafana:3000", "tok-1", service_filter="checkout"),
+        allowed_services=("checkout", "payment"),
+        connector_factory=StubConnector,
+    )
+
+    tr = {"start": "2026-12-16T02:45:00Z", "end": "2026-12-16T02:55:00Z"}
+    model, bound = _scripted_model(
+        [
+            _ai_msg(tool_calls=[{"id": "t1", "name": "search_logs", "args": {"service": "checkout", "time_range": tr, "severity": ["warn", "error"]}}]),
+            _ai_msg(tool_calls=[{"id": "t2", "name": "search_logs", "args": {"service": "payment", "time_range": tr, "severity": ["warn", "error"]}}]),
+            _ai_msg(tool_calls=[{"id": "t3", "name": "search_logs", "args": {"service": "payment", "time_range": tr, "correlation_id": "corr-fallback-1"}}]),
+            _ai_msg(
+                content=ModelInvestigationOutput(
+                    diagnosis_status=DiagnosisStatus.LIKELY,
+                    severity="medium",
+                    disposition="NEEDS_DEV",
+                    confidence=0.8,
+                    summary="Checkout timed out waiting on slow payment authorization in demo.",
+                    root_cause="Payment authorization took 6500ms, exceeding checkout timeout.",
+                    observed_facts=[
+                        "[ev-gf-co-1] Checkout logged payment outcome requires reconciliation.",
+                        "[ev-gf-pay-1] Payment logged INFO payment authorized in 6500ms.",
+                    ],
+                    supporting_evidence_ids=["ev-gf-co-1", "ev-gf-pay-1"],
+                    recommended_remediation=["Inspect payment service latency."],
+                ).model_dump_json()
+            ),
+        ]
+    )
+
+    report = run_agentic_investigation(
+        provider,
+        investigation_id="inv-opt-sev-fallback",
+        settings=_settings(),
+        chat_model=model,
+    )
+    assert report.execution_status == ExecutionStatus.COMPLETED
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "ev-gf-pay-1" in report.retrieved_evidence_ids
+    assert bound.invoke.call_count == 4

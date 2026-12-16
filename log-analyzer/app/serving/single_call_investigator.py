@@ -26,6 +26,7 @@ from app.shared.langsmith import (
     trace_stage,
     trace_workflow,
 )
+from app.serving.agentic_investigator import _parse_model_report
 from app.shared.llm import (
     LLMSettings,
     configured_llm_settings,
@@ -34,6 +35,7 @@ from app.shared.llm import (
     invoke_with_backoff,
     is_structured_output_error,
     normalize_llm_error,
+    supports_structured_output,
 )
 from app.shared.schemas import (
     DiagnosisStatus,
@@ -104,7 +106,9 @@ def _build_single_call_messages(
         "- Populate supporting_evidence_ids with the exact [evidence_id] values supporting your diagnosis.\n"
         "- Clearly distinguish observed_facts, supported diagnosis (root_cause + diagnosis_status='supported'), "
         "hypotheses (unproven candidates), and uncertainties (missing telemetry or open questions).\n"
-        "- Acknowledge missing information explicitly and use diagnosis_status='inconclusive' and root_cause=null if evidence is insufficient.\n\n"
+        "- Acknowledge missing information explicitly and use diagnosis_status='inconclusive' and root_cause=null if evidence is insufficient.\n"
+        "- Do not infer or state a production ('prod'/'production') environment unless explicitly supported by incident metadata or retrieved evidence.\n"
+        "- Only describe services that actually appear in COLLECTED EVIDENCE or executed searches as investigated.\n\n"
         f"INCIDENT:\n{json.dumps(incident_summary, separators=(',', ':'))}\n\n"
         f"COLLECTED EVIDENCE:\n" + ("\n".join(evidence_lines) if evidence_lines else "(none)") + "\n\n"
         f"UNAVAILABLE TELEMETRY:\n{unavailable_text}"
@@ -155,37 +159,7 @@ def _fallback_candidate(
 
 
 def _parse_json_report(content: Any) -> ModelInvestigationOutput:
-    if isinstance(content, ModelInvestigationOutput):
-        return content
-    if isinstance(content, dict):
-        return ModelInvestigationOutput.model_validate(content)
-    if isinstance(content, list):
-        parts = [
-            block.get("text", "") if isinstance(block, dict) else str(block)
-            for block in content
-        ]
-        text = "\n".join(parts)
-    else:
-        text = str(content or "")
-
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-
-    try:
-        return ModelInvestigationOutput.model_validate_json(cleaned)
-    except Exception:
-        start_idx = cleaned.find("{")
-        if start_idx >= 0:
-            decoder = json.JSONDecoder()
-            parsed, _ = decoder.raw_decode(cleaned[start_idx:])
-            return ModelInvestigationOutput.model_validate(parsed)
-        raise ValueError("Response did not contain a valid JSON investigation report")
+    return _parse_model_report(content)
 
 
 def _emit(on_event: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
@@ -321,22 +295,29 @@ def run_single_call_investigation(
                         timeout=clamped_timeout,
                         max_retries=0,
                     )
-                    structured_runnable = model.with_structured_output(
-                        ModelInvestigationOutput,
-                        include_raw=True,
-                    )
                     model_calls = 1
-                    try:
-                        response = invoke_with_backoff(
-                            structured_runnable,
-                            messages,
-                            config=run_config,
-                            timeout_seconds=timeout_seconds,
-                            started_at_monotonic=started,
+                    use_structured = supports_structured_output(resolved_settings.provider) or chat_model is not None
+                    if use_structured:
+                        structured_runnable = model.with_structured_output(
+                            ModelInvestigationOutput,
+                            include_raw=True,
                         )
-                    except Exception as struct_exc:
-                        if not is_structured_output_error(struct_exc):
-                            raise
+                        try:
+                            response = invoke_with_backoff(
+                                structured_runnable,
+                                messages,
+                                config=run_config,
+                                timeout_seconds=timeout_seconds,
+                                started_at_monotonic=started,
+                            )
+                        except Exception as struct_exc:
+                            if not is_structured_output_error(struct_exc):
+                                raise
+                            response = None
+                    else:
+                        response = None
+
+                    if response is None and candidate is None:
                         schema_json = json.dumps(
                             ModelInvestigationOutput.model_json_schema(),
                             separators=(",", ":"),
@@ -483,6 +464,14 @@ def run_single_call_investigation(
             model_name=resolved_settings.model,
             provider=resolved_settings.provider,
         )
+        queried_services = sorted(
+            {
+                str((ev.get("request") or {}).get("arguments", {}).get("service") or "").strip()
+                for ev in bundle.tool_events
+                if (ev.get("request") or {}).get("arguments", {}).get("service")
+                and (ev.get("result") or {}).get("status") != ToolOutcomeStatus.INVALID_QUERY.value
+            }
+        )
         report = validate_and_finalize_report(
             investigation_id=inv_id,
             workflow_name=WORKFLOW_NAME,
@@ -494,6 +483,8 @@ def run_single_call_investigation(
             metrics=metrics,
             error_message=error_message,
             project_id=bundle.incident.project_id,
+            allowed_services=scenario.allowed_services,
+            queried_services=queried_services,
         )
         _emit(
             on_event,

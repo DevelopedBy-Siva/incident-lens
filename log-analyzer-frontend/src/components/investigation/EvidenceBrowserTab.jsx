@@ -20,7 +20,14 @@ function EvidenceBrowserTab({
   highlightedRef,
   onClearHighlight,
 }) {
-  const { normalizedRecords, totalCount, citedCount, uncitedCount } = evidenceIndex;
+  const {
+    normalizedRecords,
+    totalCount,
+    citedCount,
+    provisionalCount = 0,
+    citationsValidated = true,
+    uncitedCount,
+  } = evidenceIndex;
 
   const [searchQuery, setSearchQuery] = useState("");
   const [citationFilter, setCitationFilter] = useState("all");
@@ -56,7 +63,7 @@ function EvidenceBrowserTab({
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return normalizedRecords.filter((rec) => {
-      if (citationFilter === "cited" && !rec.cited) return false;
+      if (citationFilter === "cited" && !rec.cited && !rec.provisional) return false;
       if (typeFilter !== "all" && rec.typeLabel !== typeFilter) return false;
       if (serviceFilter !== "all" && rec.service !== serviceFilter) return false;
       if (sourceFilter !== "all" && rec.integration !== sourceFilter) return false;
@@ -179,7 +186,11 @@ function EvidenceBrowserTab({
             Evidence browser
           </h2>
           <span className="text-xs text-google-muted">
-            {totalCount} collected · {citedCount} cited · {uncitedCount} uncited
+            {totalCount} collected ·{" "}
+            {!citationsValidated && provisionalCount > 0
+              ? `${provisionalCount} provisional`
+              : `${citedCount} cited`}{" "}
+            · {uncitedCount} uncited
           </span>
         </div>
 
@@ -205,7 +216,9 @@ function EvidenceBrowserTab({
                   : "text-google-muted hover:text-white"
               }`}
             >
-              Cited ({citedCount})
+              {!citationsValidated && provisionalCount > 0
+                ? `Provisional (${provisionalCount})`
+                : `Cited (${citedCount})`}
             </button>
           </div>
         )}
@@ -383,6 +396,11 @@ function EvidenceBrowserTab({
                         {rec.cited && (
                           <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300">
                             Cited
+                          </span>
+                        )}
+                        {!rec.cited && rec.provisional && (
+                          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.2 text-[10px] font-medium text-amber-300">
+                            Provisional
                           </span>
                         )}
                       </div>

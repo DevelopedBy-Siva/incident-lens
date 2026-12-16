@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import re
-from typing import Any
+import hashlib
+import json
+from typing import Any, Sequence
 
 import httpx
 
@@ -64,6 +65,7 @@ class GrafanaLogConnector(LogSourceConnector):
         self.limit = limit
         self._owns_client = client is None
         self.client = client or httpx.Client(timeout=15)
+        self.last_query: str | None = None
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -72,6 +74,24 @@ class GrafanaLogConnector(LogSourceConnector):
             "Authorization": f"Bearer {self.config.auth_token}",
         }
 
+    def build_logql(
+        self,
+        *,
+        service: str | None = None,
+        query: str | None = None,
+        severity: str | Sequence[str] | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> str:
+        """Build a safe LogQL query preserving raw log lines and structured fields."""
+        return build_loki_logql(
+            service=(service or self.config.service_filter or "").strip(),
+            query=query,
+            severity=severity,
+            correlation_id=correlation_id,
+            trace_id=trace_id,
+        )
+
     def fetch(
         self,
         start: datetime,
@@ -79,26 +99,26 @@ class GrafanaLogConnector(LogSourceConnector):
         *,
         service: str | None = None,
         query: str | None = None,
+        severity: str | Sequence[str] | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
     ) -> list[LogEnvelope]:
         if start >= end:
             return []
-        target_service = (service or self.config.service_filter or "").strip()
-        stream_selector = (
-            f'{{service_name="{_escape_logql_string(target_service)}"}}'
-            if target_service
-            else '{level=~"error|warn|critical"}'
+        logql = self.build_logql(
+            service=service,
+            query=query,
+            severity=severity,
+            correlation_id=correlation_id,
+            trace_id=trace_id,
         )
-        cleaned_query = (query or "").strip()
-        if cleaned_query:
-            escaped_regex = _escape_logql_string(re.escape(cleaned_query))
-            logql = f'{stream_selector} |~ "(?i){escaped_regex}"'
-        else:
-            logql = stream_selector
+        self.last_query = logql
         params = {
             "query": logql,
             "start": _ns(start),
             "end": _ns(end),
             "limit": self.limit,
+            "direction": "backward",
         }
         try:
             response = self.client.get(
@@ -126,19 +146,22 @@ class GrafanaLogConnector(LogSourceConnector):
                 or self.config.service_filter
                 or "application"
             )
-            env = stream_labels.get("env") or "prod"
             for pair in stream_item.get("values") or []:
                 if not isinstance(pair, (list, tuple)) or len(pair) < 2:
                     continue
                 ts_ns, line = pair[0], str(pair[1])
                 ts = _from_ns(ts_ns, end)
+                env = _extract_log_environment(stream_labels, line)
                 envelopes.append(
                     LogEnvelope(
-                        provider_id=f"gf-{ts_ns}-{hash(line) & 0xFFFF}",
+                        provider_id=(
+                            f"gf-{ts_ns}-"
+                            + hashlib.sha1(f"{svc}:{ts_ns}:{line}".encode("utf-8")).hexdigest()[:12]
+                        ),
                         timestamp=ts,
                         message=line,
                         source=str(svc),
-                        environment=str(env),
+                        environment=env,
                         attributes=dict(stream_labels),
                     )
                 )
@@ -262,6 +285,94 @@ def normalize_priority(raw_priority: Any) -> str:
 def _escape_logql_string(value: str) -> str:
     cleaned = value.replace("\r", " ").replace("\n", " ")
     return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+VALID_LOG_LEVELS = frozenset({"debug", "info", "warn", "error", "critical"})
+_SEVERITY_REGEX_TOKENS: dict[str, str] = {
+    "debug": "debug",
+    "info": "info",
+    "warn": "warn|warning",
+    "error": "error",
+    "critical": "critical|fatal",
+}
+
+
+def build_loki_logql(
+    *,
+    service: str | None = None,
+    query: str | None = None,
+    severity: str | Sequence[str] | None = None,
+    correlation_id: str | None = None,
+    trace_id: str | None = None,
+) -> str:
+    """Build a bounded LogQL query without line-rewriting stages or environment filters."""
+    target_service = str(service or "").strip()
+    stream_selector = (
+        f'{{service_name="{_escape_logql_string(target_service)}"}}'
+        if target_service
+        else '{level=~"error|warn|critical"}'
+    )
+    cleaned_query = (query or "").strip()
+    filters: list[str] = []
+    if cleaned_query:
+        # |= is Loki's literal substring filter; model text is never treated as regex.
+        filters.append(f'|= "{_escape_logql_string(cleaned_query)}"')
+    normalized_severity = normalize_log_severity_filter(severity)
+    for label, value in (("correlation_id", correlation_id), ("trace_id", trace_id)):
+        cleaned_value = str(value or "").strip()
+        if cleaned_value:
+            if len(cleaned_value) > 128:
+                raise ValueError(f"{label} exceeds maximum length")
+            filters.append(f'|= "{_escape_logql_string(cleaned_value)}"')
+    if normalized_severity:
+        # Parse structured JSON into labels and filter on parsed severity/level labels.
+        # Avoid line_format so the original JSON payload and correlation fields survive.
+        level_pattern = "|".join(_SEVERITY_REGEX_TOKENS[lvl] for lvl in normalized_severity)
+        filters.append(
+            f'| json | severity=~"(?i)(?:{level_pattern})" or level=~"(?i)(?:{level_pattern})"'
+        )
+    return " ".join([stream_selector, *filters])
+
+
+def _extract_log_environment(stream_labels: dict[str, Any], line: str) -> str:
+    """Read environment from Loki labels or JSON payload without inferring prod."""
+    for key in ("environment", "env"):
+        val = str(stream_labels.get(key) or "").strip()
+        if val:
+            return val
+    stripped = line.lstrip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(line)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("environment", "env"):
+                val = str(parsed.get(key) or "").strip()
+                if val:
+                    return val
+    return "unknown"
+
+
+def normalize_log_severity_filter(value: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Validate and normalize optional log levels, including WARN/WARNING aliases."""
+    if value is None:
+        return ()
+    candidates = [value] if isinstance(value, str) else list(value)
+    normalized: list[str] = []
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            raise ValueError("severity values must be log-level strings")
+        level = candidate.strip().lower()
+        if level == "warning":
+            level = "warn"
+        if level not in VALID_LOG_LEVELS:
+            raise ValueError(
+                f"severity must contain only recognized log levels: {sorted(VALID_LOG_LEVELS)}"
+            )
+        if level not in normalized:
+            normalized.append(level)
+    return tuple(normalized)
 
 
 def _ns(dt: datetime) -> str:

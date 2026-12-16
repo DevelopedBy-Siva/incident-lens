@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.data.scenarios import ScenarioEnvironment
+from app.serving.evidence_provider import GrafanaLiveProvider
 from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.tools import build_investigation_tools
 from app.shared.incident_policy import POLICY_VERSION
@@ -38,7 +39,7 @@ CACHE_METRICS = (
 PAYMENT_METRICS = (
     "payment_auth_401_rate_pct",
 )
-LOG_QUERIES = ("ERROR", "WARN")
+LOG_SEVERITIES = ("error", "warn")
 
 
 @dataclass
@@ -114,7 +115,7 @@ def collect_predefined_evidence(
     unavailable_signals: list[str] = []
     failed_tools: set[str] = set()
 
-    def _invoke(tool_name: str, payload: dict[str, Any], gap_label: str) -> None:
+    def _invoke(tool_name: str, payload: dict[str, Any], gap_label: str) -> ToolResult:
         raw_result = tools[tool_name].invoke(payload)
         result = ToolResult.model_validate(raw_result)
         tool_results.append(result)
@@ -130,7 +131,7 @@ def collect_predefined_evidence(
         )
         if result.status == ToolOutcomeStatus.UNAVAILABLE:
             unavailable_signals.append(gap_label)
-            return
+            return result
         if result.status in (
             ToolOutcomeStatus.EXECUTION_FAILURE,
             ToolOutcomeStatus.INVALID_QUERY,
@@ -139,11 +140,12 @@ def collect_predefined_evidence(
             unavailable_signals.append(
                 f"{gap_label} (tool error: {result.error or result.status.value})"
             )
-            return
+            return result
         if result.status == ToolOutcomeStatus.OK and isinstance(result.output, dict):
             for rec in result.output.get("records", []):
                 record = EvidenceRecord.model_validate(rec)
                 evidence_by_id.setdefault(record.evidence_id, record)
+        return result
 
     def _is_db(svc: str) -> bool:
         low = svc.lower()
@@ -178,18 +180,30 @@ def collect_predefined_evidence(
             "telemetry_range": telemetry_range,
         },
     ) as stage_run:
-        # 1. Logs across allowed services (ERROR on all services, WARN on non-DB services)
+        # 1. Prefer structured severity filtering; level names are not message text.
         for svc in ordered_services:
-            queries = LOG_QUERIES if (svc == incident.source or not _is_db(svc)) else ("ERROR",)
-            for query in queries:
+            levels = LOG_SEVERITIES if (svc == incident.source or not _is_db(svc)) else ("error",)
+            sev_result = _invoke(
+                "search_logs",
+                {
+                    "service": svc,
+                    "time_range": telemetry_range,
+                    "severity": list(levels),
+                },
+                f"{svc} logs (severity={','.join(levels)})",
+            )
+            # In live logs-only mode, services like payment may log latency issues at info level.
+            if (
+                isinstance(scenario, GrafanaLiveProvider)
+                and sev_result.status == ToolOutcomeStatus.EMPTY
+            ):
                 _invoke(
                     "search_logs",
                     {
                         "service": svc,
                         "time_range": telemetry_range,
-                        "query": query,
                     },
-                    f"{svc} logs ({query})",
+                    f"{svc} logs (unfiltered fallback)",
                 )
 
         # 2. Metrics on incident source and role-matched infrastructure/domain services

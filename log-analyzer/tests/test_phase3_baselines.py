@@ -61,7 +61,7 @@ def test_deterministic_workflow_normal_and_missing_evidence_cases():
     assert "ev-trc-0102" in normal_report.supporting_evidence_ids
     assert all(fact.startswith("[ev-") for fact in normal_report.observed_facts)
     assert normal_report.metrics.model_calls == 0
-    assert normal_report.metrics.tool_calls == 18
+    assert normal_report.metrics.tool_calls == 15
     assert normal_report.metrics.latency_ms >= 0.0
     assert normal_report.guardrail_decision is not None
     assert normal_report.guardrail_decision.allowed is True
@@ -76,7 +76,7 @@ def test_deterministic_workflow_normal_and_missing_evidence_cases():
     assert any("db_pool_utilization_pct" in u for u in missing_report.uncertainties)
     assert any("traces" in u for u in missing_report.uncertainties)
     assert missing_report.metrics.model_calls == 0
-    assert missing_report.metrics.tool_calls == 18
+    assert missing_report.metrics.tool_calls == 15
 
 
 def test_deterministic_workflow_does_not_branch_on_scenario_id():
@@ -140,7 +140,7 @@ def test_single_call_llm_workflow_normal_and_missing_evidence_cases():
     assert report.diagnosis_status == DiagnosisStatus.SUPPORTED
     assert report.workflow_name == "single_call_llm_investigation"
     assert report.metrics.model_calls == 1
-    assert report.metrics.tool_calls == 18
+    assert report.metrics.tool_calls == 15
     assert report.metrics.input_tokens == 410
     assert report.metrics.output_tokens == 115
     assert report.metrics.total_tokens == 525

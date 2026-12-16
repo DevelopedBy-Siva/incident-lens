@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
@@ -11,10 +12,11 @@ from time import perf_counter
 from typing import Any, Callable, Sequence
 
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.data.scenarios import ScenarioEnvironment
-from app.serving.evidence_provider import ProviderUnavailableError, TelemetryProvider
+from app.serving.evidence_provider import GrafanaLiveProvider, ProviderUnavailableError, TelemetryProvider
+from app.data.ingestion.grafana_connector import normalize_log_severity_filter
 from app.serving.mcp_guardrails import (
     DEFAULT_MAX_DEPLOYMENT_LOOKBACK_DAYS,
     DEFAULT_MAX_TELEMETRY_LOOKBACK_HOURS,
@@ -50,7 +52,29 @@ class SearchLogsInput(BaseModel):
 
     service: str = Field(description="In-scope service name to query logs for.")
     time_range: TimeRange = Field(description="Bounded query time window.")
-    query: str = Field(description="Non-empty case-insensitive substring filter.")
+    query: str | None = Field(
+        default=None,
+        description="Optional literal, case-sensitive substring to find in log messages; never a regex. Omit it for severity-only or ID-only searches.",
+    )
+    severity: str | list[str] | None = Field(
+        default=None,
+        description="Optional one or more log levels to filter as structured JSON (debug, info, warn/warning, error, critical). Use this for levels; do not put WARN/ERROR in query. Null or omitted means no severity filter.",
+    )
+    correlation_id: str | None = Field(
+        default=None,
+        description="Optional literal correlation ID. Use with the affected or authorized downstream service to find related logs.",
+    )
+    trace_id: str | None = Field(
+        default=None,
+        description="Optional literal trace ID. Use with the affected or authorized downstream service to find related logs.",
+    )
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _validate_severity(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        return list(normalize_log_severity_filter(value))
 
 
 class GetMetricsInput(BaseModel):
@@ -284,6 +308,7 @@ def _enforce_output_size_bound(output: dict[str, Any], *, max_output_chars: int)
         running += len(json.dumps(rec, default=str))
     output["records"] = trimmed
     output["count"] = len(trimmed)
+    output["returned_count"] = len(trimmed)
     output["truncated"] = True
 
 
@@ -304,15 +329,22 @@ def _sanitize_record(
 
 def _records_output(
     records: list[EvidenceRecord],
-    total_matches: int,
+    matches_retrieved: int,
     *,
+    result_limit: int = MAX_RECORDS_PER_TOOL_CALL,
+    exact_total: bool = True,
     extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
+    returned_count = len(records)
     return {
         "records": [_sanitize_record(record, extra_secrets=extra_secrets) for record in records],
-        "count": len(records),
-        "total_matches": total_matches,
-        "truncated": total_matches > len(records),
+        "count": returned_count,
+        "returned_count": returned_count,
+        "matches_retrieved": matches_retrieved,
+        "matching_total": matches_retrieved if exact_total else None,
+        "total_matches": matches_retrieved if exact_total else None,
+        "result_limit": result_limit,
+        "truncated": matches_retrieved > returned_count,
     }
 
 
@@ -329,11 +361,21 @@ def build_investigation_tools(
 ) -> list[StructuredTool]:
     """Build the four read-only LangChain tools bound to a telemetry provider."""
 
-    def search_logs(service: str, time_range: TimeRange, query: str) -> dict[str, Any]:
+    def search_logs(
+        service: str,
+        time_range: TimeRange,
+        query: str | None = None,
+        severity: list[str] | None = None,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
         args = {
             "service": service,
             "time_range": time_range.model_dump(mode="json"),
             "query": query,
+            "severity": severity,
+            "correlation_id": correlation_id,
+            "trace_id": trace_id,
         }
 
         def _execute() -> ToolResult:
@@ -351,14 +393,18 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.INVALID_QUERY,
                     error=scope_error,
                 )
-            cleaned_query = query.strip()
-            if not cleaned_query:
+            cleaned_query = (query or "").strip()
+            if (
+                query is not None
+                and not cleaned_query
+                and not any((severity, correlation_id, trace_id))
+            ):
                 return ToolResult(
                     call_id="pending",
                     tool_name="search_logs",
                     success=False,
                     status=ToolOutcomeStatus.INVALID_QUERY,
-                    error="query must not be empty",
+                    error="query must not be blank when provided",
                 )
             if len(cleaned_query) > MAX_QUERY_LENGTH:
                 return ToolResult(
@@ -378,7 +424,7 @@ def build_investigation_tools(
                     error="logs source unavailable",
                 )
 
-            records, total = scenario.query_logs(
+            query_args = dict(
                 service=service.strip(),
                 start=time_range.start,
                 end=time_range.end,
@@ -386,13 +432,18 @@ def build_investigation_tools(
                 limit=MAX_RECORDS_PER_TOOL_CALL,
                 max_content_chars=MAX_CONTENT_CHARS,
             )
+            supported_args = inspect.signature(scenario.query_logs).parameters
+            for key, value in (("severity", severity), ("correlation_id", correlation_id), ("trace_id", trace_id)):
+                if value and key in supported_args:
+                    query_args[key] = value
+            records, total = scenario.query_logs(**query_args)
             if not records:
                 return ToolResult(
                     call_id="pending",
                     tool_name="search_logs",
                     success=True,
                     status=ToolOutcomeStatus.EMPTY,
-                    output=_records_output([], 0),
+                    output=_records_output([], 0, exact_total=not isinstance(scenario, GrafanaLiveProvider)),
                     evidence_ids=[],
                     message="No logs matched the query in the requested window.",
                 )
@@ -401,7 +452,11 @@ def build_investigation_tools(
                 tool_name="search_logs",
                 success=True,
                 status=ToolOutcomeStatus.OK,
-                output=_records_output(records, total),
+                output=_records_output(
+                    records,
+                    total,
+                    exact_total=not isinstance(scenario, GrafanaLiveProvider),
+                ),
                 evidence_ids=[record.evidence_id for record in records],
             )
 
@@ -645,7 +700,12 @@ def build_investigation_tools(
         StructuredTool.from_function(
             func=search_logs,
             name="search_logs",
-            description="Search application logs for an in-scope service within a bounded time range using a substring query.",
+            description=(
+                "Search logs for one in-scope service in the bounded time window. Use severity=[\"warn\", \"error\"] "
+                "for structured log levels; severity accepts one or more of debug, info, warn/warning, error, critical. "
+                "Use query only for literal message text (never a regex), and use correlation_id or trace_id as literal "
+                "identifiers to follow events across authorized services. Omit query when searching by level or ID alone."
+            ),
             args_schema=SearchLogsInput,
         ),
         StructuredTool.from_function(

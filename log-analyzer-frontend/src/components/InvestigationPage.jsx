@@ -43,20 +43,27 @@ function InvestigationPage() {
     setHighlightedRef(null);
     if (!id) return;
     let active = true;
-    investigationsAPI
-      .get(id)
-      .then((response) => {
-        if (active) setDetail(response.data);
-      })
-      .catch((error) => {
+    let timer;
+    const loadProgress = async () => {
+      try {
+        const response = await investigationsAPI.get(id);
+        if (!active) return;
+        setDetail(response.data);
+        if (["queued", "running"].includes(String(response.data.status).toLowerCase())) {
+          timer = window.setTimeout(loadProgress, 2000);
+        }
+      } catch (error) {
         if (active) {
           setDetailError(
             error.response?.data?.detail || "Could not load this investigation."
           );
         }
-      });
+      }
+    };
+    loadProgress();
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [id]);
 

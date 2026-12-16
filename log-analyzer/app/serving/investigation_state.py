@@ -47,6 +47,7 @@ class InvestigationState(TypedDict, total=False):
     tool_query_cache: dict[str, dict[str, Any]]
     llm_seen_evidence_ids: list[str]
     consecutive_no_progress_rounds: int
+    severity_fallback_rounds: int
     force_final_report: bool
     pending_tool_calls: list[dict[str, Any]]
     candidate_output: Optional[ModelInvestigationOutput]
@@ -92,6 +93,7 @@ def create_initial_state(
         tool_query_cache={},
         llm_seen_evidence_ids=[],
         consecutive_no_progress_rounds=0,
+        severity_fallback_rounds=0,
         force_final_report=False,
         pending_tool_calls=[],
         candidate_output=None,

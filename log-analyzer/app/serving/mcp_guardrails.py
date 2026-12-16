@@ -253,8 +253,17 @@ class ToolAuthorizationContext:
                 and not str(cfg.get("mcp_endpoint") or "").strip()
                 and bool(str(cfg.get("grafana_url") or cfg.get("loki_url") or "").strip())
             )
+            # Draft PR creation uses the platform's bounded GitHub REST client
+            # when no remote MCP endpoint is configured. Keep repository and
+            # credential checks in force for this direct execution mode.
+            is_direct_github = (
+                int_type == "github_mcp"
+                and workflow == "remediation"
+                and not str(cfg.get("server_url") or "").strip()
+                and bool(str(cfg.get("auth_token") or "").strip())
+            )
             if int_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
-                provider_modes[int_type] = "direct_api" if is_direct_grafana else "mcp"
+                provider_modes[int_type] = "direct_api" if (is_direct_grafana or is_direct_github) else "mcp"
 
             configured_tools = cfg.get("tools")
             auth_set: set[str] = set()
@@ -273,6 +282,8 @@ class ToolAuthorizationContext:
                     supported = (
                         DIRECT_GRAFANA_API_TOOLS
                         if is_direct_grafana
+                        else REMEDIATION_TOOL_CATALOG.get(int_type, frozenset())
+                        if is_direct_github
                         else INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
                     )
                     if workflow == "remediation":
@@ -281,6 +292,8 @@ class ToolAuthorizationContext:
                         auth_set.add(t_name)
             elif is_direct_grafana:
                 auth_set.update(DIRECT_GRAFANA_API_TOOLS)
+            elif is_direct_github:
+                auth_set.update(REMEDIATION_TOOL_CATALOG.get(int_type, frozenset()))
             elif not strict_mcp_intersection:
                 defaults = INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
                 auth_set.update(t for t in defaults if t not in DISABLED_BY_DEFAULT_TOOLS)
@@ -296,7 +309,7 @@ class ToolAuthorizationContext:
 
             project_authorized[int_type] = frozenset(auth_set - PROHIBITED_TOOLS)
 
-            if is_direct_grafana:
+            if is_direct_grafana or is_direct_github:
                 server_tools[int_type] = project_authorized[int_type]
             elif server_tool_name_overrides and int_type in server_tool_name_overrides:
                 server_tools[int_type] = frozenset(server_tool_name_overrides[int_type])
@@ -410,44 +423,6 @@ def authorize_tool_call(
 
     provider = _tool_provider(cleaned_name)
 
-    if auth_context and auth_context.strict_mcp_intersection:
-        if not provider:
-            return AuthorizationDecision(
-                allowed=False,
-                event_type="tool_authorization_denied",
-                reason=f"Tool {cleaned_name!r} has no authorized MCP provider.",
-                tool_name=cleaned_name,
-            )
-        mode = auth_context.provider_modes.get(provider)
-        authorized = auth_context.project_authorized_tools.get(provider, frozenset())
-        if mode == "direct_api":
-            if cleaned_name not in authorized:
-                return AuthorizationDecision(
-                    allowed=False,
-                    event_type="tool_authorization_denied",
-                    reason=f"Tool {cleaned_name!r} is not implemented or authorized for direct {provider} API access.",
-                    tool_name=cleaned_name,
-                    provider=provider,
-                )
-        else:
-            server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
-            if cleaned_name not in server_tool_names:
-                return AuthorizationDecision(
-                    allowed=False,
-                    event_type="tool_authorization_denied",
-                    reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
-                    tool_name=cleaned_name,
-                    provider=provider,
-                )
-            if cleaned_name not in authorized:
-                return AuthorizationDecision(
-                    allowed=False,
-                    event_type="tool_authorization_denied",
-                    reason=f"Tool {cleaned_name!r} is not authorized for this project on {provider}.",
-                    tool_name=cleaned_name,
-                    provider=provider,
-                )
-
     # Argument-level security validation (cross-project ownership & dangerous inputs)
     if auth_context:
         requested_project = str(args.get("project_id") or "").strip()
@@ -523,6 +498,39 @@ def authorize_tool_call(
                     reason=f"service {requested_service!r} is outside allowed scope.",
                     tool_name=cleaned_name,
                     provider=provider,
+                )
+
+    # Check endpoint tool exposure after validating resource ownership so a
+    # cross-project request is consistently rejected for the ownership reason.
+    if auth_context and auth_context.strict_mcp_intersection:
+        if not provider:
+            return AuthorizationDecision(
+                allowed=False, event_type="tool_authorization_denied",
+                reason=f"Tool {cleaned_name!r} has no authorized MCP provider.",
+                tool_name=cleaned_name,
+            )
+        mode = auth_context.provider_modes.get(provider)
+        authorized = auth_context.project_authorized_tools.get(provider, frozenset())
+        if mode == "direct_api":
+            if cleaned_name not in authorized:
+                return AuthorizationDecision(
+                    allowed=False, event_type="tool_authorization_denied",
+                    reason=f"Tool {cleaned_name!r} is not implemented or authorized for direct {provider} API access.",
+                    tool_name=cleaned_name, provider=provider,
+                )
+        else:
+            server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
+            if cleaned_name not in server_tool_names:
+                return AuthorizationDecision(
+                    allowed=False, event_type="tool_authorization_denied",
+                    reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
+                    tool_name=cleaned_name, provider=provider,
+                )
+            if cleaned_name not in authorized:
+                return AuthorizationDecision(
+                    allowed=False, event_type="tool_authorization_denied",
+                    reason=f"Tool {cleaned_name!r} is not authorized for this project on {provider}.",
+                    tool_name=cleaned_name, provider=provider,
                 )
 
     # Database SQL safety guard (even if execute_readonly_sql is ever enabled)

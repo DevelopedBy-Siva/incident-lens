@@ -22,6 +22,16 @@ from app.shared.database import get_db
 router = APIRouter()
 
 ALLOWED_LIFECYCLE_STATUSES = ("open", "investigating", "resolved", "mitigated", "closed", "ignored")
+ACTIVE_INVESTIGATION_STATUSES = ("queued", "running")
+
+
+def _incident_status_for_display(status: str | None, investigation_status: str | None) -> str:
+    """Show investigating only while an associated investigation is active."""
+    normalized = str(status or "open").strip().lower()
+    if normalized in {"open", "investigating"}:
+        active_status = str(investigation_status or "").strip().lower()
+        return "investigating" if active_status in ACTIVE_INVESTIGATION_STATUSES else "open"
+    return normalized
 
 
 def _iso_utc(value: datetime | None) -> str | None:
@@ -123,7 +133,10 @@ def _incident_to_dict(
         "first_seen": _iso_utc(inc.first_seen),
         "last_seen": _iso_utc(inc.last_seen),
         "count": inc.count,
-        "status": inc.status,
+        "status": _incident_status_for_display(
+            inc.status,
+            latest_inv.status if latest_inv is not None else None,
+        ),
         "sample_lines": inc.sample_lines,
         "root_cause_incident_id": inc.root_cause_incident_id,
         "cause_explanation": inc.cause_explanation,
@@ -172,7 +185,24 @@ def list_incidents(
 
     if status:
         status = status.strip().lower()
-        query = query.filter(func.lower(Incident.status) == status)
+        active_investigation = (
+            db.query(ScenarioInvestigation.id)
+            .filter(
+                ScenarioInvestigation.incident_id == Incident.id,
+                func.lower(ScenarioInvestigation.status).in_(ACTIVE_INVESTIGATION_STATUSES),
+            )
+            .exists()
+        )
+        raw_status = func.lower(Incident.status)
+        effective_status = case(
+            (
+                and_(raw_status.in_(("open", "investigating")), active_investigation),
+                "investigating",
+            ),
+            (raw_status.in_(("open", "investigating")), "open"),
+            else_=raw_status,
+        )
+        query = query.filter(effective_status == status)
 
     if page_size not in {5, 10, 20, 50}:
         raise HTTPException(status_code=422, detail="Invalid page size")

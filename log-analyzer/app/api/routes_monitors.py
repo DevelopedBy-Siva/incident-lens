@@ -49,7 +49,7 @@ class AlertWebhookPayload(BaseModel):
     status: Optional[str] = None
     priority: Optional[str | int] = None
     service: Optional[str] = None
-    environment: Optional[str] = "prod"
+    environment: Optional[str] = None
     tags: list[str] | str = Field(default_factory=list)
     labels: dict[str, Any] = Field(default_factory=dict)
     query: Optional[str] = None
@@ -208,7 +208,7 @@ def _ingest_monitor_alert(
         incident = Incident(
             project_id=project.id,
             source=service or "application",
-            environment=environment or "prod",
+            environment=environment or "unknown",
             signature=signature,
             title=monitor_name,
             priority=priority,
@@ -382,7 +382,11 @@ def sync_monitors(
                     alert_state=mon.overall_state,
                     priority=mon.priority or "P2",
                     service=mon.service or "application",
-                    environment="prod",
+                    environment=(
+                        _tag_value(list(mon.tags_json or []), "environment")
+                        or _tag_value(list(mon.tags_json or []), "env")
+                        or "unknown"
+                    ),
                     detection_rule=mon.query,
                     message=mon.message or f"Monitor {mon.name} is in {mon.overall_state} state",
                     tags=list(mon.tags_json or []),
@@ -487,7 +491,14 @@ def receive_alert_webhook(
             alert_state=alert_state,
             priority=priority,
             service=service,
-            environment=str(labels.get("env") or payload.environment or "prod"),
+            environment=str(
+                labels.get("environment")
+                or labels.get("env")
+                or payload.environment
+                or _tag_value(tags, "environment")
+                or _tag_value(tags, "env")
+                or "unknown"
+            ),
             detection_rule=metadata.get("condition") or payload.detection_rule or payload.query,
             message=message,
             tags=tags,

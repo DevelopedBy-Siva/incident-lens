@@ -94,9 +94,16 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # Payment identifiers, PANs, SSNs, and customer email PII
     (re.compile(r"\b(?:pi|pm|ch|tok|cus|card)_[A-Za-z0-9]{10,}\b"), "[REDACTED_PAYMENT_ID]"),
-    (re.compile(r"\b(?:\d[ -]?){13,16}\b"), "[REDACTED_PAN]"),
+    # PANs may contain spaces/hyphens, but decimal telemetry must never be
+    # interpreted as a card number (including a long fractional component).
+    (re.compile(r"(?<![\d.])(?:\d[ -]?){13,16}(?![\d.])"), "[REDACTED_PAN]"),
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+)
+
+_CORRELATION_FIELD_PATTERN = re.compile(
+    r"(?i)(\b(?:request|correlation|trace|span)[_-]?id[\"']?\s*[:=]\s*[\"']?)"
+    r"([A-Za-z0-9_.:-]{4,128})"
 )
 
 
@@ -106,13 +113,23 @@ def sanitize_sensitive_text(
     extra_secrets: Sequence[str] = (),
 ) -> str:
     """Scrub credentials, DSNs, bearer tokens, API keys, payment IDs, and PII from strings."""
-    cleaned = text
+    # Preserve opaque observability identifiers before the generic PAN scrubber
+    # sees digit-heavy request IDs as payment card numbers.
+    protected_ids: list[str] = []
+
+    def _protect_identifier(match: re.Match[str]) -> str:
+        protected_ids.append(match.group(2))
+        return f"{match.group(1)}__IL_CORRELATION_ID_{len(protected_ids) - 1}__"
+
+    cleaned = _CORRELATION_FIELD_PATTERN.sub(_protect_identifier, text)
     for secret in extra_secrets:
         token = str(secret or "").strip()
         if len(token) >= 6 and token in cleaned:
             cleaned = cleaned.replace(token, "[REDACTED_SECRET]")
     for pattern, replacement in _REDACTION_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
+    for index, identifier in enumerate(protected_ids):
+        cleaned = cleaned.replace(f"__IL_CORRELATION_ID_{index}__", identifier)
     return cleaned
 
 

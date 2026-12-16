@@ -32,13 +32,19 @@ from app.serving.scenario_runner import (
     mark_interrupted_investigations,
 )
 from app.serving.tools import build_investigation_tools
-from app.shared.database import Base, get_db
+from app.shared.database import Base, SessionLocal, engine, get_db
 from app.shared.langsmith import sanitize_sensitive_text
 from app.shared.llm import LLMSettings
 from app.shared.migrations.runner import run_migrations
 from app.shared.schemas import DiagnosisStatus, ExecutionStatus, IncidentInput
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_database_pool_checks_connection_health_and_releases_sessions_after_commit():
+    assert engine.pool._pre_ping is True
+    assert engine.pool._recycle > 0
+    assert SessionLocal.kw["expire_on_commit"] is False
 
 
 def _make_test_db():
@@ -53,6 +59,8 @@ def _make_test_db():
 
 
 def test_grafana_live_provider_redacts_secrets_and_reports_unavailable_sources():
+    connector_calls = []
+
     class StubConnector:
         def __init__(self, _config):
             pass
@@ -63,14 +71,35 @@ def test_grafana_live_provider_redacts_secrets_and_reports_unavailable_sources()
         def __exit__(self, *_args):
             return None
 
-        def fetch(self, _start, _end):
+        def fetch(
+            self,
+            _start,
+            _end,
+            *,
+            service=None,
+            query=None,
+            severity=None,
+            correlation_id=None,
+            trace_id=None,
+        ):
+            connector_calls.append({
+                "service": service,
+                "query": query,
+                "severity": severity,
+                "correlation_id": correlation_id,
+                "trace_id": trace_id,
+            })
             from app.data.ingestion.log_source import LogEnvelope
 
             return [
                 LogEnvelope(
                     provider_id="gf-1",
                     timestamp=datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc),
-                    message="ERROR Authorization: Bearer secret-jwt-token-123456 sk-live-secret9876543210 failed card 4111111111111111",
+                    message=(
+                        '{"severity":"ERROR","correlation_id":"corr-123","trace_id":"trace-456",'
+                        '"message":"ERROR Authorization: Bearer secret-jwt-token-123456 '
+                        'sk-live-secret9876543210 failed card 4111111111111111"}'
+                    ),
                     source="checkout-service",
                     environment="prod",
                 )
@@ -109,6 +138,30 @@ def test_grafana_live_provider_redacts_secrets_and_reports_unavailable_sources()
     assert "sk-live-secret9876543210" not in content
     assert "4111111111111111" not in content
     assert "[REDACTED" in content
+    assert connector_calls[-1] == {
+        "service": "checkout-service",
+        "query": "ERROR",
+        "severity": None,
+        "correlation_id": None,
+        "trace_id": None,
+    }
+
+    filtered = tools["search_logs"].invoke({
+        "service": "checkout-service",
+        "time_range": window,
+        "query": "ERROR",
+        "severity": ["error"],
+        "correlation_id": "corr-123",
+        "trace_id": "trace-456",
+    })
+    assert filtered["status"] == "ok"
+    assert connector_calls[-1] == {
+        "service": "checkout-service",
+        "query": "ERROR",
+        "severity": ["error"],
+        "correlation_id": "corr-123",
+        "trace_id": "trace-456",
+    }
 
     # Metrics, deployments, and traces explicitly report unavailable (never fabricated)
     assert tools["get_metrics"].invoke({"service": "checkout-service", "metric": "http_500_rate_pct", "time_range": window})["status"] == "unavailable"
@@ -212,7 +265,7 @@ def test_authenticated_live_incident_endpoint():
             in {401, 403}
         )
 
-        # Authenticated call runs deterministic investigation over project-configured Grafana logs
+        # Authenticated call persists and queues work outside the request lifecycle.
         app.dependency_overrides[get_current_project] = lambda: fake_project
         with patch("app.serving.evidence_provider.GrafanaLogConnector") as mock_conn:
             mock_instance = mock_conn.return_value.__enter__.return_value
@@ -221,9 +274,17 @@ def test_authenticated_live_incident_endpoint():
                 "/api/live/incidents/inc-auth-live-1/investigate",
                 json={"workflow": "deterministic"},
             )
-        assert res.status_code == 200
+        assert res.status_code == 202
         body = res.json()
         assert body["telemetry_mode"] == "live_grafana_loki"
-        assert body["report"]["diagnosis_status"] == "inconclusive"
+        assert body["investigation_id"].startswith("inv-")
+        assert body["status"] in {"queued", "running", "completed"}
+        stored_db = SessionTesting()
+        try:
+            stored = stored_db.query(ScenarioInvestigation).filter_by(id=body["investigation_id"]).one()
+            assert stored.project_id == "proj-live-1"
+            assert stored.initial_incident_json["source"] == "checkout-service"
+        finally:
+            stored_db.close()
     finally:
         app.dependency_overrides.clear()

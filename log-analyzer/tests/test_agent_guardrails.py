@@ -654,6 +654,78 @@ def test_9_insufficient_evidence_produces_inconclusive_diagnosis():
     )
 
 
+def test_supported_mechanism_with_unestablished_causality_is_downgraded():
+    evidence = EvidenceRecord(
+        evidence_id="ev-payment-timeout",
+        source_type="log",
+        source="checkout",
+        summary="Payment read timeout",
+        content="payment ReadTimeout after 5600ms",
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-causality-1",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-cause-1", source="checkout"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.SUPPORTED,
+            severity="medium",
+            disposition="NEEDS_DEV",
+            confidence=0.8,
+            summary="Checkout waited on payment.",
+            root_cause="Payment read timeout caused checkout latency.",
+            observed_facts=["[ev-payment-timeout] Payment timed out after 5600ms."],
+            supporting_evidence_ids=["ev-payment-timeout"],
+            uncertainties=["Causality was not established; payment service degradation is unexplained."],
+        ),
+        retrieved_evidence=[evidence],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
+    )
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "causal_certainty_downgraded" in report.guardrail_decision.tags
+
+
+def test_decimal_telemetry_and_numeric_request_ids_survive_redaction():
+    telemetry = sanitize_sensitive_text("p95_latency_ms=2840.75 request_id=12345678901234")
+    assert "2840.75" in telemetry
+    assert "request_id=12345678901234" in telemetry
+    assert "[REDACTED_PAN]" not in telemetry
+
+
+def test_project_service_scope_allows_dependencies_and_rejects_unconfigured_services():
+    integration = ProjectIntegration(
+        project_id="proj-scope",
+        integration_type="grafana_mcp",
+        enabled=True,
+        config_json={
+            "grafana_url": "https://grafana.example.test",
+            "auth_token": "gf-token",
+            "service": "checkout",
+        },
+    )
+    context = ToolAuthorizationContext.from_project_integrations(
+        project_id="proj-scope",
+        workflow="investigation",
+        integrations=[integration],
+        allowed_services=["checkout", "payment"],
+        strict_mcp_intersection=True,
+    )
+    allowed = authorize_tool_call(
+        tool_name="search_logs",
+        arguments={"service": "payment"},
+        auth_context=context,
+    )
+    denied = authorize_tool_call(
+        tool_name="search_logs",
+        arguments={"service": "inventory"},
+        auth_context=context,
+    )
+    assert allowed.allowed
+    assert not denied.allowed
+    assert "outside allowed scope" in denied.reason
+
+
 # 10. PR creation is blocked when disabled
 def test_10_pr_creation_blocked_when_disabled():
     db, project, engine = _make_db_with_project(auto_create_draft_prs=False)
@@ -830,3 +902,60 @@ def test_13_repeated_remediation_does_not_create_duplicate_prs():
     finally:
         db.close()
         engine.dispose()
+
+
+def test_validation_separates_citations_unqueried_services_and_environment():
+    retrieved = [
+        EvidenceRecord(
+            evidence_id="ev-gf-1",
+            source_type="log",
+            source="checkout",
+            summary="payment outcome requires reconciliation",
+            content='{"level":"warn","service_name":"checkout","environment":"demo"}',
+            metadata={"environment": "demo", "provider": "grafana_loki"},
+        )
+    ]
+    report = validate_and_finalize_report(
+        investigation_id="inv-val-sep",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(
+            incident_id="inc-033",
+            source="checkout",
+            environment="unknown",
+            sample_lines=["latency alert"],
+        ),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+            severity="medium",
+            disposition="NEEDS_DEV",
+            confidence=0.3,
+            summary=(
+                "A checkout latency alert fired in prod. "
+                "No backend logs were retrieved for checkout, payment, or inventory in the bounded window."
+            ),
+            root_cause=None,
+            observed_facts=["[ev-fake-1] Fake claim."],
+            supporting_evidence_ids=["incident_11703211"],
+            ticket_body="No backend logs were found for checkout, payment, or inventory during the alert window.",
+        ),
+        retrieved_evidence=retrieved,
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=2, tool_calls=2, unauthorized_tool_attempts=0),
+        allowed_services=("checkout", "payment", "inventory"),
+        queried_services=("checkout", "payment"),
+    )
+    assert report.metrics.unauthorized_tool_attempts == 0
+    citation_events = [
+        ev
+        for ev in report.guardrail_decision.events
+        if ev["event_type"] == "invalid_evidence_citation_removed"
+    ]
+    assert citation_events and all(ev["outcome"] != "blocked" for ev in citation_events)
+    assert "unqueried_service_claim_corrected" in report.guardrail_decision.tags
+    assert "inventory" not in report.summary.lower()
+    assert "inventory" not in report.ticket_body.lower()
+    assert any("inventory" in u and "not queried" in u for u in report.uncertainties)
+    assert "unverified_environment_claim_corrected" in report.guardrail_decision.tags
+    assert "in prod" not in report.summary.lower()
+    assert "in demo" in report.summary.lower()

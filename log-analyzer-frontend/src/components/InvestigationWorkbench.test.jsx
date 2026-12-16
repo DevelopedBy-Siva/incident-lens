@@ -452,7 +452,7 @@ describe("Redesigned InvestigationPage Workbench", () => {
       .map((h) => h.textContent);
     expect(overviewHeadings).toEqual([
       "Summary",
-      "Root cause",
+      "Diagnosis",
       "Key findings",
       "Recommended next steps",
       "Limitations",
@@ -515,7 +515,7 @@ describe("Redesigned InvestigationPage Workbench", () => {
     investigationsAPI.get.mockResolvedValueOnce({ data: supportedPayload });
 
     const { unmount } = render(<InvestigationPage />);
-    expect(await screen.findByText("Root cause confirmed")).toBeInTheDocument();
+    expect(await screen.findAllByText("Supported explanation")).toHaveLength(2);
     expect(
       screen.getByText("Payment gateway read timeout exhausted checkout worker threads.")
     ).toBeInTheDocument();
@@ -665,5 +665,103 @@ describe("Redesigned InvestigationPage Workbench", () => {
     fireEvent.click(screen.getByRole("button", { name: /Technical details & validation/i }));
     expect(screen.getByText(/Unvalidated \(interrupted\)/i)).toBeInTheDocument();
     expect(screen.queryByText(/0\.80/)).not.toBeInTheDocument();
+  });
+
+  test("classifies invalid evidence citations separately from unauthorized tools and empty search results separately from failures", async () => {
+    const payload = makeInv024LikePayload({
+      metrics: {
+        provider: "nvidia",
+        model_name: "nemotron",
+        latency_ms: 5000,
+        total_tokens: 1200,
+        tool_calls: 2,
+        model_calls: 2,
+        unauthorized_tool_attempts: 0,
+      },
+      guardrail_decision: {
+        allowed: false,
+        reason: "Confidence 0.20 is below 0.55",
+        tags: ["low_confidence", "unverified_evidence_id_removed"],
+        events: [
+          {
+            event_type: "invalid_evidence_citation_removed",
+            outcome: "enforced",
+            reason: "Removed unverified evidence citation(s): incident_1",
+          },
+        ],
+      },
+      tool_events: [
+        {
+          request: {
+            call_id: "call-empty-1",
+            model_call_number: 1,
+            tool_name: "search_logs",
+            arguments: { service: "payment", severity: ["warn", "error"] },
+          },
+          result: {
+            call_id: "call-empty-1",
+            tool_name: "search_logs",
+            success: true,
+            status: "empty",
+            duration_ms: 55,
+            output: { count: 0, records: [] },
+            evidence_ids: [],
+          },
+        },
+      ],
+    });
+    investigationsAPI.get.mockResolvedValue({ data: payload });
+
+    render(<InvestigationPage />);
+    await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
+
+    // Invalid evidence citation must NOT render the red "Blocked unauthorized operation" banner
+    expect(screen.queryByText(/Blocked .* unauthorized/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+    // Empty search result is labeled "Empty result", NOT "Failed execution"
+    expect(screen.getByText("Empty result")).toBeInTheDocument();
+    expect(screen.queryByText("Failed execution")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Technical details & validation/i }));
+    expect(screen.getByText("No unauthorized operations observed")).toBeInTheDocument();
+    expect(screen.getByText(/Invalid or unverified evidence citations removed/i)).toBeInTheDocument();
+  });
+
+  test("marks incomplete/failed investigation evidence references as provisional rather than validated citations", async () => {
+    const payload = makeInv024LikePayload({
+      status: "failed",
+      diagnosis_status: "inconclusive",
+      error_message: "Malformed model report: ValueError: Response did not contain a valid JSON investigation report",
+      guardrail_decision: {
+        allowed: false,
+        reason: "Confidence 0.00 is below 0.55",
+        tags: ["low_confidence"],
+        events: [],
+      },
+      report: {
+        summary: "checkout: investigation did not reach a completed diagnosis (failed).",
+        root_cause: null,
+        confidence: 0,
+        observed_facts: [],
+        hypotheses: ["Provisional retrieved evidence [ev-gf-gf-1797389136748487549-42074]"],
+        uncertainties: ["Investigation terminated early (failed)."],
+        supporting_evidence_ids: [],
+        provisional_evidence_ids: ["ev-gf-gf-1797389136748487549-42074"],
+        citations_validated: false,
+        recommended_remediation: [],
+      },
+    });
+    investigationsAPI.get.mockResolvedValue({ data: payload });
+
+    render(<InvestigationPage />);
+    await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
+    expect(screen.queryByText(/Blocked .* unauthorized/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Evidence/i }));
+    expect(screen.getByText(/8 collected · 1 provisional · 7 uncited/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Provisional (1)" })).toBeInTheDocument();
+    expect(screen.getByText("Provisional")).toBeInTheDocument();
+    expect(screen.queryByText("Cited")).not.toBeInTheDocument();
   });
 });

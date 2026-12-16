@@ -14,6 +14,7 @@ from app.serving.agentic_investigator import (
     MAX_MODEL_CALLS,
     MAX_TOOL_CALLS,
     REGISTERED_TOOL_NAMES,
+    _parse_model_report,
     run_agentic_investigation,
 )
 from app.shared import langsmith as langsmith_mod
@@ -58,6 +59,21 @@ def _scripted_model(responses: list[AIMessage | Exception]):
     base = MagicMock()
     base.bind_tools.return_value = bound
     return base, bound
+
+
+def test_agentic_parser_normalizes_scalar_recommended_remediation():
+    candidate = _parse_model_report(json.dumps({
+        "diagnosis_status": "likely",
+        "severity": "medium",
+        "disposition": "NEEDS_DEV",
+        "confidence": 0.7,
+        "summary": "Checkout latency is elevated.",
+        "recommended_remediation": "Investigate payment service latency before adding a circuit breaker.",
+    }))
+
+    assert candidate.recommended_remediation == [
+        "Investigate payment service latency before adding a circuit breaker."
+    ]
 
 
 def test_agentic_workflow_normal_completion_on_sufficient_evidence():
@@ -439,7 +455,9 @@ def test_budget_exhaustion_on_repeated_tool_requests_terminates_cleanly():
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
     assert report.root_cause is None
     assert report.metrics.tool_calls == MAX_TOOL_CALLS
-    assert "ev-log-0106" in report.supporting_evidence_ids
+    assert report.citations_validated is False
+    assert report.supporting_evidence_ids == []
+    assert "ev-log-0106" in report.provisional_evidence_ids
     assert "budget exhausted" in (report.error_message or "").lower()
 
 
@@ -529,7 +547,9 @@ def test_timeout_model_failure_and_malformed_report_preserve_evidence():
     )
     assert timeout_report.execution_status == ExecutionStatus.TIMED_OUT
     assert timeout_report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
-    assert "ev-log-0106" in timeout_report.supporting_evidence_ids
+    assert timeout_report.citations_validated is False
+    assert timeout_report.supporting_evidence_ids == []
+    assert "ev-log-0106" in timeout_report.provisional_evidence_ids
 
     # 2. Malformed final output preserves turn 1 evidence
     malformed_model, _ = _scripted_model([tool_turn, _ai_msg("not valid json at all")])
@@ -541,7 +561,9 @@ def test_timeout_model_failure_and_malformed_report_preserve_evidence():
     )
     assert malformed_report.execution_status == ExecutionStatus.FAILED
     assert malformed_report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
-    assert "ev-log-0106" in malformed_report.supporting_evidence_ids
+    assert malformed_report.citations_validated is False
+    assert malformed_report.supporting_evidence_ids == []
+    assert "ev-log-0106" in malformed_report.provisional_evidence_ids
 
     # 3. Overall investigation wall-clock timeout before first LLM call
     model_unused, bound_unused = _scripted_model([_ai_msg("unused")])

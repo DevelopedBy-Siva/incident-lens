@@ -169,7 +169,7 @@ def test_create_investigation_poll_progress_session_isolation_and_trace_auth():
         assert detail["status"] == "completed"
         assert detail["diagnosis_status"] == "supported"
         assert detail["report"]["root_cause"] is not None
-        assert len(detail["tool_events"]) == 35
+        assert len(detail["tool_events"]) == 28
         assert len(detail["evidence"]) > 0
         assert detail["guardrail_decision"] is not None
         assert detail["metrics"]["latency_ms"] >= 0.0
