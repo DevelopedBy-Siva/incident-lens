@@ -6,26 +6,16 @@ ShopEasy is a synthetic e-commerce application that generates realistic operatio
 
 ```mermaid
 flowchart TD
-    DC[Private demo controller] -->|Start / stop traffic| LC[Locust]
-    DC -->|Expiring fault flags| R[(Redis)]
-    DC -->|Controlled database activity| DB[(Supabase PostgreSQL)]
-    LC -->|Browse| I[Inventory API]
-    LC -->|Purchase| C[Checkout API]
-    C -->|Reserve / release stock| I
-    C -->|Charge order| P[Payment API]
-    C & I & P --> DB
-    C & I & P --> R
-    C & I & P -->|JSON logs to stdout| DL[Docker container logs]
-    DL --> A[Grafana Alloy]
-    C & I & P -->|OTLP spans| A
-    A -->|Logs| L[(Loki)]
-    A -->|Traces| T[(Tempo)]
-    M[Prometheus] -->|Scrape /metrics| C & I & P
-    G[Grafana] -->|LogQL| L
-    G -->|PromQL| M
-    G -->|Trace queries| T
-    G -->|Alert webhook POST| IL[IncidentLens]
-    IL -.->|Authenticated log queries| G
+    D[Demo Controller] -->|Controls traffic| L[Locust]
+    D -->|Injects faults| S["ShopEasy Services<br/>Checkout · Inventory · Payment"]
+    L -->|HTTP requests| S
+    S <--> DB["Supabase PostgreSQL + Redis"]
+    S -->|Logs and traces| A[Grafana Alloy]
+    A --> LT["Loki · Tempo"]
+    S -->|Metrics| P[Prometheus]
+    LT --> G["Grafana<br/>Dashboards and Alerting"]
+    P --> G
+    G -->|Alert webhook| I[IncidentLens]
 ```
 
 | Component | Responsibility |
@@ -92,7 +82,7 @@ sequenceDiagram
     D->>R: Activate bounded fault
     U->>S: Real browse / checkout requests
     S->>R: Execute affected operations
-    S->>O: Emit logs / traces; expose metrics for scraping
+    S->>O: Emit logs and traces, expose metrics for scraping
     G->>O: Query telemetry and evaluate rules
     G->>I: Send firing alert webhook
     D->>R: Stop fault or allow expiry
