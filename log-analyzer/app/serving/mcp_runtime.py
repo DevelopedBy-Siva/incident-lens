@@ -34,6 +34,7 @@ MAX_MCP_TOOLS = 500
 MAX_MCP_PAGES = 20
 MAX_MCP_SCHEMA_CHARS = 16_000
 MAX_MCP_RESULT_CHARS = 32_000
+MAX_MCP_TRACE_RESULT_CHARS = 64_000
 DEFAULT_MCP_TIMEOUT_SECONDS = 15.0
 _ALLOWED_ENDPOINT_FIELDS = {
     "grafana_mcp": "mcp_endpoint",
@@ -155,7 +156,66 @@ def build_auth_headers(config: Mapping[str, Any], integration_type: str | None =
     return headers
 
 
-def normalize_mcp_result(result: Any, *, max_chars: int = MAX_MCP_RESULT_CHARS, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+def _limit_trace_spans(value: Any, max_chars: int) -> Any:
+    """Keep the most diagnostic Tempo spans when a complete trace exceeds the MCP cap."""
+    if not isinstance(value, Mapping):
+        return value
+    selected = dict(value)
+
+    def priority(span: Any) -> tuple[int, float]:
+        rendered = json.dumps(span, ensure_ascii=False, default=str).lower()
+        diagnostic = any(term in rendered for term in ("error", "exception", "timeout", "failed", "status_code"))
+        duration = 0.0
+        if isinstance(span, Mapping):
+            for key in ("durationMs", "duration_ms", "elapsed_ms", "duration"):
+                try:
+                    duration = max(duration, float(span.get(key) or 0))
+                except (TypeError, ValueError):
+                    pass
+        return int(diagnostic), duration
+
+    def span_lists(node: Any) -> list[list[Any]]:
+        found: list[list[Any]] = []
+        if isinstance(node, dict):
+            for key, child in list(node.items()):
+                if key == "spans" and isinstance(child, list):
+                    found.append(child)
+                else:
+                    found.extend(span_lists(child))
+        elif isinstance(node, list):
+            for child in node:
+                found.extend(span_lists(child))
+        return found
+
+    lists = span_lists(selected)
+    if not lists:
+        return value
+    for spans in lists:
+        spans.sort(key=priority, reverse=True)
+    # Prune least useful tail spans across service groups until the response is
+    # bounded; keep at least the highest-priority span in each non-empty group.
+    while len(json.dumps(selected, ensure_ascii=False, default=str)) > max_chars:
+        removable = [spans for spans in lists if len(spans) > 1]
+        if not removable:
+            break
+        largest_tail = max(removable, key=lambda spans: len(json.dumps(spans[-1], default=str)))
+        largest_tail.pop()
+    return selected
+
+
+def _trace_span_count(value: Any) -> int:
+    if isinstance(value, Mapping):
+        total = len(value.get("spans") or []) if isinstance(value.get("spans"), list) else 0
+        return total + sum(_trace_span_count(child) for key, child in value.items() if key != "spans")
+    if isinstance(value, list):
+        return sum(_trace_span_count(child) for child in value)
+    return 0
+
+
+def normalize_mcp_result(
+    result: Any, *, max_chars: int = MAX_MCP_RESULT_CHARS,
+    extra_secrets: tuple[str, ...] = (), prioritize_trace_spans: bool = False,
+) -> dict[str, Any]:
     """Normalize SDK CallToolResult content while bounding and sanitizing output."""
     structured = getattr(result, "structuredContent", None)
     if structured is None:
@@ -168,8 +228,12 @@ def normalize_mcp_result(result: Any, *, max_chars: int = MAX_MCP_RESULT_CHARS, 
             text = str(getattr(block, "text", ""))
             try:
                 parsed = json.loads(text)
-                if structured is None and isinstance(parsed, (dict, list, int, float, bool)):
-                    structured = parsed
+                if isinstance(parsed, (dict, list, int, float, bool)):
+                    if structured is None:
+                        structured = parsed
+                        continue
+                    if parsed == structured:
+                        continue
             except (json.JSONDecodeError, TypeError):
                 pass
             texts.append(text)
@@ -185,6 +249,13 @@ def normalize_mcp_result(result: Any, *, max_chars: int = MAX_MCP_RESULT_CHARS, 
         "truncated": False,
     }
     rendered = json.dumps(normalized, ensure_ascii=False, default=str)
+    if len(rendered) > max(1, int(max_chars)):
+        if prioritize_trace_spans and structured is not None:
+            normalized["original_span_count"] = _trace_span_count(structured)
+            normalized["structured_content"] = _limit_trace_spans(structured, max(1, int(max_chars) - 1000))
+            normalized["retained_span_count"] = _trace_span_count(normalized["structured_content"])
+            normalized["partial"] = True
+            rendered = json.dumps(normalized, ensure_ascii=False, default=str)
     if len(rendered) > max(1, int(max_chars)):
         normalized["structured_content"] = None
         normalized["text_content"] = [rendered[: max(1, int(max_chars))]]
@@ -322,6 +393,7 @@ def execute_authorized_integration_tool(
             allowed_tool_names=approved,
             timeout=timeout,
             extra_secrets=extra_secrets,
+            max_result_chars=(MAX_MCP_TRACE_RESULT_CHARS if tool_name == "get_tempo_trace" else None),
         )
         result_status = "remote_tool_error" if normalized.get("is_error") else (
             "empty_result" if not normalized.get("structured_content") and not normalized.get("text_content") else "success"
@@ -547,7 +619,7 @@ class MCPSessionPool:
                 "tool_count": len(entry.catalog or {}),
             }
 
-    def call(self, *, project_id: str, integration_id: str, investigation_id: str, endpoint: str, headers: Mapping[str, str] | None, remote_tool_name: str, arguments: Mapping[str, Any], allowed_tool_names: set[str] | frozenset[str], timeout: float = DEFAULT_MCP_TIMEOUT_SECONDS, extra_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    def call(self, *, project_id: str, integration_id: str, investigation_id: str, endpoint: str, headers: Mapping[str, str] | None, remote_tool_name: str, arguments: Mapping[str, Any], allowed_tool_names: set[str] | frozenset[str], timeout: float = DEFAULT_MCP_TIMEOUT_SECONDS, extra_secrets: tuple[str, ...] = (), max_result_chars: int | None = None) -> dict[str, Any]:
         endpoint = validate_mcp_endpoint(endpoint)
         if remote_tool_name not in allowed_tool_names:
             raise MCPRuntimeError("MCP tool is not authorized for this integration.")
@@ -568,7 +640,12 @@ class MCPSessionPool:
             response_future = self._loop.create_future()
             await entry.commands.put(("call", remote_tool_name, dict(arguments), timeout, response_future))
             result = await response_future
-            return normalize_mcp_result(result, max_chars=self.max_result_chars, extra_secrets=extra_secrets), entry
+            return normalize_mcp_result(
+                result,
+                max_chars=max_result_chars or self.max_result_chars,
+                extra_secrets=extra_secrets,
+                prioritize_trace_spans=remote_tool_name == "get_tempo_trace",
+            ), entry
 
         with self._lock:
             normalized, entry = self._submit(invoke(), timeout + 2)

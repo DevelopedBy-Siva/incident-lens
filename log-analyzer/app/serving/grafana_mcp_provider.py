@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Mapping
@@ -18,6 +19,31 @@ GRAFANA_MCP_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "get_alert_details": ("alerting_rules_read",),
 }
 
+
+def configured_grafana_mcp_sources(integrations: list[Any] | tuple[Any, ...]) -> set[str]:
+    """Return telemetry sources exposed by the saved, discovered MCP tool allowlist."""
+    sources: set[str] = set()
+    source_tools = {
+        "logs": {"query_loki_logs"},
+        "metrics": {"query_prometheus"},
+        "traces": {"search_tempo_traces", "get_tempo_trace"},
+    }
+    configured = False
+    for integration in integrations:
+        if getattr(integration, "integration_type", None) != "grafana_mcp" or not getattr(integration, "enabled", False):
+            continue
+        config = dict(getattr(integration, "config_json", None) or {})
+        if not str(config.get("mcp_endpoint") or "").strip():
+            continue
+        configured = True
+        allowed = {str(name) for name in config.get("authorized_mcp_tools") or []}
+        discovered = {str(name) for name in config.get("server_tool_names") or []}
+        tool_names = allowed & discovered
+        for source, names in source_tools.items():
+            if names & tool_names:
+                sources.add(source)
+    return sources if configured else {"logs"}
+
 DATASOURCE_CONFIG_KEYS = {
     "query_loki_logs": "loki_datasource_uid",
     "query_prometheus": "prometheus_datasource_uid",
@@ -31,6 +57,11 @@ PROMETHEUS_SERVICE_INSTANCES = {
     "checkout": "checkout:8001",
     "payment": "payment:8002",
     "inventory": "inventory:8003",
+}
+
+PROMETHEUS_LATENCY_BUCKETS = {
+    "checkout": "shopeasy_checkout_duration_seconds_bucket",
+    "payment": "shopeasy_payment_duration_seconds_bucket",
 }
 
 
@@ -80,27 +111,30 @@ def build_remote_arguments(
     args: dict[str, Any] = {}
     if capability == "get_alert_details":
         folder_uid = str(integration_config.get("alert_folder_uid") or "").strip()
-        if not folder_uid:
-            raise GrafanaMCPMappingError("Project-scoped Grafana alert folder UID is not configured.")
         action_key = _find_property(props, ("action", "operation"))
         if action_key:
             args[action_key] = "get" if request.get("rule_id") else "list"
         folder_key = _find_property(props, ("folderUid", "folder_uid"))
-        if folder_key:
+        if folder_key and folder_uid:
             args[folder_key] = folder_uid
         service_key = _find_property(props, ("service", "serviceName", "service_name"))
-        label_key = _find_property(props, ("labels", "labelMatchers", "label_matchers"))
+        label_key = _find_property(props, ("labels", "labelMatchers", "label_matchers", "matchers", "label_selectors"))
         if service_key:
             args[service_key] = service
         elif label_key:
-            args[label_key] = {"service": service}
+            if label_key in {"matchers", "label_selectors"}:
+                args[label_key] = ["{" + "service=" + json.dumps(service) + "}"]
+            else:
+                args[label_key] = {"service": service}
         else:
             raise GrafanaMCPMappingError("Discovered alert tool cannot enforce authorized service scope.")
+        if not folder_uid and not service_key and not label_key:
+            raise GrafanaMCPMappingError("Project-scoped Grafana alert folder UID or service matcher is not configured.")
         rule_key = _find_property(props, ("ruleUid", "rule_uid", "uid"))
         if request.get("rule_id") and rule_key:
             args[rule_key] = str(request["rule_id"])
-        if not folder_key and not rule_key:
-            raise GrafanaMCPMappingError("Discovered alert tool cannot enforce the configured folder scope.")
+        if not folder_key and not rule_key and not label_key:
+            raise GrafanaMCPMappingError("Discovered alert tool cannot enforce a project-scoped alert filter.")
         missing = [name for name in schema.get("required") or [] if name not in args]
         if missing:
             raise GrafanaMCPMappingError("Discovered alert tool requires unsupported arguments: " + ", ".join(map(str, missing)))
@@ -153,15 +187,29 @@ def build_remote_arguments(
         if not qkey:
             raise GrafanaMCPMappingError("Discovered Prometheus tool has no supported query argument.")
         metric = str(request.get("metric") or "").strip()
-        if not re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_:]*", metric):
-            raise GrafanaMCPMappingError("Metric name must be a single Prometheus metric identifier.")
         instance = PROMETHEUS_SERVICE_INSTANCES.get(service)
         if not instance:
             raise GrafanaMCPMappingError("No authorized Prometheus target mapping exists for this service.")
-        args[qkey] = f'{metric}{{instance={json.dumps(instance)}}}'
-        step_key = _find_property(props, ("step", "interval"))
+        percentile_match = re.fullmatch(r"(?:latency_)?p(50|90|95|99)", metric.lower())
+        if percentile_match:
+            bucket = PROMETHEUS_LATENCY_BUCKETS.get(service)
+            if not bucket:
+                raise GrafanaMCPMappingError("Latency percentiles are not configured for this service.")
+            percentile = int(percentile_match.group(1)) / 100
+            args[qkey] = (
+                f'histogram_quantile({percentile:g}, '
+                f'sum by (le) (rate({bucket}{{instance={json.dumps(instance)}}}[5m])))'
+            )
+        elif re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_:]*", metric):
+            args[qkey] = f'{metric}{{instance={json.dumps(instance)}}}'
+        else:
+            raise GrafanaMCPMappingError("Metric must be an identifier or a supported latency percentile (p50, p90, p95, p99).")
+        step_key = _find_property(props, ("step", "interval", "stepSeconds", "step_seconds"))
         if step_key:
-            args[step_key] = "30s"
+            args[step_key] = 30 if props.get(step_key, {}).get("type") in {"integer", "number"} else "30s"
+        query_type_key = _find_property(props, ("queryType", "query_type"))
+        if query_type_key:
+            args[query_type_key] = "range"
     elif capability == "get_traces":
         trace_id = str(request.get("trace_id") or "").strip()
         if tool_name == "get_tempo_trace":
@@ -209,10 +257,49 @@ def normalize_grafana_response(
             except (TypeError, ValueError):
                 continue
     candidates: list[Mapping[str, Any]] = []
+    def normalized_row(item: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Unwrap Grafana Loki's JSON-in-a-line envelope without dropping labels."""
+        row = dict(item)
+        line = row.get("line")
+        if isinstance(line, str):
+            try:
+                parsed_line = json.loads(line)
+            except (TypeError, ValueError):
+                parsed_line = None
+            if isinstance(parsed_line, Mapping):
+                labels = row.get("labels") if isinstance(row.get("labels"), Mapping) else {}
+                row = {**row, **parsed_line, **labels}
+                row["line"] = line
+        return row
     def walk(item: Any) -> None:
         if isinstance(item, Mapping):
-            if any(k in item for k in ("timestamp", "time", "ts", "values", "metric", "traceID", "trace_id", "uid", "labels")):
-                candidates.append(item)
+            service_groups = item.get("services")
+            if isinstance(service_groups, list) and any(
+                isinstance(group, Mapping) and isinstance(group.get("spans"), list)
+                for group in service_groups
+            ):
+                for group in service_groups:
+                    if isinstance(group, Mapping):
+                        service_name = group.get("serviceName") or group.get("service_name")
+                        spans = []
+                        for span in group.get("spans") or []:
+                            if isinstance(span, Mapping) and service_name:
+                                enriched = dict(span)
+                                enriched.setdefault("serviceName", service_name)
+                                spans.append(enriched)
+                            else:
+                                spans.append(span)
+                        walk(spans)
+                return
+            if isinstance(item.get("spans"), list):
+                walk(item["spans"])
+                return
+            if any(k in item for k in (
+                "timestamp", "time", "ts", "values", "metric", "traceID", "traceId",
+                "trace_id", "uid", "labels", "serviceName", "service_name",
+                "startTimeUnixNano", "startTimeMs", "last_evaluation", "spanID", "spanId",
+            )):
+                candidates.append(normalized_row(item))
             else:
                 for child in item.values():
                     walk(child)
@@ -237,6 +324,18 @@ def normalize_grafana_response(
                 if found not in (None, ""):
                     return found
         return None
+
+    if capability == "get_traces":
+        def span_priority(span: Mapping[str, Any]) -> tuple[int, float]:
+            text = json.dumps(span, ensure_ascii=False, default=str).lower()
+            diagnostic = any(token in text for token in ("error", "exception", "timeout", "failed", "status_code"))
+            duration = find_value(span, {"durationms", "duration_ms", "duration", "elapsed_ms"})
+            try:
+                duration_score = float(duration or 0)
+            except (TypeError, ValueError):
+                duration_score = 0.0
+            return (int(diagnostic), duration_score)
+        candidates.sort(key=span_priority, reverse=True)
 
     for item in candidates[:max_records]:
         if capability == "get_traces" and allowed_services:
@@ -269,7 +368,23 @@ def normalize_grafana_response(
         if digest in seen:
             continue
         seen.add(digest)
-        stamp = find_value(item, {"timestamp", "time", "ts", "starttimeunixnano"})
+        metric_points = item.get("values") if isinstance(item.get("values"), list) else []
+        latest_finite_metric_point = None
+        if capability == "get_metrics":
+            for point in reversed(metric_points):
+                if not isinstance(point, (list, tuple)) or len(point) < 2:
+                    continue
+                try:
+                    if math.isfinite(float(point[1])):
+                        latest_finite_metric_point = point
+                        break
+                except (TypeError, ValueError):
+                    continue
+        stamp = find_value(item, {"timestamp", "time", "ts", "starttimeunixnano", "starttimems", "last_evaluation"})
+        if stamp is None and latest_finite_metric_point is not None:
+            stamp = latest_finite_metric_point[0]
+        elif stamp is None and metric_points and isinstance(metric_points[-1], (list, tuple)):
+            stamp = metric_points[-1][0]
         timestamp = None
         if isinstance(stamp, (int, float)):
             numeric = float(stamp)
@@ -282,18 +397,41 @@ def normalize_grafana_response(
             except (OSError, OverflowError, ValueError):
                 timestamp = None
         elif isinstance(stamp, str):
-            try:
-                timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
-            except ValueError:
-                timestamp = None
+            if re.fullmatch(r"\d+(?:\.\d+)?", stamp):
+                numeric = float(stamp)
+                if numeric > 10**15:
+                    numeric /= 1_000_000_000
+                elif numeric > 10**12:
+                    numeric /= 1_000
+                try:
+                    timestamp = datetime.fromtimestamp(numeric, tz=timezone.utc)
+                except (OSError, OverflowError, ValueError):
+                    timestamp = None
+            else:
+                try:
+                    timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if timestamp.tzinfo is None:
+                        timestamp = timestamp.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    timestamp = None
         summary_value = find_value(item, {"message", "name", "metric", "operationname", "traceid", "trace_id", "uid", "title"})
+        metric_label = (request_arguments or {}).get("metric") if capability == "get_metrics" else None
+        latest_metric_value = latest_finite_metric_point[1] if latest_finite_metric_point else None
+        if capability == "get_metrics" and summary_value in (None, {}, []):
+            summary_value = metric_label or "Prometheus metric"
         if summary_value is None:
             summary_value = f"Grafana {capability} result"
+        if capability == "get_metrics" and latest_metric_value is not None:
+            summary_value = f"{metric_label or summary_value}: {latest_metric_value}"
+        elif capability == "get_metrics" and metric_points:
+            summary_value = f"{metric_label or summary_value}: no finite datapoint"
+        evidence_source_type = {
+            "search_logs": "log", "get_metrics": "metric", "get_traces": "trace",
+            "get_alert_details": "alert",
+        }.get(capability, capability)
         records.append(EvidenceRecord(
             evidence_id=f"ev-gfm-{digest}",
-            source_type=capability,
+            source_type=evidence_source_type,
             source=sanitize_sensitive_text(str(find_value(item, {"service_name", "servicename", "service.name", "service"}) or requested_service or "Grafana MCP"))[:120],
             timestamp=timestamp,
             summary=sanitize_sensitive_text(str(summary_value))[:240],
@@ -301,10 +439,22 @@ def normalize_grafana_response(
             metadata={
                 "provider": "grafana-mcp", "remote_tool": tool_name,
                 "datasource_uid": datasource_uid, "provenance": "mcp",
-                "severity": find_value(item, {"severity", "level", "status"}),
+                "severity": find_value(item, {"severity"}) or find_value(item, {"level", "status"}),
+                "error_type": find_value(item, {"error_type", "errortype", "exception_type"}),
+                "error_code": find_value(item, {"error_code", "errorcode"}),
+                "message": find_value(item, {"message", "msg"}),
+                "event_name": find_value(item, {"event_name", "eventname"}),
+                "downstream": find_value(item, {"downstream", "dependency", "peer"}),
+                "environment": find_value(item, {"environment", "env"}),
+                "duration_ms": find_value(item, {"duration_ms", "elapsed_ms", "latency_ms"}),
+                "span_duration_ms": find_value(item, {"durationms", "duration_ms", "duration", "elapsed_ms"}),
+                "configured_timeout_ms": find_value(item, {"configured_timeout_ms", "timeout_ms"}),
+                "span_id": find_value(item, {"spanid", "span_id"}),
+                "request_id": find_value(item, {"requestid", "request_id"}),
                 "correlation_id": find_value(item, {"correlation_id", "correlationid"}),
                 "trace_id": find_value(item, {"traceid", "trace_id", "trace_id_hex"}),
-                "metric_name": find_value(item, {"metric", "metricname", "__name__"}),
+                "metric_name": find_value(item, {"metricname", "__name__"}) or metric_label or find_value(item, {"metric"}),
+                "value": latest_metric_value,
                 "labels": find_value(item, {"labels", "stream"}),
                 "unit": find_value(item, {"unit", "metricunit"}),
                 "query": (request_arguments or {}).get("metric") or (request_arguments or {}).get("query"),

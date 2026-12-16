@@ -156,13 +156,13 @@ export function tryParseJson(raw) {
 
 function normalizeEvidenceTypeKey(rawType) {
   const lowered = String(rawType || "").trim().toLowerCase();
-  if (["log", "logs"].includes(lowered)) return "logs";
-  if (["metric", "metrics"].includes(lowered)) return "metrics";
-  if (["trace", "traces", "span"].includes(lowered)) return "traces";
+  if (["log", "logs", "search_logs", "query_loki_logs"].includes(lowered)) return "logs";
+  if (["metric", "metrics", "get_metrics", "query_prometheus"].includes(lowered)) return "metrics";
+  if (["trace", "traces", "span", "get_traces", "get_tempo_trace", "search_tempo_traces"].includes(lowered)) return "traces";
   if (["database", "db", "sql", "query"].includes(lowered)) return "database";
   if (["source_code", "code", "file", "github"].includes(lowered)) return "source_code";
   if (["deployment", "deployments", "deploy", "release"].includes(lowered)) return "deployments";
-  if (["alert", "alerts"].includes(lowered)) return "alerts";
+  if (["alert", "alerts", "get_alert_details", "alerting_rules_read"].includes(lowered)) return "alerts";
   return lowered || "other";
 }
 

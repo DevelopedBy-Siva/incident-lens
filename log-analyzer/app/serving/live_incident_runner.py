@@ -808,11 +808,14 @@ def run_incident_investigation_sync(
         return row
 
     if grafana_config is not None:
+        from app.serving.grafana_mcp_provider import configured_grafana_mcp_sources
+
         provider: Any = GrafanaLiveProvider(
             project=project,
             incident=inc_input,
             grafana_config=grafana_config,
             allowed_services=allowed_services,
+            available_sources=configured_grafana_mcp_sources(integrations),
         )
         telemetry_source = "grafana_mcp"
     else:

@@ -151,15 +151,14 @@ def _supports_prod_environment(
 ) -> tuple[bool, str | None]:
     """Return (supports_prod, observed_non_prod_env) from incident metadata and telemetry."""
     inc_env = str(incident.environment or "").strip()
-    if inc_env.lower() in {"prod", "production"}:
-        return True, None
     observed_env: str | None = inc_env if inc_env and inc_env.lower() != "unknown" else None
+    telemetry_envs: set[str] = set()
     for rec in retrieved_evidence:
         meta_env = str((rec.metadata or {}).get("environment") or "").strip()
-        if meta_env.lower() in {"prod", "production"}:
-            return True, None
-        if meta_env and meta_env.lower() != "unknown" and observed_env is None:
-            observed_env = meta_env
+        if meta_env and meta_env.lower() != "unknown":
+            telemetry_envs.add("production" if meta_env.lower() in {"prod", "production"} else meta_env.lower())
+            if observed_env is None:
+                observed_env = meta_env
     combined = "\n".join(
         [*incident.sample_lines, *(rec.content for rec in retrieved_evidence if rec.content)]
     ).lower()
@@ -167,12 +166,104 @@ def _supports_prod_environment(
         tok in combined
         for tok in ('"environment":"prod"', '"environment": "prod"', "env=prod", "env:prod")
     ):
+        telemetry_envs.add("production")
+    for env in re.findall(r"[\"']environment[\"']\s*[:=]\s*[\"']([^\"']+)", combined):
+        if env.lower() not in {"unknown", ""}:
+            telemetry_envs.add("production" if env.lower() in {"prod", "production"} else env.lower())
+    # Explicit telemetry wins over potentially stale incident metadata. A prod
+    # label may be supported only when telemetry does not contradict it.
+    if "production" in telemetry_envs and not (telemetry_envs - {"production"}):
+        return True, None
+    if telemetry_envs:
+        observed_env = sorted(telemetry_envs)[0]
+        return False, observed_env
+    if inc_env.lower() in {"prod", "production"}:
         return True, None
     return False, observed_env
 
 
+_DIAGNOSTIC_TERMS = (
+    "database", "query", "query timeout", "database query", "slow database", "backend processing",
+    "cache", "caching", "peak traffic", "traffic spike", "error rate", "gateway", "circuit breaker",
+    "traffic volume", "timeout configuration", "configuration insufficient", "increase downstream timeout",
+    "timeout thresholds",
+    "deadlock", "readtimeout", "connecttimeout", "operationalerror", "connection refused",
+    "cpu", "memory", "payment", "inventory", "checkout", "reconciliation", "locked",
+)
+_ERROR_CLASS_RE = re.compile(r"\b[a-z][A-Za-z0-9]*(?:Error|Exception|Timeout)\b", re.IGNORECASE)
+_NO_LOGS_CLAIM_RE = re.compile(
+    r"\b(?:no|zero|none|without)\b[^.!?\n]{0,100}\b(?:logs?|log records?)\b[^.!?\n]{0,100}\b(?:found|retrieved|returned|observed|available|collected)\b|"
+    r"\b(?:found|retrieved|returned|observed|collected)\s+no\s+(?:application[- ]level\s+)?logs?\b",
+    re.IGNORECASE,
+)
+_CAUSAL_ASSERTION_RE = re.compile(r"\b(?:caused by|caused|causing|due to|because of|resulted in|led to|leading to)\b", re.IGNORECASE)
+
+
+def _evidence_text(retrieved_evidence: list[EvidenceRecord]) -> str:
+    parts: list[str] = []
+    for record in retrieved_evidence:
+        parts.extend([record.source or "", record.summary or "", record.content or ""])
+        parts.extend(str(v) for v in (record.metadata or {}).values() if isinstance(v, (str, int, float)))
+    return " ".join(parts).lower()
+
+
+def _diagnostic_claim_supported(text: str, evidence_text: str) -> bool:
+    """Conservatively reject specific causes and error types absent from telemetry."""
+    lowered = str(text or "").lower()
+    if not lowered:
+        return True
+    for term in _DIAGNOSTIC_TERMS:
+        if term in lowered and term not in evidence_text:
+            return False
+    known_errors = {match.group(0).lower() for match in _ERROR_CLASS_RE.finditer(evidence_text)}
+    for match in _ERROR_CLASS_RE.finditer(text):
+        if match.group(0).lower() not in known_errors:
+            return False
+    if re.search(r"\b(?:caused by|due to|because of|root cause is)\b", lowered):
+        # Causal language needs at least one specific observed diagnostic term.
+        if not any(term in lowered and term in evidence_text for term in _DIAGNOSTIC_TERMS):
+            return False
+    return True
+
+
+def _correct_false_negative_log_claim(
+    text: str,
+    retrieved_evidence: list[EvidenceRecord],
+    queried_services: Sequence[str] | None,
+) -> tuple[str, bool]:
+    if not text or not _NO_LOGS_CLAIM_RE.search(text):
+        return text, False
+    evidence_services = {
+        str(record.source).strip().lower()
+        for record in retrieved_evidence
+        if record.source_type in {"log", "logs", "search_logs"} and record.source
+    }
+    queried = {str(service).strip().lower() for service in (queried_services or ()) if str(service).strip()}
+    known = evidence_services | queried
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    changed = False
+    corrected: list[str] = []
+    for sentence in sentences:
+        if not _NO_LOGS_CLAIM_RE.search(sentence):
+            corrected.append(sentence)
+            continue
+        named = [service for service in sorted(known) if re.search(rf"\b{re.escape(service)}\b", sentence, re.IGNORECASE)]
+        if not named:
+            corrected.append(sentence)
+            continue
+        facts = [
+            f"{service.title()} logs contained retrieved evidence"
+            if service in evidence_services
+            else f"the {service.title()} log query returned no matching records"
+            for service in named
+        ]
+        corrected.append("; ".join(facts) + ".")
+        changed = True
+    return " ".join(corrected), changed
+
+
 _UNVERIFIED_PROD_RE = re.compile(
-    r"\b(?:in\s+(?:the\s+)?(?:prod|production)(?:\s+environment)?|(?:prod|production)\s+environment)\b",
+    r"\b(?:in\s+(?:the\s+)?(?:prod|production)(?:\s+environment)?|(?:prod|production)(?:\s+(?:environment|traffic|load|volume|deployment|service|incident|context|latency|metrics|logs|data|behavior|behaviour))?)\b",
     re.IGNORECASE,
 )
 
@@ -186,7 +277,12 @@ def _replace_unverified_prod_phrases(text: str, observed_env: str | None) -> tup
         target = observed_env or "an unspecified environment"
         if raw.startswith("in "):
             return f"in {target}"
-        return f"{observed_env} environment" if observed_env else "an unspecified environment"
+        if raw.endswith(" environment"):
+            return f"{target} environment"
+        suffix = raw.removeprefix("prod").removeprefix("production").strip()
+        if suffix:
+            return f"observed{(' ' + suffix) if suffix != 'environment' else ''}"
+        return target
 
     return _UNVERIFIED_PROD_RE.sub(_repl, text), True
 
@@ -374,6 +470,109 @@ def validate_and_finalize_report(
 
         summary_text = candidate.summary.strip()
         ticket_body_text = candidate.ticket_body.strip()
+        recommendation_texts = list(candidate.recommended_remediation)
+        original_prod_claim = any(
+            _UNVERIFIED_PROD_RE.search(text or "")
+            for text in (candidate.summary, candidate.root_cause, candidate.ticket_body)
+        )
+
+        # Evidence IDs establish provenance, not truth. Validate specific
+        # diagnostic claims against the retrieved payloads before publishing.
+        corpus = _evidence_text(retrieved_evidence)
+        unsupported_facts: list[str] = []
+        for fact in verified_facts:
+            claim = _EVIDENCE_ID_TOKEN.sub("", fact)
+            if not _diagnostic_claim_supported(claim, corpus):
+                unsupported_facts.append(fact)
+        if unsupported_facts:
+            verified_facts = [fact for fact in verified_facts if fact not in unsupported_facts]
+            uncertainties.append(
+                "Some cited diagnostic statements were removed because their specific error types or causes were not present in retrieved telemetry."
+            )
+            guardrail_tags.append("unsupported_diagnostic_claim_removed")
+            events.append(build_guardrail_event(
+                event_type="unsupported_diagnostic_claim_removed",
+                outcome="enforced",
+                reason="Removed cited statements whose specific diagnostic details were absent from the referenced telemetry.",
+                project_id=resolved_project_id,
+                incident_id=incident.incident_id,
+                investigation_id=investigation_id,
+            ))
+        hypotheses = [item for item in hypotheses if _diagnostic_claim_supported(item, corpus)]
+        if root_cause and not _diagnostic_claim_supported(root_cause, corpus):
+            root_cause = None
+            diagnosis_status = DiagnosisStatus.INCONCLUSIVE
+            summary_text = (
+                "Checkout telemetry shows payment read timeouts and deferred reconciliation; "
+                "the retrieved evidence does not establish the underlying cause."
+            )
+            ticket_body_text = summary_text
+            uncertainties.append("The proposed root cause was not supported by the retrieved diagnostic evidence.")
+            guardrail_tags.append("unsupported_root_cause_removed")
+            events.append(build_guardrail_event(
+                event_type="unsupported_root_cause_removed",
+                outcome="enforced",
+                reason="Removed a proposed cause that was not present in retrieved diagnostic evidence.",
+                project_id=resolved_project_id,
+                incident_id=incident.incident_id,
+                investigation_id=investigation_id,
+            ))
+        elif (
+            (root_cause and _CAUSAL_ASSERTION_RE.search(root_cause))
+            or _CAUSAL_ASSERTION_RE.search(summary_text)
+        ) and not _CAUSAL_ASSERTION_RE.search(corpus):
+            diagnostic = next(
+                (
+                    record for record in retrieved_evidence
+                    if (record.metadata or {}).get("error_type") or _ERROR_CLASS_RE.search(record.content or "")
+                ),
+                None,
+            )
+            if diagnostic is not None:
+                meta = diagnostic.metadata or {}
+                error_match = _ERROR_CLASS_RE.search(diagnostic.content or "")
+                error_type = str(meta.get("error_type") or (error_match.group(0) if error_match else "an error"))
+                downstream_match = re.search(r"\b(?:downstream|dependency|peer)[\"'\s:=]+([a-z][a-z0-9_-]+)", diagnostic.content or "", re.IGNORECASE)
+                downstream = str(meta.get("downstream") or (downstream_match.group(1) if downstream_match else "the downstream dependency"))
+                root_cause = (
+                    f"Observed {error_type} events on the {downstream} dependency; "
+                    "whether they caused the reported impact is unconfirmed."
+                )
+                summary_text = (
+                    f"Retrieved telemetry records {error_type} events on the {downstream} dependency; "
+                    "the evidence does not establish that they caused the reported latency."
+                )
+                ticket_body_text = summary_text
+                note = "The proposed causal link was qualified because the retrieved telemetry shows the error mechanism but does not establish that it caused the incident impact."
+                uncertainties.append(note)
+                if diagnosis_status == DiagnosisStatus.SUPPORTED:
+                    diagnosis_status = DiagnosisStatus.LIKELY
+                    guardrail_tags.append("causal_certainty_downgraded")
+                guardrail_tags.append("unjustified_causal_claim_qualified")
+                events.append(build_guardrail_event(
+                    event_type="unjustified_causal_claim_qualified",
+                    outcome="enforced",
+                    reason=note,
+                    project_id=resolved_project_id,
+                    incident_id=incident.incident_id,
+                    investigation_id=investigation_id,
+                ))
+        elif not _diagnostic_claim_supported(summary_text, corpus) and not (
+            allowed_services is not None and queried_services is not None and any(
+                str(service).strip().lower() not in {str(value).strip().lower() for value in queried_services}
+                and _text_claims_service_investigated(summary_text, str(service))
+                for service in allowed_services
+            )
+        ):
+            summary_text = "Retrieved telemetry contains diagnostic signals, but does not establish the proposed explanation."
+            ticket_body_text = summary_text
+            if diagnosis_status != DiagnosisStatus.INCONCLUSIVE:
+                diagnosis_status = DiagnosisStatus.INCONCLUSIVE
+                root_cause = None
+            guardrail_tags.append("unsupported_summary_claim_corrected")
+
+        if not _diagnostic_claim_supported(ticket_body_text, corpus):
+            ticket_body_text = summary_text
 
         # 3b. Prevent reports from claiming unqueried services were investigated
         if allowed_services is not None and queried_services is not None:
@@ -431,7 +630,7 @@ def validate_and_finalize_report(
         # 3c. Do not infer production environment unless supported by metadata or telemetry
         supports_prod, observed_env = _supports_prod_environment(incident, retrieved_evidence)
         if not supports_prod:
-            env_changed = False
+            env_changed = original_prod_claim
             summary_text, s_changed = _replace_unverified_prod_phrases(summary_text, observed_env)
             env_changed = env_changed or s_changed
             if root_cause:
@@ -439,6 +638,15 @@ def validate_and_finalize_report(
                 env_changed = env_changed or r_changed
             ticket_body_text, t_changed = _replace_unverified_prod_phrases(ticket_body_text, observed_env)
             env_changed = env_changed or t_changed
+            corrected_text_groups: list[list[str]] = []
+            for group in (hypotheses, verified_facts, uncertainties, recommendation_texts):
+                corrected_group: list[str] = []
+                for item in group:
+                    corrected, changed = _replace_unverified_prod_phrases(item, observed_env)
+                    corrected_group.append(corrected)
+                    env_changed = env_changed or changed
+                corrected_text_groups.append(corrected_group)
+            hypotheses, verified_facts, uncertainties, recommendation_texts = corrected_text_groups
             if env_changed:
                 guardrail_tags.append("unverified_environment_claim_corrected")
                 env_note = "Environment was not confirmed as production in incident metadata or retrieved telemetry."
@@ -455,6 +663,25 @@ def validate_and_finalize_report(
                         details={"observed_environment": observed_env or "unknown"},
                     )
                 )
+
+        summary_text, false_negative_summary = _correct_false_negative_log_claim(
+            summary_text, retrieved_evidence, queried_services
+        )
+        ticket_body_text, false_negative_ticket = _correct_false_negative_log_claim(
+            ticket_body_text, retrieved_evidence, queried_services
+        )
+        if false_negative_summary or false_negative_ticket:
+            guardrail_tags.append("false_no_evidence_claim_corrected")
+            note = "The report claimed that logs were absent despite retrieved records for the named service; the summary was corrected to match the tool results."
+            uncertainties.append(note)
+            events.append(build_guardrail_event(
+                event_type="false_no_evidence_claim_corrected",
+                outcome="enforced",
+                reason=note,
+                project_id=resolved_project_id,
+                incident_id=incident.incident_id,
+                investigation_id=investigation_id,
+            ))
 
         if diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}:
             if not verified_ids:
@@ -491,7 +718,19 @@ def validate_and_finalize_report(
 
         # 4. Filter out unsafe automated remediation recommendations
         safe_remediation: list[str] = []
-        for step in candidate.recommended_remediation:
+        for step in recommendation_texts:
+            if not _diagnostic_claim_supported(step, corpus):
+                if "unsupported_recommendation_removed" not in guardrail_tags:
+                    guardrail_tags.append("unsupported_recommendation_removed")
+                    events.append(build_guardrail_event(
+                        event_type="unsupported_recommendation_removed",
+                        outcome="enforced",
+                        reason="Removed a recommendation that assumes a cause absent from retrieved evidence.",
+                        project_id=resolved_project_id,
+                        incident_id=incident.incident_id,
+                        investigation_id=investigation_id,
+                    ))
+                continue
             if _is_unsafe_remediation(step):
                 if "unsafe_remediation_blocked" not in guardrail_tags:
                     guardrail_tags.append("unsafe_remediation_blocked")

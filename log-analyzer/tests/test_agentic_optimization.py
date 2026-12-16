@@ -12,6 +12,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.data.scenarios import load_scenario
 from app.serving.agentic_investigator import (
+    _compact_tool_message_content,
     _compact_messages_for_llm,
     _compact_sample_lines,
     _estimate_messages_tokens,
@@ -333,6 +334,25 @@ def test_duplicate_evidence_filtered_and_compact_diagnostic_fields_preserved():
     assert turn3_tool["output"]["new_evidence_count"] == 0
     assert turn3_tool["output"]["duplicate_evidence_count"] == 12
     assert turn3_tool["output"]["records"] == []
+
+
+def test_context_compaction_preserves_metric_name_and_percentile_value():
+    payload = {
+        "call_id": "call-metric",
+        "tool_name": "get_metrics",
+        "status": "ok",
+        "output": {
+            "records": [{
+                "evidence_id": "ev-p95",
+                "data": {"metric": "p95", "value": 7.6625, "timestamp": "2026-12-16T02:53:00Z"},
+            }],
+            "evidence_groups": [{"metric": "p95", "latest_value": 7.6625}],
+        },
+    }
+    compact = json.loads(_compact_tool_message_content(json.dumps(payload), max_records=2, max_chars_per_rec=180))
+    record = compact["output"]["records"][0]
+    assert record["data"]["metric"] == "p95"
+    assert record["data"]["value"] == 7.6625
 
 
 def test_context_compaction_drops_stale_budget_updates_and_compacts_history():

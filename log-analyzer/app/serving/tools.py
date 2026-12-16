@@ -45,7 +45,7 @@ DEPLOYMENT_MAX_TIME_RANGE_HOURS = 24 * DEFAULT_MAX_DEPLOYMENT_LOOKBACK_DAYS
 MAX_TOOL_OUTPUT_CHARS = DEFAULT_MAX_TOOL_OUTPUT_CHARS
 DEFAULT_TOOL_TIMEOUT = DEFAULT_TOOL_TIMEOUT_SECONDS
 MAX_QUERY_LENGTH = 200
-_METRIC_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,80}$")
+_METRIC_NAME_PATTERN = re.compile(r"^(?:[a-zA-Z0-9_.-]{1,80}|(?:latency_)?p(?:50|90|95|99))$", re.IGNORECASE)
 
 
 class TimeRange(BaseModel):
@@ -89,7 +89,7 @@ class GetMetricsInput(BaseModel):
     """Arguments for get_metrics."""
 
     service: str = Field(description="In-scope service name to query metrics for.")
-    metric: str = Field(description="Metric name (e.g. db_pool_utilization_pct, request_rate_rps).")
+    metric: str = Field(description="Metric name or latency percentile: p50, p90, p95, p99 (for example p95 for checkout/payment histogram latency).")
     time_range: TimeRange = Field(description="Bounded query time window.")
 
 
@@ -863,7 +863,11 @@ def build_investigation_tools(
         StructuredTool.from_function(
             func=get_metrics,
             name="get_metrics",
-            description="Retrieve time-series metric datapoints for an in-scope service and metric name within a bounded time range.",
+            description=(
+                "Retrieve time-series metrics for an in-scope service and bounded time range. For latency symptoms, "
+                "request p95 (or p50/p90/p99) to compute a histogram percentile; use a concrete metric name for other signals. "
+                "Compare checkout and authorized downstream service metrics when the logs or alert suggest a cross-service issue."
+            ),
             args_schema=GetMetricsInput,
         ),
         StructuredTool.from_function(
@@ -875,7 +879,11 @@ def build_investigation_tools(
         StructuredTool.from_function(
             func=get_traces,
             name="get_traces",
-            description="Retrieve distributed traces and span timings for an in-scope service within a bounded time range.",
+            description=(
+                "Find distributed traces and inspect span timings for an in-scope service. Follow a trace_id from a relevant "
+                "log when available, or search the incident time window when no trace ID is known; use errors and slow spans "
+                "to test whether the latency is local or in an authorized dependency."
+            ),
             args_schema=GetTracesInput,
         ),
         StructuredTool.from_function(

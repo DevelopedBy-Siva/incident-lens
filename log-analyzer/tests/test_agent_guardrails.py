@@ -684,6 +684,82 @@ def test_supported_mechanism_with_unestablished_causality_is_downgraded():
     )
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert "causal_certainty_downgraded" in report.guardrail_decision.tags
+    assert report.root_cause and "caused checkout latency" not in report.root_cause.lower()
+    assert "unjustified_causal_claim_qualified" in report.guardrail_decision.tags
+
+
+def test_report_validation_rejects_invented_database_cause_and_stale_prod_label():
+    evidence = EvidenceRecord(
+        evidence_id="ev-mcp-checkout",
+        source_type="log",
+        source="checkout",
+        summary="payment outcome requires reconciliation",
+        content='{"message":"payment outcome requires reconciliation","error_type":"ReadTimeout","downstream":"payment","elapsed_ms":5644.53,"environment":"demo"}',
+        metadata={"environment": "demo", "error_type": "ReadTimeout"},
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-mcp-grounding",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-mcp-grounding", source="checkout", environment="prod"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.LIKELY,
+            severity="medium",
+            disposition="NEEDS_DEV",
+            confidence=0.85,
+            summary="Checkout latency elevated in prod due to backend processing delays.",
+            root_cause="Database query timeouts during peak traffic.",
+            observed_facts=["[ev-mcp-checkout] Database query timeouts detected."],
+            hypotheses=["Payment timeout configuration is insufficient for prod traffic volume."],
+            supporting_evidence_ids=["ev-mcp-checkout"],
+            recommended_remediation=["Optimize checkout database queries", "Review payment reconciliation timeouts"],
+            ticket_body="Database query timeouts in prod.",
+        ),
+        retrieved_evidence=[evidence],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
+    )
+    assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert report.root_cause is None
+    assert "prod" not in report.summary.lower()
+    assert not any("Database query timeouts" in fact for fact in report.observed_facts)
+    assert not any("database" in step.lower() for step in report.recommended_remediation)
+    assert not any("prod" in hypothesis.lower() for hypothesis in report.hypotheses)
+    assert any("payment reconciliation" in step.lower() for step in report.recommended_remediation)
+    assert "unsupported_root_cause_removed" in report.guardrail_decision.tags
+    assert "unverified_environment_claim_corrected" in report.guardrail_decision.tags
+
+
+def test_report_validation_corrects_no_logs_claim_when_mcp_returned_logs():
+    evidence = EvidenceRecord(
+        evidence_id="ev-mcp-log-present",
+        source_type="log",
+        source="checkout",
+        summary="payment outcome requires reconciliation",
+        content='{"message":"payment outcome requires reconciliation","error_type":"ReadTimeout"}',
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-false-negative-logs",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-false-negative-logs", source="checkout"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+            severity="medium",
+            disposition="OBSERVE",
+            confidence=0.3,
+            summary="No Checkout or Payment logs were found in the window.",
+            root_cause=None,
+            supporting_evidence_ids=["ev-mcp-log-present"],
+        ),
+        retrieved_evidence=[evidence],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=2),
+        queried_services=("checkout", "payment"),
+    )
+    assert "Checkout logs contained retrieved evidence" in report.summary
+    assert "Payment log query returned no matching records" in report.summary
+    assert "false_no_evidence_claim_corrected" in report.guardrail_decision.tags
 
 
 def test_decimal_telemetry_and_numeric_request_ids_survive_redaction():
@@ -724,6 +800,40 @@ def test_project_service_scope_allows_dependencies_and_rejects_unconfigured_serv
     assert allowed.allowed
     assert not denied.allowed
     assert "outside allowed scope" in denied.reason
+
+
+def test_grafana_mcp_remote_grant_authorizes_registered_capability_alias():
+    integration = ProjectIntegration(
+        project_id="proj-mcp-alias",
+        integration_type="grafana_mcp",
+        enabled=True,
+        config_json={
+            "mcp_endpoint": "http://grafana-mcp:8000/mcp",
+            "tools": [{"name": "query_loki_logs", "available": True}],
+            "server_tool_names": ["query_loki_logs"],
+        },
+    )
+    context = ToolAuthorizationContext.from_project_integrations(
+        project_id="proj-mcp-alias",
+        integrations=[integration],
+        allowed_services=["checkout"],
+        strict_mcp_intersection=True,
+    )
+
+    allowed = authorize_tool_call(
+        tool_name="search_logs",
+        arguments={"service": "checkout"},
+        auth_context=context,
+    )
+    denied = authorize_tool_call(
+        tool_name="search_logs",
+        arguments={"service": "checkout", "datasource_uid": "unauthorized"},
+        auth_context=context,
+    )
+
+    assert allowed.allowed
+    assert not denied.allowed
+    assert "data source" in denied.reason
 
 
 # 10. PR creation is blocked when disabled

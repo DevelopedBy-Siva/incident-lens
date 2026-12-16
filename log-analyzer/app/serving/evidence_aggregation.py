@@ -110,8 +110,6 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
                 continue
             if k == "timestamp" and outer_ts:
                 continue
-            if k == "severity" and "level" in parsed_json:
-                continue
             if k == "service_name" and v == source:
                 continue
             if k == "environment" and str(v).strip().lower() == "unknown":
@@ -135,6 +133,16 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
 
     meta = rec_dict.get("metadata")
     if isinstance(meta, dict):
+        if source_type in {"metric", "metrics", "get_metrics"}:
+            metric_name = meta.get("metric_name") or meta.get("query")
+            metric_value = meta.get("value")
+            if metric_name not in (None, ""):
+                compact.setdefault("data", {})["metric"] = metric_name
+            if metric_value not in (None, ""):
+                try:
+                    compact.setdefault("data", {})["value"] = float(metric_value)
+                except (TypeError, ValueError):
+                    compact.setdefault("data", {})["value"] = metric_value
         useful_meta = {
             k: v
             for k, v in meta.items()
@@ -273,8 +281,11 @@ def aggregate_evidence_records(
                 val = parsed.get(num_key)
                 if val is None and num_key == "value":
                     val = meta.get("value")
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    fval = float(val)
+                if isinstance(val, (int, float, str)) and not isinstance(val, bool):
+                    try:
+                        fval = float(val)
+                    except (TypeError, ValueError):
+                        continue
                     numeric_buckets[num_key].append(fval)
                     if fval > max_metric_val:
                         max_metric_val = fval
@@ -334,6 +345,16 @@ def aggregate_evidence_records(
             if meta0.get("metric"):
                 summary_obj["metric"] = meta0.get("metric")
             summary_obj["sample_summary"] = str(first_rec.get("summary") or "")[:140]
+
+        if str(first_rec.get("source_type") or "") in {"metric", "metrics", "get_metrics"}:
+            metric_name = meta0.get("metric_name") or meta0.get("query")
+            if metric_name not in (None, ""):
+                summary_obj["metric"] = metric_name
+            if meta0.get("value") not in (None, ""):
+                try:
+                    summary_obj["latest_value"] = float(meta0["value"])
+                except (TypeError, ValueError):
+                    summary_obj["latest_value"] = meta0["value"]
 
         if environments:
             summary_obj["environments"] = environments[:3]

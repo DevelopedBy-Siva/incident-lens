@@ -116,6 +116,45 @@ def test_normalizer_supports_structured_json_text_empty_error_and_size_bound():
     assert "private-fixture-secret" not in json.dumps(safe)
 
 
+def test_normalizer_does_not_count_duplicate_json_text_twice_toward_size_bound():
+    payload = {"records": [{"message": "x" * 20} for _ in range(500)]}
+
+    class Duplicate:
+        structuredContent = payload
+        content = [TextContent(type="text", text=json.dumps(payload))]
+        isError = False
+
+    parsed = normalize_mcp_result(Duplicate())
+    assert parsed["truncated"] is False
+    assert parsed["structured_content"] == payload
+    assert parsed["text_content"] == []
+
+
+def test_large_tempo_trace_keeps_error_and_slowest_spans_with_partial_marker():
+    spans = [
+        {"spanId": str(index), "name": f"GET /health-{index}", "durationMs": index, "detail": "x" * 180}
+        for index in range(30)
+    ]
+    spans.extend([
+        {"spanId": "error-span", "name": "payment request error", "durationMs": 40, "detail": "failure" * 20},
+        {"spanId": "slow-span", "name": "POST /payment", "durationMs": 99_000, "detail": "slow" * 40},
+    ])
+
+    class Trace:
+        structuredContent = {"traceId": "a" * 32, "spans": spans}
+        content = []
+        isError = False
+
+    result = normalize_mcp_result(Trace(), max_chars=2500, prioritize_trace_spans=True)
+    assert result["partial"] is True
+    assert result["truncated"] is False
+    assert result["original_span_count"] == 32
+    kept_ids = {span["spanId"] for span in result["structured_content"]["spans"]}
+    assert "error-span" in kept_ids
+    assert "slow-span" in kept_ids
+    assert len(kept_ids) < 32
+
+
 def test_tools_list_follows_sdk_pagination_cursors():
     pages = [
         SimpleNamespace(

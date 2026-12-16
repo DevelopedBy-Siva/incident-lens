@@ -607,6 +607,7 @@ class ScenarioInvestigationManager:
             if live_project_id:
                 from app.control.models import ProjectIntegration
                 from app.serving.evidence_provider import GrafanaLiveProvider, resolve_project_grafana_config
+                from app.serving.grafana_mcp_provider import configured_grafana_mcp_sources
                 from app.serving.mcp_guardrails import ToolAuthorizationContext
                 from app.shared.schemas import IncidentInput
 
@@ -625,7 +626,11 @@ class ScenarioInvestigationManager:
                 allowed_services = tuple(dict.fromkeys(str(s).strip() for s in raw_scope if str(s).strip()))
                 if incident_input.source not in allowed_services:
                     raise RuntimeError("Affected service is outside the project's authorized Grafana service scope")
-                provider = GrafanaLiveProvider(project=project, incident=incident_input, grafana_config=grafana_config, allowed_services=allowed_services)
+                provider = GrafanaLiveProvider(
+                    project=project, incident=incident_input, grafana_config=grafana_config,
+                    allowed_services=allowed_services,
+                    available_sources=configured_grafana_mcp_sources(integrations),
+                )
                 auth_context = ToolAuthorizationContext.from_project_integrations(
                     project_id=live_project_id, workflow="investigation", integrations=integrations,
                     allowed_services=allowed_services, strict_mcp_intersection=True,
@@ -673,19 +678,49 @@ class ScenarioInvestigationManager:
                         on_event=_on_event,
                     )
                 else:
-                    report = run_agentic_investigation(
-                        provider,
-                        investigation_id=row.id,
-                        settings=settings,
-                        chat_model=chat_model,
-                        max_tool_calls=MAX_TOOL_CALLS,
-                        max_model_calls=MAX_MODEL_CALLS,
-                        timeout_seconds=MAX_INVESTIGATION_SECONDS,
-                        max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
-                        auth_context=auth_context,
-                        extra_secrets=extra_secrets,
-                        on_event=_on_event,
-                    )
+                    mcp_rows = [
+                        integration for integration in integrations
+                        if integration.enabled
+                        and integration.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+                        and str((integration.config_json or {}).get({
+                            "grafana_mcp": "mcp_endpoint",
+                            "supabase_mcp": "endpoint",
+                            "github_mcp": "server_url",
+                        }[integration.integration_type]) or "").strip()
+                    ]
+                    if mcp_rows:
+                        from app.serving.mcp_runtime import MCPSessionPool
+
+                        with MCPSessionPool() as mcp_runtime:
+                            report = run_agentic_investigation(
+                                provider,
+                                investigation_id=row.id,
+                                settings=settings,
+                                chat_model=chat_model,
+                                max_tool_calls=MAX_TOOL_CALLS,
+                                max_model_calls=MAX_MODEL_CALLS,
+                                timeout_seconds=MAX_INVESTIGATION_SECONDS,
+                                max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
+                                auth_context=auth_context,
+                                mcp_runtime=mcp_runtime,
+                                mcp_integrations=mcp_rows,
+                                extra_secrets=extra_secrets,
+                                on_event=_on_event,
+                            )
+                    else:
+                        report = run_agentic_investigation(
+                            provider,
+                            investigation_id=row.id,
+                            settings=settings,
+                            chat_model=chat_model,
+                            max_tool_calls=MAX_TOOL_CALLS,
+                            max_model_calls=MAX_MODEL_CALLS,
+                            timeout_seconds=MAX_INVESTIGATION_SECONDS,
+                            max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
+                            auth_context=auth_context,
+                            extra_secrets=extra_secrets,
+                            on_event=_on_event,
+                        )
             finally:
                 if hasattr(provider, "close"):
                     provider.close()

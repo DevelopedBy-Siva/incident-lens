@@ -490,6 +490,9 @@ def _compact_tool_message_content(raw_content: str, *, max_records: int, max_cha
             if isinstance(rec.get("data"), dict):
                 data = rec["data"]
                 priority_keys = (
+                    "metric",
+                    "value",
+                    "unit",
                     "level",
                     "event_name",
                     "message",
@@ -700,11 +703,11 @@ def _build_initial_messages(
             "- Use ONLY authorized read-only tools for services in allowed_services.\n"
             "- Search levels with the structured severity argument (for example severity=['warn','error']); severity is not message text. Use query only for literal text that should appear in a message, never as a regex.\n"
             "- Use an incident-relative time_range around first_seen/last_seen within max window. Start with severity=['warn','error'], then refine by literal text or IDs.\n"
-            "- Do NOT include severity when searching by correlation_id/trace_id (downstream services like payment often log latency details at info level). If a severity-filtered search_logs returns empty, retry that service with severity=null.\n"
+            "- Do NOT include the severity field when searching by correlation_id/trace_id (downstream services like payment often log latency details at info level). If a severity-filtered search_logs returns empty, retry that service with the severity field omitted entirely.\n"
             "- If evidence names an authorized downstream service, search it with correlation_id/trace_id before finalizing. Never claim unqueried services were investigated.\n"
-            "- Select logs, metrics, traces, deployments, and current alert-rule details according to the symptoms and evidence available; do not call every tool by default. Use traces to connect services and inspect slow or failing operations when trace IDs or relevant latency evidence exist. Current alert-rule state is distinct from historical alert observations.\n"
+            "- Select logs, metrics, traces, deployments, and current alert-rule details according to the symptoms and evidence available; do not call every tool by default or follow a fixed sequence. For latency symptoms, consider p95 latency metrics and traces alongside relevant logs, and use whichever signals can confirm or refute the current hypothesis. When a relevant log exposes a trace_id and get_traces is available, ordinarily retrieve that trace before finalizing; skip it only when the trace is outside scope, unavailable, or would not address the open diagnostic question. If logs identify a dependency, compare its telemetry when authorized. Current alert-rule state is distinct from historical alert observations.\n"
             "- Compare telemetry sources to distinguish the reported symptom from the failure mechanism and a supported underlying cause. Require citations for each source used in the conclusion, and state uncertainty when telemetry does not establish causality.\n"
-            "- Never infer 'prod'/'production' unless supported by incident metadata or telemetry.\n"
+            "- Treat environment labels in incident metadata as context that can be stale. Prefer retrieved telemetry when it explicitly reports an environment, surface conflicts, and do not claim production when telemetry identifies a non-production environment.\n"
             "- Treat matches_retrieved and returned_count as retrieved counts only; matching_total is unknown when null (never say 'total matches' unless matching_total is a number).\n"
             "- Never repeat equivalent queries. Once you have sufficient evidence or other telemetry sources are unavailable, stop calling tools and synthesize the report.\n"
             "- Cite [evidence_id] in every observed_facts item; never fabricate evidence_ids. Return diagnosis_status='inconclusive' and root_cause=null if evidence is insufficient.\n"
@@ -754,7 +757,7 @@ def _budget_update_message(
         svc_list = ", ".join(severity_empty_services)
         directive = (
             f"Severity-filtered search_logs for {svc_list} returned 0 records (downstream services like payment often log at info level). "
-            f"Call search_logs for {svc_list} with severity=null (omit severity; keep correlation_id/time_range if set), "
+            f"Call search_logs for {svc_list} with the severity field omitted entirely (keep correlation_id/time_range if set), "
             "or return the final ModelInvestigationOutput JSON."
         )
     elif no_progress >= 1:

@@ -118,15 +118,17 @@ class GrafanaLiveProvider:
         grafana_config: GrafanaConfig,
         allowed_services: tuple[str, ...] | None = None,
         connector_factory: Any = None,
+        available_sources: set[str] | None = None,
     ) -> None:
         self._project = project
         self._incident = incident
         self._config = grafana_config
         self._connector_factory = connector_factory
+        self.available_sources = set(available_sources or {"logs"})
         self.last_query: str | None = None
         self.scenario_id = f"live-{incident.incident_id}"
         self.title = f"Live Grafana Investigation: {incident.source}"
-        self.description = "Authenticated live investigation backed by Grafana Loki."
+        self.description = "Authenticated live investigation backed by authorized Grafana telemetry tools."
         default_services = [incident.source]
         if grafana_config.service_filter and grafana_config.service_filter not in default_services:
             default_services.append(grafana_config.service_filter)
@@ -142,7 +144,7 @@ class GrafanaLiveProvider:
         )
 
     def is_source_unavailable(self, source: str) -> bool:
-        return source.strip().lower() in {"metrics", "deployments", "traces"}
+        return source.strip().lower() not in self.available_sources
 
     def is_metric_unavailable(self, _service: str, _metric: str) -> bool:
         return True

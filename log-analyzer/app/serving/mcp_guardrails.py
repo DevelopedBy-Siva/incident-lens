@@ -553,7 +553,9 @@ def authorize_tool_call(
                     reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
                     tool_name=cleaned_name, provider=provider,
                 )
-            if cleaned_name not in authorized:
+            if cleaned_name not in authorized and not (
+                provider == "grafana_mcp" and remotely_approved
+            ):
                 return AuthorizationDecision(
                     allowed=False, event_type="tool_authorization_denied",
                     reason=f"Tool {cleaned_name!r} is not authorized for this project on {provider}.",

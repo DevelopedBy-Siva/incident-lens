@@ -84,12 +84,14 @@ function Settings() {
   const { settings, policies, investigations, saveSettings, clearIncidentData, deleteProject, loadError } = useAppData();
   const [form, setForm] = useState({
     user_email: "",
+    max_daily_investigations: "20",
     llm_provider: "groq",
     llm_model: "",
     llm_api_key: "",
     password: "",
   });
   const [openSections, setOpenSections] = useState({
+    limits: true,
     notifications: false,
     llm: false,
     safety: false,
@@ -121,6 +123,7 @@ function Settings() {
     setForm((current) => ({
       ...current,
       user_email: settings.user_email || "",
+      max_daily_investigations: String(settings.max_daily_investigations ?? 20),
       llm_provider: activeProvider,
       llm_model: initialModels[activeProvider] || providerDefaultModel(activeProvider),
       llm_api_key: "",
@@ -230,6 +233,7 @@ function Settings() {
     try {
       await saveSettings({
         user_email: form.user_email,
+        max_daily_investigations: Number(form.max_daily_investigations),
         llm_provider: form.llm_provider,
         llm_model: form.llm_model,
         llm_api_key: form.llm_api_key || undefined,
@@ -292,6 +296,44 @@ function Settings() {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="soft-card px-5">
+            <SectionHeader
+              title="Investigation limits"
+              description="Control how many investigations this project can start each day."
+              open={openSections.limits}
+              onToggle={() => toggleSection("limits")}
+            />
+            {openSections.limits && (
+              <div className="pb-5 space-y-3">
+                <div>
+                  <label
+                    htmlFor="max-daily-investigations"
+                    className="block text-xs text-google-muted mb-1"
+                  >
+                    Maximum daily investigations
+                  </label>
+                  <input
+                    id="max-daily-investigations"
+                    type="number"
+                    name="max_daily_investigations"
+                    min="1"
+                    max="100"
+                    step="1"
+                    required
+                    disabled={settings.is_test}
+                    value={form.max_daily_investigations}
+                    onChange={handleChange}
+                    className="w-full sm:w-40 px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm disabled:opacity-60"
+                  />
+                  <p className="mt-1.5 text-[11px] text-google-muted">
+                    Set a value from 1 to 100.
+                    {settings.is_test ? " Test project settings are read-only." : ""}
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="soft-card px-5">
             <SectionHeader
               title="Notifications"
