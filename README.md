@@ -54,6 +54,21 @@ Start the live application and telemetry stack against the hosted databases:
 docker compose up --build -d
 ```
 
+The stack includes the official Grafana MCP server (`grafana/mcp-grafana:2.7.0`) at the private Streamable HTTP endpoint `http://grafana-mcp:8000/mcp`. The small derived image adds `curl` only for the documented `/healthz` Compose probe; the Grafana MCP binary remains the official image binary. No host port is published. Create a dedicated Grafana service account for the ShopEasy observability project, grant it read and datasource query permissions only for the ShopEasy Loki, Prometheus, and Tempo data sources plus alert-rule read access in the ShopEasy folder, and set its token as `GRAFANA_MCP_SERVICE_ACCOUNT_TOKEN` in the root `.env`. Set a separate random `GRAFANA_MCP_TRANSPORT_TOKEN` there; for example, generate each token with `openssl rand -hex 32`. Do not reuse an IncidentLens platform credential. The Grafana service-account token authenticates Grafana MCP to Grafana. The transport token authenticates IncidentLens to the MCP server; copy that same transport token into the integration's optional MCP transport bearer field. The existing Grafana API token field is for the preserved direct API connector and is not used as the MCP server credential.
+
+The MCP service is pinned to Grafana MCP v2.7.0 and connects to the existing Grafana 11.4 instance. Its read-only category allowlist is Loki, Prometheus, Tempo, alerting, and datasource discovery. Grafana MCP applies Loki `service_name` and Prometheus `job="shopeasy"` restrictions and 24-hour query guardrails, with write, generic API, and generic datasource-query paths disabled. Tempo features depend on the deployed Grafana/Tempo APIs and are only available when the server advertises compatible tools. The local endpoint is intended for the ShopEasy demo project; do not share its service account or endpoint with unrelated projects.
+
+For the IncidentLens project integration, use `http://grafana-mcp:8000/mcp` as the Grafana MCP Endpoint when the backend runs in this Compose network. Use the existing Connect/refresh action to discover the server's real tool schemas and datasource UIDs, then explicitly approve the investigation tools the project needs. A datasource UID is filled automatically when discovery finds exactly one datasource of that type; select the intended UID in the integration if more than one matches. Set the authorized service names there as well. The remote Grafana service account is not per-project isolation: deploy a dedicated Grafana MCP instance and Grafana service account for each project requiring separate telemetry access.
+
+After configuring the saved integration and starting the stack, run the no-LLM diagnostic against the existing Checkout latency incident. It reads the project's saved integration and incident from the application database, then calls only registered IncidentLens tools through the shared MCP runtime:
+
+```sh
+docker compose exec log-analyzer python scripts/diagnose_grafana_mcp.py \
+  --project-id <project-id> --incident-id INC-11703211
+```
+
+The diagnostic reports discovered and approved remote tools, sanitized arguments, counts, evidence IDs, and service/datasource/write rejection checks. It exits nonzero if it cannot retrieve historical evidence or an authorization regression appears. Do not pass evaluation ground truth or expected diagnosis to this script.
+
 Start the IncidentLens React app in a second terminal:
 
 ```sh

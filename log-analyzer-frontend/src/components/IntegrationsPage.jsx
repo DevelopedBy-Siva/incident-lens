@@ -23,6 +23,59 @@ const INTEGRATION_ICONS = {
   langsmith: Sparkles,
 };
 
+const GRAFANA_INVESTIGATION_CAPABILITIES = [
+  {
+    key: "logs",
+    label: "Log search",
+    description: "Search application logs and error events.",
+    tools: ["query_loki_logs"],
+  },
+  {
+    key: "metrics",
+    label: "Metrics",
+    description: "Query service performance and health metrics.",
+    tools: ["query_prometheus"],
+  },
+  {
+    key: "trace_search",
+    label: "Trace search",
+    description: "Find relevant distributed traces.",
+    tools: ["search_tempo_traces"],
+  },
+  {
+    key: "trace_details",
+    label: "Trace details",
+    description: "Inspect spans and service dependencies.",
+    tools: ["get_tempo_trace"],
+  },
+  {
+    key: "alerts",
+    label: "Alert details",
+    description: "Inspect alert conditions and rules.",
+    tools: ["alerting_rules_read"],
+  },
+];
+
+function grafanaCapabilityOptions(tools = []) {
+  const discovered = new Map(tools.map((tool) => [tool.name, tool]));
+  return GRAFANA_INVESTIGATION_CAPABILITIES.map((capability) => ({
+    ...capability,
+    tools: capability.tools
+      .map((name) => discovered.get(name))
+      .filter((tool) => tool && !tool.platform_locked && !tool.disabled_by_default),
+  })).filter((capability) => capability.tools.length > 0);
+}
+
+function integrationSignalLabels(item) {
+  if (item?.key !== "grafana_mcp") return [];
+  const labels = new Map([
+    ["logs", "Logs"], ["metrics", "Metrics"],
+    ["trace_search", "Traces"], ["trace_details", "Traces"],
+    ["alerts", "Alerts"],
+  ]);
+  return [...new Set(grafanaCapabilityOptions(item.config?.tools || []).map(({ key }) => labels.get(key)))];
+}
+
 function integrationDescription(item) {
   if (item?.key === "supabase_mcp") return "Customer application database";
   return item?.description || "";
@@ -99,6 +152,7 @@ function buildDraftConfig(item) {
     cloned.repositories_text = cloned.repositories.join(", ");
   }
   delete cloned.webhook_secret;
+  delete cloned.auth_headers;
   return cloned;
 }
 
@@ -143,6 +197,12 @@ function IntegrationsPage() {
 
   const activeIntegration =
     integrations.find((item) => item.key === activeKey) || null;
+  const activeDiscoveredTools = Array.isArray(activeIntegration?.config?.tools)
+    ? activeIntegration.config.tools
+    : [];
+  const activeGrafanaCapabilities = activeIntegration?.key === "grafana_mcp"
+    ? grafanaCapabilityOptions(activeDiscoveredTools)
+    : [];
   const hasWebhookSecret = Boolean(activeIntegration?.config?.webhook_secret);
   const canManageWebhookSecret = Boolean(
     hasWebhookSecret &&
@@ -162,9 +222,10 @@ function IntegrationsPage() {
   };
 
   const closeModal = () => {
-    if (connecting || connectionSuccess) return;
+    if (connecting) return;
     setActiveKey(null);
     setConnectionMessage("");
+    setConnectionSuccess(false);
     setWebhookSecret("");
     setWebhookSecretRevealed(false);
   };
@@ -203,13 +264,6 @@ function IntegrationsPage() {
         return;
       }
       setConnectionSuccess(true);
-      window.setTimeout(() => {
-        setActiveKey(null);
-        setConnectionMessage("");
-        setConnectionSuccess(false);
-        setWebhookSecret("");
-        setWebhookSecretRevealed(false);
-      }, 2000);
     } catch (requestError) {
       setConnectionMessage(requestError.response?.data?.detail || "Could not connect this integration.");
     } finally {
@@ -374,13 +428,68 @@ function IntegrationsPage() {
             </p>
           </div>
           <SecretField
-            label="Service Account Token"
+            label="Grafana API service account token (direct API)"
             id="grafana-service-account-token"
             value={draftConfig.auth_token}
             onChange={(val) => updateField("auth_token", val)}
             placeholder="glsa_..."
             required
           />
+          <SecretField
+            label="MCP transport bearer token (optional)"
+            id="grafana-mcp-transport-token"
+            value={draftConfig.mcp_auth_token}
+            onChange={(val) => updateField("mcp_auth_token", val)}
+            placeholder="Only required when the MCP endpoint is protected by a bearer-token proxy"
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {["loki", "prometheus", "tempo"].map((source) => {
+              const field = `${source}_datasource_uid`;
+              const discovered = (draftConfig.discovered_datasources || []).filter(
+                (datasource) => String(datasource.type || "").toLowerCase() === source,
+              );
+              return (
+                <div key={field}>
+                  <FieldLabel id={`grafana-${field}`}>{source[0].toUpperCase() + source.slice(1)} datasource UID</FieldLabel>
+                  {discovered.length > 0 ? (
+                    <select
+                      id={`grafana-${field}`}
+                      value={draftConfig[field] || ""}
+                      onChange={(e) => updateField(field, e.target.value)}
+                      className={`${INPUT_CLASS} font-mono`}
+                    >
+                      <option value="">Choose discovered datasource</option>
+                      {discovered.map((datasource) => (
+                        <option key={datasource.uid} value={datasource.uid}>
+                          {datasource.name || datasource.uid} ({datasource.uid})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id={`grafana-${field}`}
+                      type="text"
+                      value={draftConfig[field] || ""}
+                      onChange={(e) => updateField(field, e.target.value)}
+                      placeholder={source}
+                      className={`${INPUT_CLASS} font-mono`}
+                    />
+                  )}
+                </div>
+              );
+            })}
+            <div>
+              <FieldLabel id="grafana-alert-folder-uid">Alert folder UID</FieldLabel>
+              <input
+                id="grafana-alert-folder-uid"
+                type="text"
+                value={draftConfig.alert_folder_uid || ""}
+                onChange={(e) => updateField("alert_folder_uid", e.target.value)}
+                placeholder="Project alert folder UID"
+                className={`${INPUT_CLASS} font-mono`}
+              />
+            </div>
+          </div>
           <div className="rounded-xl border border-google-border bg-google-subtle p-3 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-google-muted">
@@ -650,6 +759,10 @@ function IntegrationsPage() {
             const discoveredTools = Array.isArray(item.config?.tools)
               ? item.config.tools
               : [];
+            const signalLabels = integrationSignalLabels(item);
+            const supportedCount = item.key === "grafana_mcp"
+              ? grafanaCapabilityOptions(discoveredTools).length
+              : discoveredTools.filter((tool) => !tool.platform_locked && !tool.disabled_by_default).length;
             return (
               <button
                 key={item.key}
@@ -673,16 +786,23 @@ function IntegrationsPage() {
                     <p className="text-xs text-google-muted mt-1">
                       {integrationDescription(item)}
                     </p>
-                    {item.connected && discoveredTools.length > 0 && (
-                      <p className="mt-3 text-xs leading-relaxed text-google-muted">
-                        <span className="font-medium text-google-text">Tools: </span>
-                        <span className="font-mono">
-                          {discoveredTools.map((tool) => tool.name).join(", ")}
-                        </span>
-                      </p>
-                    )}
                   </div>
                 </div>
+
+                {item.key === "grafana_mcp" && item.connected && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap gap-1.5">
+                      {signalLabels.map((label) => (
+                        <span key={label} className="rounded-full bg-google-chip px-2.5 py-1 text-[11px] font-medium text-google-text">
+                          {label}
+                        </span>
+                      ))}
+                    </div>
+                    <p className="text-xs text-google-muted">
+                      {discoveredTools.length} discovered tools · {supportedCount} supported investigation capabilities
+                    </p>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between pt-2 border-t border-google-border">
                   <span
@@ -697,7 +817,7 @@ function IntegrationsPage() {
                         item.connected ? "bg-emerald-400" : "bg-google-muted"
                       }`}
                     />
-                    {item.connected ? "Connected" : "Not connected"}
+                    {item.connected ? (item.key === "grafana_mcp" ? "Connection healthy" : "Connected") : "Not connected"}
                   </span>
                   <span className="text-xs font-medium text-white">
                     {item.connected ? "Configure" : "Connect"}
@@ -747,6 +867,102 @@ function IntegrationsPage() {
             >
               {renderFields(activeIntegration.key)}
 
+              {activeIntegration.key === "grafana_mcp" && activeDiscoveredTools.length > 0 && (
+                <fieldset className="rounded-xl border border-google-border bg-google-subtle p-4 space-y-4">
+                  <legend className="px-2 text-sm font-semibold text-google-text">Authorized investigation capabilities</legend>
+                  <p className="text-xs text-google-muted">Select the capabilities the investigation agent may use. Unsupported and restricted tools stay blocked by platform policy.</p>
+                  <div className="space-y-4">
+                    {activeGrafanaCapabilities.map((capability) => {
+                      const selected = Array.isArray(draftConfig.authorized_mcp_tools)
+                        ? draftConfig.authorized_mcp_tools
+                        : [];
+                      const isChecked = capability.tools.some((tool) => selected.includes(tool.name));
+                      const capabilityToolNames = capability.tools.map((tool) => tool.name);
+                      return (
+                        <label key={capability.key} className="flex items-start gap-3 text-sm text-google-text">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={(event) => updateField(
+                              "authorized_mcp_tools",
+                              event.target.checked
+                                ? [...new Set([...selected, ...capabilityToolNames])]
+                                : selected.filter((name) => !capabilityToolNames.includes(name)),
+                            )}
+                            className="mt-0.5 h-4 w-4 accent-emerald-500"
+                          />
+                          <span>
+                            <span className="block font-semibold">{capability.label}</span>
+                            <span className="mt-0.5 block text-xs text-google-muted">{capability.description}</span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="border-t border-google-border pt-3 text-xs text-google-muted">
+                    <span className="inline-flex items-center gap-2">
+                      <span aria-hidden="true">◈</span>
+                      Unsupported and restricted tools are automatically blocked by platform policy.
+                    </span>
+                  </div>
+                  <details className="group border-t border-google-border pt-3">
+                    <summary className="cursor-pointer list-none text-xs font-medium text-google-muted hover:text-google-text">
+                      <span className="mr-2 inline-block transition-transform group-open:rotate-90">›</span>
+                      Advanced: Discovered tools ({activeDiscoveredTools.length})
+                    </summary>
+                    <ul className="mt-3 max-h-56 space-y-2 overflow-y-auto">
+                      {activeDiscoveredTools.map((tool) => {
+                        const locked = tool.platform_locked || tool.disabled_by_default;
+                        const authorized = (draftConfig.authorized_mcp_tools || []).includes(tool.name);
+                        return (
+                          <li key={tool.name} className="flex items-start justify-between gap-3 text-xs">
+                            <span className="font-mono text-google-text">{tool.name}</span>
+                            <span className={`shrink-0 ${locked ? "text-google-muted" : "text-emerald-400"}`}>
+                              {locked ? "Blocked by platform policy" : (authorized ? "Authorized" : "Supported")}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </details>
+                </fieldset>
+              )}
+
+              {activeIntegration.key !== "grafana_mcp" && activeDiscoveredTools.length > 0 && (
+                <details className="rounded-xl border border-google-border p-3">
+                  <summary className="cursor-pointer text-sm font-semibold text-google-text">
+                    Authorized investigation tools ({activeDiscoveredTools.length})
+                  </summary>
+                  <div className="mt-3 space-y-2">
+                    {activeDiscoveredTools.map((tool) => {
+                      const selected = Array.isArray(draftConfig.authorized_mcp_tools)
+                        ? draftConfig.authorized_mcp_tools
+                        : [];
+                      const locked = tool.platform_locked || tool.disabled_by_default;
+                      return (
+                        <label key={tool.name} className="flex items-start gap-2 text-xs text-google-text">
+                          <input
+                            type="checkbox"
+                            checked={selected.includes(tool.name)}
+                            disabled={locked}
+                            onChange={(event) => updateField(
+                              "authorized_mcp_tools",
+                              event.target.checked
+                                ? [...new Set([...selected, tool.name])]
+                                : selected.filter((name) => name !== tool.name),
+                            )}
+                          />
+                          <span>
+                            <span className="font-mono">{tool.name}</span>
+                            <span className="block text-[11px] text-google-muted">{tool.platform_locked ? "Blocked by platform policy" : tool.description}</span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </details>
+              )}
+
               {connectionMessage && (
                 <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300 flex items-center gap-2">
                   <span>{connectionMessage}</span>
@@ -776,10 +992,10 @@ function IntegrationsPage() {
                   <button
                     type="button"
                     onClick={closeModal}
-                    disabled={connecting || connectionSuccess}
+                    disabled={connecting}
                     className="rounded-lg border border-google-border px-3 py-2 text-xs font-medium text-google-muted hover:bg-google-hover hover:text-white"
                   >
-                    Cancel
+                    {connectionSuccess ? "Close" : "Cancel"}
                   </button>
                   <button
                     type="submit"

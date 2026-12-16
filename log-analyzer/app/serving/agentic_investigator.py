@@ -41,6 +41,7 @@ from app.serving.mcp_guardrails import (
 )
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.tools import build_investigation_tools
+from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.triage import classify
 from app.shared.incident_policy import POLICY_TEXT, POLICY_VERSION, SYSTEM_PROMPT
 from app.shared.langsmith import langsmith_run_config, sanitize_payload, trace_stage, trace_workflow
@@ -74,7 +75,7 @@ MAX_TOOL_TIMEOUT_SECONDS = DEFAULT_TOOL_TIMEOUT_SECONDS
 MAX_TOTAL_TOKENS = DEFAULT_MAX_TOTAL_TOKENS
 MAX_RETRIES_PER_FAILED_TOOL = 1
 LANGGRAPH_RECURSION_LIMIT = 40
-REGISTERED_TOOL_NAMES = ("search_logs", "get_metrics", "get_deployments", "get_traces")
+REGISTERED_TOOL_NAMES = ("search_logs", "get_metrics", "get_deployments", "get_traces", "get_alert_details")
 FINAL_REPORT_RESERVED_OUTPUT_TOKENS = 1200
 REPAIR_RESERVED_TOKENS = 1200
 MIN_STEP_OUTPUT_TOKENS = 256
@@ -701,6 +702,8 @@ def _build_initial_messages(
             "- Use an incident-relative time_range around first_seen/last_seen within max window. Start with severity=['warn','error'], then refine by literal text or IDs.\n"
             "- Do NOT include severity when searching by correlation_id/trace_id (downstream services like payment often log latency details at info level). If a severity-filtered search_logs returns empty, retry that service with severity=null.\n"
             "- If evidence names an authorized downstream service, search it with correlation_id/trace_id before finalizing. Never claim unqueried services were investigated.\n"
+            "- Select logs, metrics, traces, deployments, and current alert-rule details according to the symptoms and evidence available; do not call every tool by default. Use traces to connect services and inspect slow or failing operations when trace IDs or relevant latency evidence exist. Current alert-rule state is distinct from historical alert observations.\n"
+            "- Compare telemetry sources to distinguish the reported symptom from the failure mechanism and a supported underlying cause. Require citations for each source used in the conclusion, and state uncertainty when telemetry does not establish causality.\n"
             "- Never infer 'prod'/'production' unless supported by incident metadata or telemetry.\n"
             "- Treat matches_retrieved and returned_count as retrieved counts only; matching_total is unknown when null (never say 'total matches' unless matching_total is a number).\n"
             "- Never repeat equivalent queries. Once you have sufficient evidence or other telemetry sources are unavailable, stop calling tools and synthesize the report.\n"
@@ -817,6 +820,8 @@ def build_agentic_investigation_graph(
     max_total_tokens: int = MAX_TOTAL_TOKENS,
     max_retries_per_failed_tool: int = MAX_RETRIES_PER_FAILED_TOOL,
     auth_context: ToolAuthorizationContext | None = None,
+    mcp_runtime: MCPSessionPool | None = None,
+    mcp_integrations: Sequence[Any] = (),
     extra_secrets: Sequence[str] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ):
@@ -831,6 +836,8 @@ def build_agentic_investigation_graph(
             workflow_name=WORKFLOW_NAME,
             model_name=resolved_settings.model,
             auth_context=auth_context,
+            mcp_runtime=mcp_runtime,
+            mcp_integrations=mcp_integrations,
             tool_timeout_seconds=tool_timeout_seconds,
             extra_secrets=extra_secrets,
         )
@@ -963,6 +970,8 @@ def build_agentic_investigation_graph(
             workflow_name=WORKFLOW_NAME,
             model_name=resolved_settings.model,
             auth_context=auth_context,
+            mcp_runtime=mcp_runtime,
+            mcp_integrations=mcp_integrations,
             tool_timeout_seconds=tool_timeout_seconds,
             extra_secrets=extra_secrets,
         )
@@ -1614,6 +1623,8 @@ def build_agentic_investigation_graph(
             workflow_name=WORKFLOW_NAME,
             model_name=resolved_settings.model,
             auth_context=auth_context,
+            mcp_runtime=mcp_runtime,
+            mcp_integrations=mcp_integrations,
             tool_timeout_seconds=tool_timeout_seconds,
             extra_secrets=extra_secrets,
         )
@@ -2488,6 +2499,8 @@ def run_agentic_investigation(
     max_retries_per_failed_tool: int = MAX_RETRIES_PER_FAILED_TOOL,
     recursion_limit: int = LANGGRAPH_RECURSION_LIMIT,
     auth_context: ToolAuthorizationContext | None = None,
+    mcp_runtime: MCPSessionPool | None = None,
+    mcp_integrations: Sequence[Any] = (),
     extra_secrets: Sequence[str] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> InvestigationReport:
@@ -2509,6 +2522,8 @@ def run_agentic_investigation(
         max_total_tokens=max_total_tokens,
         max_retries_per_failed_tool=max_retries_per_failed_tool,
         auth_context=auth_context,
+        mcp_runtime=mcp_runtime,
+        mcp_integrations=mcp_integrations,
         extra_secrets=extra_secrets,
         on_event=on_event,
     )

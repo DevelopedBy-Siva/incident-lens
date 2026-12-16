@@ -19,7 +19,12 @@ from app.data.ingestion.log_source import (
     LogSourceError,
 )
 from app.serving.mcp_guardrails import sanitize_mcp_tools_for_storage
-from app.serving.mcp_discovery import MCPDiscoveryError, discover_mcp_tools
+from app.serving.mcp_discovery import (
+    MCPDiscoveryError,
+    discover_grafana_tools_and_datasources,
+    discover_mcp_tools,
+)
+from app.serving.mcp_runtime import build_auth_headers
 from app.shared.database import SessionLocal, get_db
 
 router = APIRouter()
@@ -33,21 +38,21 @@ INTEGRATION_CATALOG: tuple[dict[str, Any], ...] = (
         "name": "Grafana MCP",
         "description": "Observability alerts, logs, metrics, and traces",
         "required": True,
-        "secret_fields": ("auth_token", "webhook_secret"),
+        "secret_fields": ("auth_token", "auth_headers", "mcp_auth_token", "mcp_auth_headers", "webhook_secret"),
     },
     {
         "key": "supabase_mcp",
         "name": "Supabase MCP",
         "description": "Customer application database",
         "required": False,
-        "secret_fields": ("auth_token",),
+        "secret_fields": ("auth_token", "auth_headers"),
     },
     {
         "key": "github_mcp",
         "name": "GitHub MCP",
         "description": "Code investigation and draft pull requests",
         "required": False,
-        "secret_fields": ("auth_token",),
+        "secret_fields": ("auth_token", "auth_headers"),
     },
     {
         "key": "langsmith",
@@ -127,7 +132,26 @@ def _refresh_tool_catalog(row: ProjectIntegration) -> str | None:
         return error
 
     try:
-        discovered = discover_mcp_tools(endpoint, str(config.get("auth_token") or ""))
+        if row.integration_type == "grafana_mcp":
+            discovered, data_sources = discover_grafana_tools_and_datasources(
+                endpoint, headers=build_auth_headers(config, row.integration_type),
+            )
+            config["discovered_datasources"] = data_sources
+            type_fields = {
+                "loki": "loki_datasource_uid",
+                "prometheus": "prometheus_datasource_uid",
+                "tempo": "tempo_datasource_uid",
+            }
+            for ds_type, field_name in type_fields.items():
+                matches = [item["uid"] for item in data_sources if item.get("type", "").lower() == ds_type]
+                if not config.get(field_name) and len(matches) == 1:
+                    config[field_name] = matches[0]
+        else:
+            discovered = discover_mcp_tools(
+                endpoint,
+                str(config.get("auth_token") or ""),
+                headers=build_auth_headers(config, row.integration_type),
+            )
     except MCPDiscoveryError as exc:
         config["tools_discovery_error"] = str(exc)[:500]
         config["server_tool_names"] = []
@@ -135,7 +159,8 @@ def _refresh_tool_catalog(row: ProjectIntegration) -> str | None:
         row.config_json = config
         return str(exc)[:500]
 
-    config["tools"] = sanitize_mcp_tools_for_storage(row.integration_type, discovered)
+    approved = config.get("authorized_mcp_tools") or []
+    config["tools"] = sanitize_mcp_tools_for_storage(row.integration_type, discovered, approved)
     config["server_tool_names"] = [tool["name"] for tool in config["tools"]]
     config.pop("server_exposed_tools", None)
     config["tools_source"] = "mcp_discovery"
@@ -144,6 +169,22 @@ def _refresh_tool_catalog(row: ProjectIntegration) -> str | None:
     row.config_json = config
     row.last_verified_at = now
     return None
+
+
+def _persist_catalog_refresh(detached_row: ProjectIntegration, session: Session | None = None) -> None:
+    """Persist a catalog result after the remote request, using a fresh DB session."""
+    db = session or SessionLocal()
+    owns_session = session is None
+    try:
+        row = db.query(ProjectIntegration).filter(ProjectIntegration.id == detached_row.id).first()
+        if row is None:
+            return
+        row.config_json = dict(detached_row.config_json or {})
+        row.last_verified_at = detached_row.last_verified_at
+        db.commit()
+    finally:
+        if owns_session:
+            db.close()
 
 
 def refresh_all_mcp_tool_catalogs() -> None:
@@ -155,35 +196,39 @@ def refresh_all_mcp_tool_catalogs() -> None:
             .filter(ProjectIntegration.enabled.is_(True))
             .all()
         )
-        refreshed = 0
+        detached_rows = []
         for row in rows:
             if row.integration_type not in MCP_INTEGRATION_ENDPOINTS:
                 continue
             endpoint_field = MCP_INTEGRATION_ENDPOINTS[row.integration_type]
             if not str((row.config_json or {}).get(endpoint_field) or "").strip():
                 continue
-            try:
-                error = _refresh_tool_catalog(row)
-                db.commit()
-                if error:
-                    logger.warning(
-                        "MCP catalog refresh failed for project %s integration %s: %s",
-                        row.project_id,
-                        row.integration_type,
-                        error,
-                    )
-                else:
-                    refreshed += 1
-            except Exception:
-                db.rollback()
-                logger.exception(
-                    "MCP catalog refresh failed for project %s integration %s",
-                    row.project_id,
-                    row.integration_type,
-                )
-        logger.info("MCP startup discovery completed for %d integration(s)", refreshed)
+            detached_rows.append(row)
+        db.expunge_all()
     finally:
         db.close()
+
+    refreshed = 0
+    for row in detached_rows:
+        try:
+            error = _refresh_tool_catalog(row)
+            _persist_catalog_refresh(row)
+            if error:
+                logger.warning(
+                    "MCP catalog refresh failed for project %s integration %s: %s",
+                    row.project_id,
+                    row.integration_type,
+                    error,
+                )
+            else:
+                refreshed += 1
+        except Exception:
+            logger.exception(
+                "MCP catalog refresh failed for project %s integration %s",
+                row.project_id,
+                row.integration_type,
+            )
+    logger.info("MCP startup discovery completed for %d integration(s)", refreshed)
 
 
 def _merge_secrets(
@@ -195,6 +240,11 @@ def _merge_secrets(
     for k, v in incoming.items():
         if k in secret_fields:
             if v is None or _is_masked(v):
+                continue
+            if k == "auth_headers":
+                if not isinstance(v, dict):
+                    continue
+                merged[k] = {str(name).strip(): str(value).strip() for name, value in v.items()}
                 continue
             cleaned = str(v).strip()
             if cleaned:
@@ -251,7 +301,9 @@ def _build_view(
 
     if key in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
         discovered_tools = stored.get("tools") if stored.get("tools_source") == "mcp_discovery" else []
-        config["tools"] = sanitize_mcp_tools_for_storage(key, discovered_tools)
+        config["tools"] = sanitize_mcp_tools_for_storage(
+            key, discovered_tools, stored.get("authorized_mcp_tools") or []
+        )
     else:
         config.pop("tools", None)
     if key == "langsmith":
@@ -264,6 +316,10 @@ def _build_view(
         config.setdefault("loki_url", "")
         config.setdefault("mcp_endpoint", "")
         config.setdefault("service", "")
+        config.setdefault("loki_datasource_uid", "")
+        config.setdefault("prometheus_datasource_uid", "")
+        config.setdefault("tempo_datasource_uid", "")
+        config.setdefault("alert_folder_uid", "")
         config["webhook_url"] = f"/api/webhooks/grafana/{project.id}"
         direct_connection_configured = bool(
             str(stored.get("grafana_url") or "").strip()
@@ -333,6 +389,7 @@ def list_integrations(
         .all()
     }
     dirty = False
+    refresh_rows: list[ProjectIntegration] = []
     for key, row in rows.items():
         config = dict(row.config_json or {})
         if key == "grafana_mcp" and not str(config.get("webhook_secret") or "").strip():
@@ -346,10 +403,27 @@ def list_integrations(
             and str(config.get(endpoint_field) or "").strip()
             and _catalog_is_stale(config)
         ):
-            _refresh_tool_catalog(row)
+            refresh_rows.append(row)
             dirty = True
     if dirty:
         db.commit()
+    db.expunge_all()
+    db.close()
+    for row in refresh_rows:
+        _refresh_tool_catalog(row)
+        _persist_catalog_refresh(row, db)
+    # Read the completed snapshots in a fresh session after all network calls.
+    read_db = db
+    try:
+        rows = {
+            row.integration_type: row
+            for row in read_db.query(ProjectIntegration)
+            .filter(ProjectIntegration.project_id == project.id)
+            .all()
+        }
+        read_db.expunge_all()
+    finally:
+        read_db.close()
     items = [
         _build_view(meta, project, rows.get(meta["key"]))
         for meta in INTEGRATION_CATALOG
@@ -465,6 +539,12 @@ def update_integration(
             r.strip() for r in merged["repositories"].split(",") if r.strip()
         ]
 
+    if integration_key in MCP_INTEGRATION_ENDPOINTS:
+        requested = body.config.get("authorized_mcp_tools", existing_cfg.get("authorized_mcp_tools", []))
+        if not isinstance(requested, list):
+            requested = []
+        merged["authorized_mcp_tools"] = sorted({str(name).strip() for name in requested if str(name).strip()})
+
     if integration_key == "langsmith" and body.enabled:
         _verify_langsmith_connection(merged)
 
@@ -479,6 +559,12 @@ def update_integration(
             != str(merged.get(endpoint_field) or "").strip()
             or str(existing_cfg.get("auth_token") or "")
             != str(merged.get("auth_token") or "")
+            or dict(existing_cfg.get("auth_headers") or {})
+            != dict(merged.get("auth_headers") or {})
+            or str(existing_cfg.get("mcp_auth_token") or "")
+            != str(merged.get("mcp_auth_token") or "")
+            or dict(existing_cfg.get("mcp_auth_headers") or {})
+            != dict(merged.get("mcp_auth_headers") or {})
         )
         catalog_is_current = (
             existing_cfg.get("tools_source") == "mcp_discovery"
@@ -487,7 +573,9 @@ def update_integration(
         discovered_tools = existing_cfg.get("tools") or []
         if not catalog_is_current:
             discovered_tools = []
-        merged["tools"] = sanitize_mcp_tools_for_storage(integration_key, discovered_tools)
+        merged["tools"] = sanitize_mcp_tools_for_storage(
+            integration_key, discovered_tools, merged.get("authorized_mcp_tools") or []
+        )
         merged["server_tool_names"] = [tool["name"] for tool in discovered_tools]
         merged.pop("server_exposed_tools", None)
         if catalog_is_current:
@@ -518,9 +606,7 @@ def update_integration(
     has_mcp_endpoint = bool(
         str(merged.get(MCP_INTEGRATION_ENDPOINTS.get(integration_key, "")) or "").strip()
     )
-    if body.enabled and integration_key in MCP_INTEGRATION_ENDPOINTS and has_mcp_endpoint:
-        discovery_error = _refresh_tool_catalog(row)
-    elif integration_key == "grafana_mcp" and not has_mcp_endpoint:
+    if integration_key == "grafana_mcp" and not has_mcp_endpoint:
         # Grafana's direct API/Loki integration works without Grafana MCP.
         # Do not turn an omitted optional MCP endpoint into a connection error.
         saved_config = dict(row.config_json or {})
@@ -529,7 +615,22 @@ def update_integration(
         row.config_json = saved_config
 
     db.commit()
-    db.refresh(row)
+    if body.enabled and integration_key in MCP_INTEGRATION_ENDPOINTS and has_mcp_endpoint:
+        # Commit config first, release its DB connection during the remote MCP call,
+        # then persist the catalog in a fresh transaction.
+        db.expunge(row)
+        db.close()
+        discovery_error = _refresh_tool_catalog(row)
+        _persist_catalog_refresh(row, db)
+        read_db = db
+        try:
+            row = read_db.query(ProjectIntegration).filter(ProjectIntegration.id == row.id).first()
+            if row is not None:
+                read_db.expunge(row)
+        finally:
+            read_db.close()
+    else:
+        db.refresh(row)
     return {
         "integration": _build_view(meta, project, row),
         "connect_error": discovery_error,

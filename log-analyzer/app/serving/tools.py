@@ -26,6 +26,14 @@ from app.serving.mcp_guardrails import (
     authorize_tool_call,
     build_guardrail_event,
 )
+from app.serving.mcp_runtime import MCPSessionPool, execute_authorized_integration_tool
+from app.serving.grafana_mcp_provider import (
+    DATASOURCE_CONFIG_KEYS,
+    GrafanaMCPMappingError,
+    build_remote_arguments,
+    normalize_grafana_response,
+    select_remote_tool,
+)
 from app.shared.incident_policy import POLICY_VERSION
 from app.shared.langsmith import sanitize_payload, sanitize_sensitive_text, trace_tool_call
 from app.shared.schemas import EvidenceRecord, ToolOutcomeStatus, ToolResult
@@ -97,6 +105,14 @@ class GetTracesInput(BaseModel):
 
     service: str = Field(description="In-scope service name to query distributed traces for.")
     time_range: TimeRange = Field(description="Bounded query time window.")
+    trace_id: str | None = Field(default=None, description="Optional trace ID to retrieve directly when the Grafana MCP server advertises trace-by-ID retrieval.")
+
+
+class GetAlertDetailsInput(BaseModel):
+    """Arguments for project and service scoped alert rule reads."""
+
+    service: str = Field(description="Authorized service whose alert rule state is being inspected.")
+    rule_id: str | None = Field(default=None, description="Optional Grafana alert rule UID. Omit to list rules in the configured scoped folder.")
 
 
 def _utc(dt: datetime) -> datetime:
@@ -355,11 +371,131 @@ def build_investigation_tools(
     workflow_name: str = "investigation_tools",
     model_name: str = "deterministic",
     auth_context: ToolAuthorizationContext | None = None,
+    mcp_runtime: MCPSessionPool | None = None,
+    mcp_integrations: Sequence[Any] = (),
     tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT,
     extra_secrets: Sequence[str] = (),
     max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
 ) -> list[StructuredTool]:
     """Build the four read-only LangChain tools bound to a telemetry provider."""
+
+    grafana_mcp = next(
+        (
+            row for row in mcp_integrations
+            if getattr(row, "integration_type", None) == "grafana_mcp"
+            and bool(getattr(row, "enabled", False))
+            and str((getattr(row, "config_json", None) or {}).get("mcp_endpoint") or "").strip()
+        ),
+        None,
+    )
+
+    def _execute_remote_mcp(tool_name: str, arguments: dict[str, Any]) -> ToolResult | None:
+        if mcp_runtime is None or grafana_mcp is None:
+            return None
+        config = dict(getattr(grafana_mcp, "config_json", None) or {})
+        discovered = {str(name) for name in config.get("server_tool_names") or []}
+        approved = {str(name) for name in config.get("authorized_mcp_tools") or []}
+        remote_name = select_remote_tool(tool_name, discovered & approved, arguments)
+        if not remote_name:
+            return ToolResult(
+                call_id="pending", tool_name=tool_name, success=False,
+                status=ToolOutcomeStatus.UNAVAILABLE, output=None, evidence_ids=[],
+                message=f"No discovered and approved Grafana MCP tool supports {tool_name}.",
+                error="Grafana MCP capability unavailable or not approved",
+            )
+        tool_manifest = next(
+            (item for item in config.get("tools") or [] if isinstance(item, dict) and item.get("name") == remote_name),
+            {},
+        )
+        try:
+            remote_args = build_remote_arguments(
+                tool_name, remote_name,
+                tool_manifest.get("inputSchema") or tool_manifest.get("input_schema") or {},
+                arguments, config,
+            )
+        except GrafanaMCPMappingError as exc:
+            return ToolResult(
+                call_id="pending", tool_name=tool_name, success=False,
+                status=ToolOutcomeStatus.UNAVAILABLE, output=None, evidence_ids=[],
+                message=str(exc), error="Grafana MCP tool schema or datasource scope is incompatible",
+            )
+        datasource_key = DATASOURCE_CONFIG_KEYS.get(remote_name)
+        datasource_uid = str(config.get(datasource_key) or "").strip() if datasource_key else None
+        auth_args = dict(arguments)
+        if datasource_uid:
+            auth_args["datasource_uid"] = datasource_uid
+        response = execute_authorized_integration_tool(
+            mcp_runtime,
+            integration=grafana_mcp,
+            project_id=str(getattr(auth_context, "project_id", "") or ""),
+            investigation_id=investigation_id,
+            tool_name=remote_name,
+            capability_name=tool_name,
+            arguments=remote_args,
+            authorization_arguments=auth_args,
+            auth_context=auth_context,
+            timeout=tool_timeout_seconds,
+            extra_secrets=tuple(extra_secrets),
+        )
+        activity = response["activity"]
+        raw = response.get("result")
+        status = activity.get("result_status")
+        if status == "empty_result":
+            result_status = ToolOutcomeStatus.EMPTY
+            successful = True
+        elif status == "success":
+            result_status = ToolOutcomeStatus.OK
+            successful = True
+        elif status in {"unauthorized_request", "invalid_arguments"}:
+            result_status = ToolOutcomeStatus.INVALID_QUERY
+            successful = False
+        else:
+            result_status = ToolOutcomeStatus.EXECUTION_FAILURE
+            successful = False
+        records = normalize_grafana_response(
+            tool_name, remote_name, raw or {}, datasource_uid=datasource_uid,
+            allowed_services={str(item) for item in getattr(scenario, "allowed_services", ())},
+            requested_service=str(arguments.get("service") or "") or None,
+            request_arguments=arguments,
+            max_records=MAX_RECORDS_PER_TOOL_CALL,
+        ) if status in {"success", "empty_result"} else []
+        evidence_output = _records_output(records, len(records), exact_total=False, extra_secrets=extra_secrets)
+        activity["evidence_count"] = len(records)
+        return ToolResult(
+            call_id="pending",
+            tool_name=tool_name,
+            success=successful,
+            status=result_status,
+            output={**evidence_output, "activity": activity} if raw is not None else None,
+            evidence_ids=[record.evidence_id for record in records],
+            message=("MCP tool returned no normalized records." if not records and status in {"success", "empty_result"} else None),
+            error=activity.get("error") if not successful else None,
+        )
+
+    def get_alert_details(service: str, rule_id: str | None = None) -> dict[str, Any]:
+        args = {"service": service, "rule_id": rule_id}
+
+        def _execute() -> ToolResult:
+            if service.strip() not in scenario.allowed_services:
+                return ToolResult(
+                    call_id="pending", tool_name="get_alert_details", success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY, error="service is outside allowed scope.",
+                )
+            remote = _execute_remote_mcp("get_alert_details", args)
+            if remote is None:
+                return ToolResult(
+                    call_id="pending", tool_name="get_alert_details", success=False,
+                    status=ToolOutcomeStatus.UNAVAILABLE, error="Grafana MCP alert tool is unavailable.",
+                )
+            return remote
+
+        return _run_tool(
+            tool_name="get_alert_details", validated_args=args,
+            investigation_id=investigation_id, workflow_name=workflow_name,
+            model_name=model_name, execute_fn=_execute, auth_context=auth_context,
+            tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets,
+            max_output_chars=max_output_chars,
+        )
 
     def search_logs(
         service: str,
@@ -414,6 +550,9 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.INVALID_QUERY,
                     error=f"query exceeds maximum length of {MAX_QUERY_LENGTH} characters",
                 )
+            mcp_result = _execute_remote_mcp("search_logs", args)
+            if mcp_result is not None:
+                return mcp_result
             if scenario.is_source_unavailable("logs"):
                 return ToolResult(
                     call_id="pending",
@@ -506,6 +645,9 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.INVALID_QUERY,
                     error="metric must be a valid metric identifier",
                 )
+            mcp_result = _execute_remote_mcp("get_metrics", args)
+            if mcp_result is not None:
+                return mcp_result
             cleaned_service = service.strip()
             if scenario.is_metric_unavailable(cleaned_service, cleaned_metric):
                 return ToolResult(
@@ -577,6 +719,9 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.INVALID_QUERY,
                     error=scope_error,
                 )
+            mcp_result = _execute_remote_mcp("get_deployments", args)
+            if mcp_result is not None:
+                return mcp_result
             if scenario.is_source_unavailable("deployments"):
                 return ToolResult(
                     call_id="pending",
@@ -586,7 +731,6 @@ def build_investigation_tools(
                     message="Deployment history is unavailable for this scenario.",
                     error="deployments source unavailable",
                 )
-
             records, total = scenario.query_deployments(
                 service=service.strip(),
                 start=time_range.start,
@@ -626,10 +770,11 @@ def build_investigation_tools(
             max_output_chars=max_output_chars,
         )
 
-    def get_traces(service: str, time_range: TimeRange) -> dict[str, Any]:
+    def get_traces(service: str, time_range: TimeRange, trace_id: str | None = None) -> dict[str, Any]:
         args = {
             "service": service,
             "time_range": time_range.model_dump(mode="json"),
+            "trace_id": trace_id,
         }
 
         def _execute() -> ToolResult:
@@ -647,6 +792,14 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.INVALID_QUERY,
                     error=scope_error,
                 )
+            if trace_id and not re.fullmatch(r"[0-9a-fA-F]{16,64}", trace_id.strip()):
+                return ToolResult(
+                    call_id="pending", tool_name="get_traces", success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY, error="trace_id must be a hexadecimal trace identifier.",
+                )
+            mcp_result = _execute_remote_mcp("get_traces", args)
+            if mcp_result is not None:
+                return mcp_result
             if scenario.is_source_unavailable("traces"):
                 return ToolResult(
                     call_id="pending",
@@ -656,7 +809,6 @@ def build_investigation_tools(
                     message="Distributed trace telemetry is unavailable for this scenario.",
                     error="traces source unavailable",
                 )
-
             records, total = scenario.query_traces(
                 service=service.strip(),
                 start=time_range.start,
@@ -696,7 +848,7 @@ def build_investigation_tools(
             max_output_chars=max_output_chars,
         )
 
-    return [
+    tools = [
         StructuredTool.from_function(
             func=search_logs,
             name="search_logs",
@@ -726,4 +878,20 @@ def build_investigation_tools(
             description="Retrieve distributed traces and span timings for an in-scope service within a bounded time range.",
             args_schema=GetTracesInput,
         ),
+        StructuredTool.from_function(
+            func=get_alert_details,
+            name="get_alert_details",
+            description="Read the current Grafana alert rule and state for an authorized service. This reports current rule metadata; it is not a historical alert observation.",
+            args_schema=GetAlertDetailsInput,
+        ),
     ]
+    if grafana_mcp is not None:
+        config = dict(getattr(grafana_mcp, "config_json", None) or {})
+        discovered = {str(name) for name in config.get("server_tool_names") or []}
+        approved = {str(name) for name in config.get("authorized_mcp_tools") or []}
+        supported_capabilities = {
+            capability for capability in ("search_logs", "get_metrics", "get_traces", "get_alert_details")
+            if select_remote_tool(capability, discovered & approved)
+        }
+        tools = [tool for tool in tools if tool.name in supported_capabilities]
+    return tools

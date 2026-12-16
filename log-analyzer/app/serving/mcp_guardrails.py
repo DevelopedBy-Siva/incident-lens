@@ -80,7 +80,10 @@ class RuntimeGuardrailConfig:
 INVESTIGATION_TOOL_CATALOG: dict[str, frozenset[str]] = {
     "telemetry": frozenset({"search_logs", "get_metrics", "get_deployments", "get_traces"}),
     "grafana_mcp": frozenset(
-        {"search_logs", "get_metrics", "query_metrics", "get_traces", "get_deployments", "list_alerts"}
+        {
+            "search_logs", "get_metrics", "query_metrics", "get_traces", "get_deployments", "list_alerts", "get_alert_details",
+            "query_loki_logs", "query_prometheus", "search_tempo_traces", "get_tempo_trace", "alerting_rules_read",
+        }
     ),
     "supabase_mcp": frozenset(
         {"get_connection_stats", "get_lock_waits", "get_slow_queries", "inspect_schema", "execute_readonly_sql"}
@@ -336,7 +339,10 @@ class ToolAuthorizationContext:
                         repos.add(cleaned.lower())
 
             if int_type == "grafana_mcp":
-                for field_name in ("grafana_url", "loki_url", "mcp_endpoint", "datasource_uid"):
+                for field_name in (
+                    "grafana_url", "loki_url", "mcp_endpoint", "datasource_uid",
+                    "loki_datasource_uid", "prometheus_datasource_uid", "tempo_datasource_uid",
+                ):
                     raw_val = str(cfg.get(field_name) or "").strip()
                     if raw_val:
                         grafana_sources.add(raw_val)
@@ -462,7 +468,10 @@ def authorize_tool_call(
                     provider=provider,
                 )
 
-        requested_ds = str(args.get("datasource_uid") or args.get("grafana_url") or "").strip()
+        requested_ds = str(
+            args.get("datasource_uid") or args.get("datasourceUid") or args.get("datasourceUID")
+            or args.get("grafana_url") or ""
+        ).strip()
         if requested_ds and auth_context.allowed_grafana_sources:
             parsed_ds = urlparse(requested_ds)
             ds_host = parsed_ds.netloc.lower() if parsed_ds.netloc else ""
@@ -477,6 +486,14 @@ def authorize_tool_call(
                     tool_name=cleaned_name,
                     provider=provider,
                 )
+        elif requested_ds and auth_context.strict_mcp_intersection and provider == "grafana_mcp":
+            return AuthorizationDecision(
+                allowed=False,
+                event_type="tool_authorization_denied",
+                reason="No Grafana datasource UID is authorized for this project's MCP integration.",
+                tool_name=cleaned_name,
+                provider=provider,
+            )
 
         requested_ref = str(args.get("project_ref") or "").strip().lower()
         if requested_ref and auth_context.allowed_supabase_refs:
@@ -511,8 +528,17 @@ def authorize_tool_call(
             )
         mode = auth_context.provider_modes.get(provider)
         authorized = auth_context.project_authorized_tools.get(provider, frozenset())
+        remote_aliases = {
+            "search_logs": {"query_loki_logs"},
+            "get_metrics": {"query_prometheus"},
+            "query_metrics": {"query_prometheus"},
+            "get_traces": {"search_tempo_traces", "get_tempo_trace"},
+            "get_alert_details": {"alerting_rules_read"},
+            "list_alerts": {"alerting_rules_read"},
+        }
+        remotely_approved = bool(remote_aliases.get(cleaned_name, set()) & set(authorized))
         if mode == "direct_api":
-            if cleaned_name not in authorized:
+            if cleaned_name not in authorized and not (provider == "grafana_mcp" and remotely_approved):
                 return AuthorizationDecision(
                     allowed=False, event_type="tool_authorization_denied",
                     reason=f"Tool {cleaned_name!r} is not implemented or authorized for direct {provider} API access.",
@@ -520,7 +546,8 @@ def authorize_tool_call(
                 )
         else:
             server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
-            if cleaned_name not in server_tool_names:
+            mapped_server_tool = bool(remote_aliases.get(cleaned_name, set()) & set(server_tool_names))
+            if cleaned_name not in server_tool_names and not (provider == "grafana_mcp" and mapped_server_tool):
                 return AuthorizationDecision(
                     allowed=False, event_type="tool_authorization_denied",
                     reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
@@ -692,8 +719,9 @@ def emit_guardrail_event(
 def sanitize_mcp_tools_for_storage(
     integration_key: str,
     discovered_tools: list[dict[str, Any]] | None,
+    approved_tool_names: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Keep only the real server catalog and derive availability from platform policy."""
+    """Keep real schemas; availability requires both platform and project approval."""
     supported = set(INVESTIGATION_TOOL_CATALOG.get(integration_key, ()))
     supported.update(REMEDIATION_TOOL_CATALOG.get(integration_key, ()))
 
@@ -713,11 +741,14 @@ def sanitize_mcp_tools_for_storage(
         disabled_by_default = name in DISABLED_BY_DEFAULT_TOOLS
         locked = prohibited or unsupported
         # Neither remote annotations nor project UI toggles grant access.
-        available = not locked and not disabled_by_default
+        available = not locked and not disabled_by_default and name in set(approved_tool_names)
         description = str(entry.get("description") or "")[:2000]
         item = {
             "name": name,
             "description": description,
+            "inputSchema": entry.get("inputSchema") or entry.get("input_schema") or {"type": "object"},
+            "outputSchema": entry.get("outputSchema") or entry.get("output_schema"),
+            "transport": "mcp",
             "available": available,
             "platform_locked": locked,
             "disabled_by_default": disabled_by_default,

@@ -25,6 +25,7 @@ from app.serving.mcp_guardrails import (
     DEFAULT_MAX_DAILY_INVESTIGATIONS_PER_PROJECT,
     ToolAuthorizationContext,
 )
+from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.models import Analysis, ScenarioInvestigation
 from app.serving.single_call_investigator import run_single_call_investigation
 from app.shared.langsmith import sanitize_payload, sanitize_sensitive_text
@@ -89,6 +90,9 @@ def _collect_project_secrets(integrations: list[ProjectIntegration]) -> tuple[st
             val = str(cfg.get(key) or "").strip()
             if len(val) >= 6:
                 secrets.append(val)
+        headers = cfg.get("auth_headers")
+        if isinstance(headers, dict):
+            secrets.extend(str(value).strip() for value in headers.values() if len(str(value).strip()) >= 6)
         providers_map = cfg.get("providers")
         if isinstance(providers_map, dict):
             for entry in providers_map.values():
@@ -881,14 +885,37 @@ def run_incident_investigation_sync(
                 on_event=adapter,
             )
         else:
-            report = run_agentic_investigation(
-                provider,
-                investigation_id=row.id,
-                settings=llm_settings,
-                auth_context=auth_context,
-                extra_secrets=extra_secrets,
-                on_event=adapter,
-            )
+            mcp_rows = [
+                integration for integration in integrations
+                if integration.enabled
+                and integration.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+                and str((integration.config_json or {}).get({
+                    "grafana_mcp": "mcp_endpoint",
+                    "supabase_mcp": "endpoint",
+                    "github_mcp": "server_url",
+                }[integration.integration_type]) or "").strip()
+            ]
+            if mcp_rows:
+                with MCPSessionPool() as mcp_runtime:
+                    report = run_agentic_investigation(
+                        provider,
+                        investigation_id=row.id,
+                        settings=llm_settings,
+                        auth_context=auth_context,
+                        mcp_runtime=mcp_runtime,
+                        mcp_integrations=mcp_rows,
+                        extra_secrets=extra_secrets,
+                        on_event=adapter,
+                    )
+            else:
+                report = run_agentic_investigation(
+                    provider,
+                    investigation_id=row.id,
+                    settings=llm_settings,
+                    auth_context=auth_context,
+                    extra_secrets=extra_secrets,
+                    on_event=adapter,
+                )
     except Exception as exc:
         finished_at = datetime.utcnow()
         safe_error = (
