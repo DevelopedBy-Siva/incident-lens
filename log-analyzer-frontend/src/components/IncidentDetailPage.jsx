@@ -3,11 +3,13 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
 import { incidentsAPI } from "../services/api";
+import { formatLocalDateTime, formatMetricValue, isSafeHttpUrl } from "../utils/dateTime";
 import {
   ArrowLeft,
   ArrowRight,
   ExternalLink,
   GitPullRequest,
+  Loader2,
   Plus,
 } from "lucide-react";
 
@@ -23,29 +25,65 @@ function formatDuration(ms) {
   return `${Math.round(ms / 1000)} seconds`;
 }
 
+function alertStateClass(state) {
+  if (["Firing", "Alert", "Critical"].includes(state)) return "border-red-500/30 bg-red-500/10 text-red-300";
+  if (["Resolved", "Recovered"].includes(state)) return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+  if (["Warning", "Warn", "Pending"].includes(state)) return "border-amber-500/30 bg-amber-500/10 text-amber-300";
+  return "border-google-border bg-black/30 text-google-muted";
+}
+
 function IncidentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { updateIncidentStatus, triggerInvestigation, loading, loadError } = useAppData();
+  const { updateIncidentStatus, triggerInvestigation } = useAppData();
   const [incident, setIncident] = useState(null);
+  const [loadedIncidentId, setLoadedIncidentId] = useState(null);
+  const [incidentLoading, setIncidentLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
+    setIncident(null);
+    setLoadedIncidentId(null);
+    setIncidentLoading(true);
+    setError("");
     incidentsAPI.get(id)
-      .then((response) => { if (active) setIncident(response.data); })
+      .then((response) => {
+        if (active) {
+          setIncident(response.data);
+          setLoadedIncidentId(id);
+        }
+      })
       .catch((requestError) => {
-        if (active) setError(requestError.response?.data?.detail || "Could not load this incident.");
+        if (active) {
+          setError(requestError.response?.data?.detail || "Could not load this incident.");
+          setLoadedIncidentId(id);
+        }
+      })
+      .finally(() => {
+        if (active) setIncidentLoading(false);
       });
     return () => { active = false; };
   }, [id]);
+
+  const incidentIsCurrent = loadedIncidentId === id;
+  if (!incidentIsCurrent || incidentLoading) {
+    return (
+      <AppLayout>
+        <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-sm text-google-muted" role="status">
+          <Loader2 size={30} className="animate-spin text-google-muted" aria-hidden="true" />
+          <span>Loading incident…</span>
+        </div>
+      </AppLayout>
+    );
+  }
 
   if (!incident) {
     return (
       <AppLayout>
         <div className="max-w-4xl mx-auto px-4 py-12 text-sm text-google-muted">
-          {error || loadError || (loading ? "Loading incident…" : "Incident not found.")}
+          {error || "Incident not found."}
         </div>
       </AppLayout>
     );
@@ -56,12 +94,11 @@ function IncidentDetailPage() {
   const incidentInvestigations = incident.investigations || [];
   const timelineItems = incident.alert_timeline || [];
 
-  const firstDetectedLabel = incident.first_seen
-    ? new Date(incident.first_seen).toLocaleTimeString([], {
-        hour: "numeric",
-        minute: "2-digit",
-      })
-    : "—";
+  const firstDetectedLabel = formatLocalDateTime(incident.first_seen);
+  const lastObservedLabel = formatLocalDateTime(incident.last_seen);
+  const latestMetric = incident.latest_metric || {};
+  const latestMetricValue = formatMetricValue(latestMetric.value, latestMetric.unit);
+  const thresholdValue = formatMetricValue(latestMetric.threshold, latestMetric.unit);
 
   const isResolved = ["resolved", "closed"].includes(incident.status);
 
@@ -89,8 +126,8 @@ function IncidentDetailPage() {
 
   return (
     <AppLayout>
-      <main className="max-w-4xl mx-auto px-4 sm:px-6 pt-8 pb-16 space-y-6">
-        <div className="rounded-2xl border border-google-border bg-google-surface p-6 space-y-6">
+      <main className="mx-auto w-full min-w-0 max-w-4xl px-4 sm:px-6 pt-8 pb-16 space-y-6">
+        <div className="min-w-0 rounded-2xl border border-google-border bg-google-surface p-6 space-y-6">
           {/* Breadcrumb & Header */}
           <div className="space-y-3 border-b border-google-border pb-5">
             <Link
@@ -113,61 +150,124 @@ function IncidentDetailPage() {
             </div>
 
             <div>
-              <h1 className="text-2xl font-semibold tracking-tight text-white">
+              <h1 className="break-words text-2xl font-semibold tracking-tight text-white">
                 {incident.title}
               </h1>
               <p className="text-xs text-google-muted mt-1">
-                {incident.source}
+                Service: {incident.source} · Provider: {incident.alert_provider || "Alert source"}
               </p>
             </div>
           </div>
 
-          {/* 2x2 Alert Metadata */}
-          <div className="grid grid-cols-2 gap-y-4 gap-x-8 text-xs">
-            <div>
-              <div className="text-google-muted">Detected by</div>
-              <div className="text-sm font-medium text-white mt-0.5">
+          {/* Alert Metadata */}
+          <div className="grid min-w-0 grid-cols-1 gap-x-8 gap-y-4 text-xs sm:grid-cols-2">
+            <div className="min-w-0">
+              <div className="text-google-muted">Alert name</div>
+              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
                 {incident.monitor_name || incident.source}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="text-google-muted">First detected</div>
-              <div className="text-sm font-medium text-white mt-0.5">
+              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
                 {firstDetectedLabel}
               </div>
             </div>
-            <div>
-              <div className="text-google-muted">Alert condition</div>
-              <div className="text-sm font-medium text-white mt-0.5">
-                {incident.detection_rule || "Not provided by the alert source"}
+            <div className="min-w-0">
+              <div className="text-google-muted">Last observed</div>
+              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
+                {lastObservedLabel}
               </div>
             </div>
-            <div>
+            <div className="min-w-0">
+              <div className="text-google-muted">Alert condition</div>
+              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
+                {incident.detection_rule || incident.alert_summary || "Not provided by the alert source"}
+              </div>
+            </div>
+            <div className="min-w-0">
               <div className="text-google-muted">Occurrences</div>
               <div className="text-sm font-medium text-white mt-0.5">{incident.count}</div>
             </div>
-          </div>
-
-          {/* Numbered Incident Timeline */}
-          <div className="space-y-3 pt-2">
-            {timelineItems.length === 0 && <p className="text-xs text-google-muted">No alert timeline recorded.</p>}
-            {timelineItems.map((item, idx) => (
-              <div key={idx} className="flex gap-3 text-xs">
-                <div className="flex flex-col items-center">
-                  <span className="text-google-muted font-mono w-4 text-center">
-                    {idx + 1}
+            {incident.alert_state && (
+              <div className="min-w-0">
+                <div className="text-google-muted">Current alert state</div>
+                <div className="mt-1">
+                  <span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-medium ${alertStateClass(incident.alert_state)}`}>
+                    {incident.alert_state}
                   </span>
-                  {idx < timelineItems.length - 1 && (
-                    <div className="w-px flex-1 bg-google-border my-1" />
-                  )}
-                </div>
-                <div className="pb-2">
-                  <div className="text-sm text-white">{item.message || item.monitor_name || item.alert_state}</div>
-                  <div className="text-[11px] text-google-muted mt-0.5">
-                    {item.triggered_at ? new Date(item.triggered_at).toLocaleString() : ""}
-                  </div>
                 </div>
               </div>
+            )}
+            {latestMetricValue !== null && (
+              <div className="min-w-0">
+                <div className="text-google-muted">Latest observed value{latestMetric.name ? ` · ${latestMetric.name}` : ""}</div>
+                <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
+                  {latestMetricValue}
+                </div>
+              </div>
+            )}
+            {thresholdValue !== null && (
+              <div className="min-w-0">
+                <div className="text-google-muted">Configured threshold</div>
+                <div className="mt-0.5 text-sm font-medium text-white">
+                  {latestMetric.comparator ? `${latestMetric.comparator} ` : ""}{thresholdValue}
+                </div>
+              </div>
+            )}
+            {incident.folder && (
+              <div className="min-w-0">
+                <div className="text-google-muted">Grafana folder</div>
+                <div className="mt-0.5 text-sm font-medium text-white">{incident.folder}</div>
+              </div>
+            )}
+          </div>
+
+          {/* Alert Timeline */}
+          <div className="min-w-0 space-y-3 pt-2">
+            <h2 className="text-sm font-semibold text-white">Alert timeline</h2>
+            {timelineItems.length === 0 && <p className="text-xs text-google-muted">No alert timeline recorded.</p>}
+            {timelineItems.map((item, idx) => (
+              <article key={item.id || idx} className="min-w-0 rounded-xl border border-google-border bg-black/30 p-4 space-y-3">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <span className={`inline-flex rounded-full border px-2.5 py-1 text-[11px] font-medium ${alertStateClass(item.alert_state)}`}>
+                    {item.alert_state || "Alert"}
+                  </span>
+                  <time className="text-[11px] text-google-muted">
+                    {formatLocalDateTime(item.received_at || item.triggered_at)}
+                  </time>
+                </div>
+                <div className="break-words text-sm text-white [overflow-wrap:anywhere]">
+                  {item.summary || item.message || item.description || "Alert notification"}
+                </div>
+                {((item.observed_value !== null && item.observed_value !== undefined) || (item.threshold !== null && item.threshold !== undefined)) && (
+                  <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-google-muted">
+                    {item.observed_value !== null && item.observed_value !== undefined && (
+                      <span>Observed: <strong className="font-medium text-white">{formatMetricValue(item.observed_value, item.metric_unit) || String(item.observed_value)}</strong></span>
+                    )}
+                    {item.threshold !== null && item.threshold !== undefined && (
+                      <span>Threshold: <strong className="font-medium text-white">{item.comparator ? `${item.comparator} ` : ""}{formatMetricValue(item.threshold, item.metric_unit) || String(item.threshold)}</strong></span>
+                    )}
+                  </div>
+                )}
+                {(item.generator_url || item.dashboard_url || item.panel_url) && (
+                  <div className="flex flex-wrap gap-4 text-xs">
+                    {[["Source", item.generator_url], ["Dashboard", item.dashboard_url], ["Panel", item.panel_url]].map(([label, href]) => (
+                      isSafeHttpUrl(href) && (
+                        <a key={label} href={href} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-google-blue hover:underline">
+                          {label}<ExternalLink size={12} />
+                        </a>
+                      )
+                    ))}
+                  </div>
+                )}
+                <details className="text-xs text-google-muted">
+                  <summary className="cursor-pointer select-none hover:text-white">Raw alert details</summary>
+                  <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-google-border bg-black p-3 text-[11px] text-neutral-300 [overflow-wrap:anywhere]">
+                    {JSON.stringify({ alert: item.raw_alert, notification: item.raw_payload }, null, 2)}
+                  </pre>
+                </details>
+              </article>
             ))}
           </div>
 
@@ -209,7 +309,7 @@ function IncidentDetailPage() {
                         </span>
                       </div>
 
-                      <div className="text-sm font-semibold text-white">
+                      <div className="break-words text-sm font-semibold text-white [overflow-wrap:anywhere]">
                         {inv.root_cause || inv.summary || "Investigation report not available yet."}
                       </div>
 

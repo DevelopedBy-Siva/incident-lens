@@ -19,7 +19,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: 'sum(rate(shopeasy_checkout_requests_total{result=~"dependency_error|error"}[5m])) / clamp_min(sum(rate(shopeasy_checkout_requests_total[5m])), 0.001)'
+              expr: '(sum(rate(shopeasy_checkout_requests_total{result=~"dependency_error|error"}[5m])) or vector(0)) / clamp_min((sum(rate(shopeasy_checkout_requests_total[5m])) or vector(0)), 0.001)'
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -79,7 +79,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: 'histogram_quantile(0.95, sum by (le) (rate(shopeasy_checkout_duration_seconds_bucket[5m])))'
+              expr: '(histogram_quantile(0.95, sum by (le) (rate(shopeasy_checkout_duration_seconds_bucket[5m]))) or vector(0))'
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
@@ -106,7 +106,7 @@ groups:
               type: threshold
               conditions:
                 - evaluator:
-                    params: [0.5]
+                    params: [5.5]
                     type: gt
                   operator:
                     type: and
@@ -118,9 +118,132 @@ groups:
                   type: query
         for: 2m
         annotations:
-          summary: ShopEasy checkout p95 latency exceeds 500ms
+          summary: ShopEasy checkout p95 latency exceeds 5.5s
+          condition: Checkout p95 exceeds 5.5 seconds
+          metric_name: Checkout p95 latency
+          metric_unit: seconds
+          metric_ref: A
+          comparator: ">"
+          threshold: "5.5"
         labels:
           service: checkout
           severity: warning
         notification_settings:
           receiver: IncidentLens
+      - uid: shopeasy-payment-latency
+        title: ShopEasy payment processing latency elevated
+        condition: C
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              editorMode: code
+              expr: '(histogram_quantile(0.95, sum by (le) (rate(shopeasy_payment_duration_seconds_bucket[5m]))) or vector(0))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              refId: C
+              type: threshold
+              conditions:
+                - evaluator: {params: [2.75], type: gt}
+                  operator: {type: and}
+                  query: {params: [C]}
+                  reducer: {params: [], type: last}
+                  type: query
+        for: 1m
+        annotations:
+          summary: Payment service p95 latency exceeds 2.75s
+          condition: Payment p95 exceeds 2.75 seconds
+          metric_name: Payment p95 latency
+          metric_unit: seconds
+          metric_ref: A
+          comparator: ">"
+          threshold: "2.75"
+        labels: {service: payment, severity: warning}
+        notification_settings: {receiver: IncidentLens}
+      - uid: shopeasy-inventory-invariant
+        title: ShopEasy inventory consistency violation
+        condition: C
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 120, to: 0}
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              editorMode: code
+              expr: '(increase(shopeasy_inventory_invariant_violations_total[1m]) or vector(0))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              refId: C
+              type: threshold
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [C]}
+                  reducer: {params: [], type: last}
+                  type: query
+        for: 0s
+        annotations:
+          summary: An inventory reservation left available stock below zero
+        labels: {service: inventory, severity: critical}
+        notification_settings: {receiver: IncidentLens}
+      - uid: shopeasy-currency-rounding-drift
+        title: ShopEasy currency rounding drift detected
+        condition: C
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              datasource: {type: prometheus, uid: prometheus}
+              editorMode: code
+              expr: '(increase(shopeasy_checkout_currency_rounding_drifts_total[5m]) or vector(0))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              expression: B
+              refId: C
+              type: threshold
+              conditions:
+                - evaluator: {params: [0], type: gt}
+                  operator: {type: and}
+                  query: {params: [C]}
+                  reducer: {params: [], type: last}
+                  type: query
+        for: 0s
+        annotations:
+          summary: A checkout total differs from standard currency rounding
+        labels: {service: checkout, severity: critical}
+        notification_settings: {receiver: IncidentLens}

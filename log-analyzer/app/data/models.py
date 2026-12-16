@@ -1,12 +1,38 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 
 from sqlalchemy import Boolean, Column, DateTime, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy.types import TypeDecorator
 from sqlalchemy.dialects.postgresql import JSONB
 
 from app.shared.database import Base
 
 FLEX_JSON = JSON().with_variant(JSONB(), "postgresql")
+
+
+class UTCDateTime(TypeDecorator):
+    """Store UTC as timestamptz while keeping legacy application reads naive UTC."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(DateTime(timezone=dialect.name == "postgresql"))
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        value = value.astimezone(timezone.utc)
+        return value if dialect.name == "postgresql" else value.replace(tzinfo=None)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
 
 
 class Incident(Base):
@@ -22,8 +48,8 @@ class Incident(Base):
     monitor_id = Column(String, nullable=True, index=True)
     monitor_name = Column(String, nullable=True)
     detection_rule = Column(Text, nullable=True)
-    first_seen = Column(DateTime, default=datetime.utcnow, index=True)
-    last_seen = Column(DateTime, default=datetime.utcnow, index=True)
+    first_seen = Column(UTCDateTime(), default=lambda: datetime.now(timezone.utc), index=True)
+    last_seen = Column(UTCDateTime(), default=lambda: datetime.now(timezone.utc), index=True)
     count = Column(Integer, default=1)
     sample_lines = Column(JSON)
     status = Column(String, default="open", index=True)
@@ -74,7 +100,9 @@ class IncidentAlertEvent(Base):
     priority = Column(String, nullable=True)
     message = Column(Text, nullable=True)
     raw_payload_json = Column(FLEX_JSON, nullable=True)
-    triggered_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    normalized_json = Column(FLEX_JSON, nullable=True)
+    triggered_at = Column(UTCDateTime(), nullable=False, default=lambda: datetime.now(timezone.utc), index=True)
+    received_at = Column(UTCDateTime(), nullable=True, index=True)
 
 
 class IngestedLog(Base):

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
+import { integrationsAPI } from "../services/api";
 import {
   Activity,
   CheckCircle2,
@@ -30,15 +31,35 @@ function integrationDescription(item) {
 const INPUT_CLASS =
   "w-full rounded-lg border border-google-border bg-black px-3 py-2 text-sm text-white placeholder:text-google-muted focus:border-neutral-500 focus:outline-none";
 
-function SecretField({ label, value, onChange, placeholder }) {
+function FieldLabel({ id, children, required = false }) {
+  return (
+    <label htmlFor={id} className="block text-xs font-medium text-google-muted mb-1">
+      {children}
+      {required && (
+        <span aria-hidden="true" className="ml-1 text-red-400">
+          *
+        </span>
+      )}
+    </label>
+  );
+}
+
+function SecretField({
+  label,
+  value,
+  onChange,
+  placeholder,
+  id,
+  required = false,
+}) {
   const [visible, setVisible] = useState(false);
+  const fieldId = id || label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   return (
     <div>
-      <label className="block text-xs font-medium text-google-muted mb-1">
-        {label}
-      </label>
+      <FieldLabel id={fieldId} required={required}>{label}</FieldLabel>
       <div className="relative">
         <input
+          id={fieldId}
           type={visible ? "text" : "password"}
           value={value || ""}
           onChange={(e) => onChange(e.target.value)}
@@ -77,6 +98,7 @@ function buildDraftConfig(item) {
   if (item?.key === "github_mcp" && Array.isArray(cloned.repositories)) {
     cloned.repositories_text = cloned.repositories.join(", ");
   }
+  delete cloned.webhook_secret;
   return cloned;
 }
 
@@ -89,15 +111,26 @@ function IntegrationsPage() {
   const [refreshError, setRefreshError] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [connectionSuccess, setConnectionSuccess] = useState(false);
+  const [webhookSecret, setWebhookSecret] = useState("");
+  const [webhookSecretRevealed, setWebhookSecretRevealed] = useState(false);
+  const [webhookSecretBusy, setWebhookSecretBusy] = useState(false);
+  const [copiedWebhookSecret, setCopiedWebhookSecret] = useState(false);
+  const [integrationsLoaded, setIntegrationsLoaded] = useState(integrations.length > 0);
 
   useEffect(() => {
     let active = true;
     const loadIntegrations = async () => {
       try {
         await refreshIntegrations();
-        if (active) setRefreshError("");
+        if (active) {
+          setRefreshError("");
+          setIntegrationsLoaded(true);
+        }
       } catch (error) {
-        if (active) setRefreshError(error.response?.data?.detail || "Could not refresh integrations.");
+        if (active) {
+          setRefreshError(error.response?.data?.detail || "Could not refresh integrations.");
+          setIntegrationsLoaded(true);
+        }
       }
     };
     loadIntegrations();
@@ -110,6 +143,11 @@ function IntegrationsPage() {
 
   const activeIntegration =
     integrations.find((item) => item.key === activeKey) || null;
+  const hasWebhookSecret = Boolean(activeIntegration?.config?.webhook_secret);
+  const canManageWebhookSecret = Boolean(
+    hasWebhookSecret &&
+    activeIntegration.config.webhook_secret !== "HIDDEN CREDENTIAL"
+  );
 
   const openModal = (item) => {
     setActiveKey(item.key);
@@ -118,12 +156,17 @@ function IntegrationsPage() {
     setCopiedWebhook(false);
     setConnecting(false);
     setConnectionSuccess(false);
+    setWebhookSecret("");
+    setWebhookSecretRevealed(false);
+    setCopiedWebhookSecret(false);
   };
 
   const closeModal = () => {
     if (connecting || connectionSuccess) return;
     setActiveKey(null);
     setConnectionMessage("");
+    setWebhookSecret("");
+    setWebhookSecretRevealed(false);
   };
 
   const updateField = (field, value) => {
@@ -135,6 +178,7 @@ function IntegrationsPage() {
     e.preventDefault();
     if (!activeIntegration || connecting || connectionSuccess) return;
     const finalConfig = { ...draftConfig };
+    delete finalConfig.webhook_secret;
     if (activeIntegration.key === "github_mcp") {
       finalConfig.repositories = (finalConfig.repositories_text || "")
         .split(",")
@@ -163,7 +207,9 @@ function IntegrationsPage() {
         setActiveKey(null);
         setConnectionMessage("");
         setConnectionSuccess(false);
-      }, 1000);
+        setWebhookSecret("");
+        setWebhookSecretRevealed(false);
+      }, 2000);
     } catch (requestError) {
       setConnectionMessage(requestError.response?.data?.detail || "Could not connect this integration.");
     } finally {
@@ -186,17 +232,66 @@ function IntegrationsPage() {
     setTimeout(() => setCopiedWebhook(false), 2000);
   };
 
+  const revealWebhookSecret = async () => {
+    if (webhookSecret) {
+      setWebhookSecretRevealed((current) => !current);
+      return;
+    }
+    setWebhookSecretBusy(true);
+    try {
+      const response = await integrationsAPI.getGrafanaWebhookSecret();
+      setWebhookSecret(response.data.webhook_secret);
+      setWebhookSecretRevealed(true);
+    } catch (error) {
+      setConnectionMessage(error.response?.data?.detail || "Could not reveal the webhook secret.");
+    } finally {
+      setWebhookSecretBusy(false);
+    }
+  };
+
+  const copyWebhookSecret = async () => {
+    setWebhookSecretBusy(true);
+    try {
+      const secret = webhookSecret || (await integrationsAPI.getGrafanaWebhookSecret()).data.webhook_secret;
+      await navigator.clipboard.writeText(secret);
+      setWebhookSecret(secret);
+      setCopiedWebhookSecret(true);
+      window.setTimeout(() => setCopiedWebhookSecret(false), 2000);
+    } catch (error) {
+      setConnectionMessage(error.response?.data?.detail || "Could not copy the webhook secret.");
+    } finally {
+      setWebhookSecretBusy(false);
+    }
+  };
+
+  const regenerateWebhookSecret = async () => {
+    const confirmed = window.confirm(
+      "Regenerate the webhook secret? Existing Grafana webhook configurations must be updated with the new secret."
+    );
+    if (!confirmed) return;
+    setWebhookSecretBusy(true);
+    setConnectionMessage("");
+    try {
+      await integrationsAPI.rotateGrafanaWebhookSecret(true);
+      setWebhookSecret("");
+      setWebhookSecretRevealed(false);
+      setCopiedWebhookSecret(false);
+      setConnectionMessage("Webhook secret regenerated. Update the existing Grafana webhook configuration.");
+    } catch (error) {
+      setConnectionMessage(error.response?.data?.detail || "Could not regenerate the webhook secret.");
+    } finally {
+      setWebhookSecretBusy(false);
+    }
+  };
+
   const renderFields = (key) => {
     if (key === "grafana_mcp") {
       return (
         <>
           <div>
-            <label
-              htmlFor="obs-provider-select"
-              className="block text-xs font-medium text-google-muted mb-1"
-            >
+            <FieldLabel id="obs-provider-select" required>
               Observability Provider
-            </label>
+            </FieldLabel>
             <select
               id="obs-provider-select"
               value={draftConfig.provider || "grafana"}
@@ -208,10 +303,11 @@ function IntegrationsPage() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
+              <FieldLabel id="grafana-url" required>
                 Grafana URL
-              </label>
+              </FieldLabel>
               <input
+                id="grafana-url"
                 type="text"
                 value={draftConfig.grafana_url || ""}
                 onChange={(e) => updateField("grafana_url", e.target.value)}
@@ -220,10 +316,11 @@ function IntegrationsPage() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
+              <FieldLabel id="grafana-loki-url">
                 Grafana Loki URL
-              </label>
+              </FieldLabel>
               <input
+                id="grafana-loki-url"
                 type="text"
                 value={draftConfig.loki_url || ""}
                 onChange={(e) => updateField("loki_url", e.target.value)}
@@ -234,10 +331,11 @@ function IntegrationsPage() {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
+              <FieldLabel id="grafana-mcp-endpoint">
                 Grafana MCP Endpoint
-              </label>
+              </FieldLabel>
               <input
+                id="grafana-mcp-endpoint"
                 type="text"
                 value={draftConfig.mcp_endpoint || ""}
                 onChange={(e) => updateField("mcp_endpoint", e.target.value)}
@@ -246,13 +344,14 @@ function IntegrationsPage() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
+              <FieldLabel id="service-filter">
                 Service Filter
-              </label>
+              </FieldLabel>
               <input
+                id="service-filter"
                 type="text"
-                value={draftConfig.service_filter || ""}
-                onChange={(e) => updateField("service_filter", e.target.value)}
+                value={draftConfig.service || ""}
+                onChange={(e) => updateField("service", e.target.value)}
                 placeholder=""
                 className={`${INPUT_CLASS} font-mono`}
               />
@@ -260,13 +359,15 @@ function IntegrationsPage() {
           </div>
           <SecretField
             label="Service Account Token"
+            id="grafana-service-account-token"
             value={draftConfig.auth_token}
             onChange={(val) => updateField("auth_token", val)}
             placeholder="glsa_..."
+            required
           />
           <div className="rounded-xl border border-google-border bg-google-subtle p-3 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-google-text">
+              <span className="text-xs font-medium text-google-muted">
                 Alert Webhook URL
               </span>
               <button
@@ -281,12 +382,46 @@ function IntegrationsPage() {
             <code className="block rounded bg-black border border-google-border px-2.5 py-1.5 text-[11px] font-mono break-all text-neutral-300">
               {draftConfig.webhook_url}
             </code>
-            <SecretField
-              label="Webhook Secret"
-              value={draftConfig.webhook_secret}
-              onChange={(val) => updateField("webhook_secret", val)}
-              placeholder="whsec_..."
-            />
+            <div>
+              <FieldLabel id="grafana-webhook-secret">Webhook Secret</FieldLabel>
+              <div className="flex gap-2">
+                <input
+                  id="grafana-webhook-secret"
+                  type={webhookSecretRevealed ? "text" : "password"}
+                  value={webhookSecretRevealed ? webhookSecret : (hasWebhookSecret ? "••••••" : "")}
+                  placeholder={hasWebhookSecret ? "" : "Automatically generated on connection"}
+                  readOnly
+                  aria-readonly="true"
+                  className={`${INPUT_CLASS} min-w-0 font-mono`}
+                />
+                <button
+                  type="button"
+                  aria-label={webhookSecretRevealed ? "Hide webhook secret" : "Reveal webhook secret"}
+                  onClick={revealWebhookSecret}
+                  disabled={webhookSecretBusy || !canManageWebhookSecret}
+                  className="rounded-lg border border-google-border px-2.5 text-google-muted hover:bg-google-hover hover:text-white disabled:opacity-50"
+                >
+                  {webhookSecretRevealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Copy webhook secret"
+                  onClick={copyWebhookSecret}
+                  disabled={webhookSecretBusy || !canManageWebhookSecret}
+                  className="rounded-lg border border-google-border px-2.5 text-google-muted hover:bg-google-hover hover:text-white disabled:opacity-50"
+                >
+                  {copiedWebhookSecret ? <CheckCircle2 size={14} /> : <Copy size={14} />}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={regenerateWebhookSecret}
+                disabled={webhookSecretBusy || !hasWebhookSecret || !canManageWebhookSecret}
+                className="mt-2 text-xs font-medium text-google-blue hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {webhookSecretBusy ? "Working…" : "Regenerate Secret"}
+              </button>
+            </div>
           </div>
         </>
       );
@@ -469,6 +604,17 @@ function IntegrationsPage() {
     );
   };
 
+  if ((loading || !integrationsLoaded) && integrations.length === 0) {
+    return (
+      <AppLayout>
+        <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-sm text-google-muted" role="status">
+          <Loader2 size={30} className="animate-spin text-google-muted" aria-hidden="true" />
+          <span>Loading integrations…</span>
+        </div>
+      </AppLayout>
+    );
+  }
+
   return (
     <AppLayout>
       <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 pt-10 pb-16 space-y-6">
@@ -482,8 +628,6 @@ function IntegrationsPage() {
         </div>
 
         {(loadError || refreshError) && <p role="alert" className="text-sm text-red-300">{refreshError || loadError}</p>}
-        {loading && integrations.length === 0 && <p role="status" className="text-sm text-google-muted">Loading integrations…</p>}
-
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {integrations.map((item) => {
             const Icon = INTEGRATION_ICONS[item.key] || Plug;
@@ -592,6 +736,12 @@ function IntegrationsPage() {
                   <span>{connectionMessage}</span>
                 </div>
               )}
+              {connectionSuccess && (
+                <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 size={14} />
+                  <span>Connected successfully.</span>
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-google-border">
                 <div className="flex items-center gap-2">
@@ -615,12 +765,6 @@ function IntegrationsPage() {
                   >
                     Cancel
                   </button>
-                  {connectionSuccess && (
-                    <span role="status" className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-300">
-                      <CheckCircle2 size={14} />
-                      Connected successfully
-                    </span>
-                  )}
                   <button
                     type="submit"
                     disabled={connecting || connectionSuccess}

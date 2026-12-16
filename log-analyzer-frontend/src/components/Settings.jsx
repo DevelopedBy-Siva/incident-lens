@@ -12,6 +12,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  Loader2,
   Shield,
   Trash2,
 } from "lucide-react";
@@ -56,6 +57,7 @@ function Settings() {
     billing: false,
   });
   const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [showLlmKey, setShowLlmKey] = useState(false);
   const [maintenanceMessage, setMaintenanceMessage] = useState("");
   const [requestError, setRequestError] = useState("");
@@ -90,7 +92,9 @@ function Settings() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     setRequestError("");
+    setSaving(true);
     try {
       await saveSettings({
         user_email: form.user_email,
@@ -104,6 +108,8 @@ function Settings() {
       setTimeout(() => setSaved(false), 3000);
     } catch (error) {
       setRequestError(error.response?.data?.detail || "Could not save settings.");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -340,10 +346,11 @@ function Settings() {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-lg text-sm font-medium text-neutral-200 flex items-center justify-center gap-2 bg-neutral-800 border border-neutral-700 hover:bg-neutral-700 transition-colors"
+            disabled={saving}
+            className="w-full py-3 rounded-lg text-sm font-medium text-neutral-200 flex items-center justify-center gap-2 bg-neutral-800 border border-neutral-700 hover:bg-neutral-700 transition-colors disabled:cursor-wait disabled:opacity-70"
           >
-            <Save size={15} />
-            <span>Save Settings</span>
+            {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+            <span>{saving ? "Saving Settings…" : "Save Settings"}</span>
           </button>
         </form>
 

@@ -2,7 +2,8 @@ import React, { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { formatLocalDateTime } from "../utils/dateTime";
+import { ChevronLeft, ChevronRight, Loader2, RefreshCw } from "lucide-react";
 
 const PAGE_SIZE = 5;
 
@@ -21,20 +22,11 @@ const FILTER_TABS = [
 ];
 
 function formatRelative(inc) {
-  if (inc.relative_time) return inc.relative_time;
-  if (!inc.first_seen) return "recently";
-  try {
-    return new Date(inc.first_seen).toLocaleTimeString([], {
-      hour: "numeric",
-      minute: "2-digit",
-    });
-  } catch {
-    return "recently";
-  }
+  return formatLocalDateTime(inc.first_seen);
 }
 
 function IncidentsPage() {
-  const { incidents, loading, loadError } = useAppData();
+  const { incidents, loading, loadError, refresh } = useAppData();
   const [filterTab, setFilterTab] = useState("all");
   const [page, setPage] = useState(1);
 
@@ -104,51 +96,63 @@ function IncidentsPage() {
 
         {/* Pill Filter Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            {FILTER_TABS.map((tab) => {
-              const active = filterTab === tab.id;
-              return (
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {FILTER_TABS.map((tab) => {
+                const active = filterTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setFilterTab(tab.id);
+                      setPage(1);
+                    }}
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                      active
+                        ? "bg-white/15 text-white border border-white/15"
+                        : "text-google-muted hover:text-white border border-transparent"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+            {filteredIncidents.length > PAGE_SIZE && (
+              <nav aria-label="Incident pages" className="flex items-center gap-2">
                 <button
-                  key={tab.id}
                   type="button"
-                  onClick={() => {
-                    setFilterTab(tab.id);
-                    setPage(1);
-                  }}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                    active
-                      ? "bg-white/15 text-white border border-white/15"
-                      : "text-google-muted hover:text-white border border-transparent"
-                  }`}
+                  onClick={() => setPage((current) => Math.max(1, currentPage - 1))}
+                  disabled={currentPage === 1}
+                  className="inline-flex items-center gap-1 rounded-lg border border-google-border px-2.5 py-1.5 text-xs font-medium text-google-muted hover:text-white hover:bg-google-hover disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {tab.label}
+                  <ChevronLeft size={14} /> Back
                 </button>
-              );
-            })}
+                <span className="text-xs text-google-muted whitespace-nowrap" aria-live="polite">
+                  {currentPage} / {pageCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPage((current) => Math.min(pageCount, currentPage + 1))}
+                  disabled={currentPage === pageCount}
+                  className="inline-flex items-center gap-1 rounded-lg border border-google-border px-2.5 py-1.5 text-xs font-medium text-google-muted hover:text-white hover:bg-google-hover disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Next <ChevronRight size={14} />
+                </button>
+              </nav>
+            )}
           </div>
-          {filteredIncidents.length > PAGE_SIZE && (
-            <nav aria-label="Incident pages" className="flex items-center gap-2 ml-auto">
-              <button
-                type="button"
-                onClick={() => setPage((current) => Math.max(1, currentPage - 1))}
-                disabled={currentPage === 1}
-                className="inline-flex items-center gap-1 rounded-lg border border-google-border px-2.5 py-1.5 text-xs font-medium text-google-muted hover:text-white hover:bg-google-hover disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <ChevronLeft size={14} /> Back
-              </button>
-              <span className="text-xs text-google-muted whitespace-nowrap" aria-live="polite">
-                {currentPage} / {pageCount}
-              </span>
-              <button
-                type="button"
-                onClick={() => setPage((current) => Math.min(pageCount, currentPage + 1))}
-                disabled={currentPage === pageCount}
-                className="inline-flex items-center gap-1 rounded-lg border border-google-border px-2.5 py-1.5 text-xs font-medium text-google-muted hover:text-white hover:bg-google-hover disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                Next <ChevronRight size={14} />
-              </button>
-            </nav>
-          )}
+          <button
+            type="button"
+            onClick={refresh}
+            disabled={loading}
+            aria-label="Refresh incidents"
+            title="Refresh incidents"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-google-border text-google-muted transition-colors hover:bg-google-hover hover:text-white disabled:cursor-wait disabled:opacity-60"
+          >
+            <RefreshCw size={20} className={loading ? "animate-spin" : ""} />
+          </button>
         </div>
 
         {/* Incident List */}
@@ -158,8 +162,9 @@ function IncidentsPage() {
               {loadError}
             </div>
           ) : loading ? (
-            <div role="status" className="rounded-2xl border border-google-border bg-google-surface py-12 text-center text-sm text-google-muted">
-              Loading incidents…
+            <div role="status" className="flex min-h-48 flex-col items-center justify-center gap-3 rounded-2xl border border-google-border bg-google-surface text-sm text-google-muted">
+              <Loader2 size={26} className="animate-spin" aria-hidden="true" />
+              <span>Loading incidents…</span>
             </div>
           ) : filteredIncidents.length === 0 ? (
             <div className="rounded-2xl border border-google-border bg-google-surface py-12 text-center text-sm text-google-muted">

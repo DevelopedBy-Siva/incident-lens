@@ -30,6 +30,11 @@ discovery.docker "containers" {
 discovery.relabel "docker" {
   targets = discovery.docker.containers.targets
   rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex = "checkout|inventory|payment"
+    action = "keep"
+  }
+  rule {
     source_labels = ["__meta_docker_container_name"]
     regex = "/(.*)"
     target_label = "container"
@@ -46,6 +51,7 @@ loki.process "json" {
   stage.json {
     expressions = {
       service = "service_name",
+      service_name = "service_name",
       level   = "level",
       version = "service_version",
       trace_id = "trace_id",
@@ -54,6 +60,7 @@ loki.process "json" {
   stage.labels {
     values = {
       service = "service",
+      service_name = "service_name",
       level   = "level",
       version = "version",
     }

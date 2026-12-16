@@ -1,4 +1,6 @@
-from typing import Literal, Optional
+from datetime import datetime, timezone
+import os
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -7,7 +9,8 @@ from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_current_project
 from app.control.maintenance import cleanup_project_data
-from app.control.models import Project
+from app.control.models import Project, ProjectIntegration
+from app.data.alert_normalization import normalize_alert_metadata, parse_utc_timestamp, safe_grafana_link, utc_now
 from app.data.models import Incident, IncidentAlertEvent
 from app.serving.live_incident_runner import (
     DailyProjectInvestigationLimitError,
@@ -19,6 +22,59 @@ from app.shared.database import get_db
 router = APIRouter()
 
 ALLOWED_LIFECYCLE_STATUSES = ("open", "investigating", "resolved", "mitigated", "closed", "ignored")
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _alertname_from_tags(tags: Any) -> str | None:
+    if isinstance(tags, dict):
+        return str(tags.get("alertname") or "").strip() or None
+    if isinstance(tags, list):
+        for tag in tags:
+            text = str(tag)
+            if text.startswith("alertname:"):
+                return text[len("alertname:"):].strip() or None
+    return None
+
+
+def _event_alert(raw_payload: Any, event: IncidentAlertEvent) -> dict[str, Any]:
+    if not isinstance(raw_payload, dict):
+        return {}
+    alerts = raw_payload.get("alerts")
+    if not isinstance(alerts, list):
+        return raw_payload if "labels" in raw_payload else {}
+    for alert in alerts:
+        if not isinstance(alert, dict):
+            continue
+        labels = alert.get("labels") or {}
+        if event.monitor_name and labels.get("alertname") == event.monitor_name:
+            return alert
+    return next((item for item in alerts if isinstance(item, dict)), {})
+
+
+def _event_normalized(event: IncidentAlertEvent) -> dict[str, Any]:
+    if isinstance(event.normalized_json, dict):
+        return dict(event.normalized_json)
+    raw_payload = event.raw_payload_json if isinstance(event.raw_payload_json, dict) else {}
+    alert = _event_alert(raw_payload, event)
+    return normalize_alert_metadata(
+        raw_payload,
+        alert,
+        provider=event.source_system or "grafana",
+        integration_service=None,
+        received_at=event.received_at or event.triggered_at or utc_now(),
+    )
+
+
+def _display_alert_state(value: Any) -> str | None:
+    raw = str(value or "").strip()
+    return {"Alert": "Firing", "Recovered": "Resolved", "Warn": "Warning"}.get(raw, raw or None)
 
 
 class IncidentStatusUpdate(BaseModel):
@@ -52,19 +108,20 @@ def _incident_to_dict(
     latest_inv: Optional[ScenarioInvestigation] = None,
 ) -> dict:
     """Shared serializer used by list and detail endpoints."""
+    title = _alertname_from_tags(inc.auto_tags) or inc.title or inc.monitor_name or inc.signature
     result = {
         "id": inc.id,
         "display_id": f"INC-{inc.id[:8].upper()}",
         "source": inc.source,
         "environment": inc.environment,
         "signature": inc.signature,
-        "title": inc.title or inc.monitor_name or inc.signature,
+        "title": title,
         "priority": inc.priority,
         "monitor_id": inc.monitor_id,
         "monitor_name": inc.monitor_name,
         "detection_rule": inc.detection_rule,
-        "first_seen": inc.first_seen.isoformat(),
-        "last_seen": inc.last_seen.isoformat(),
+        "first_seen": _iso_utc(inc.first_seen),
+        "last_seen": _iso_utc(inc.last_seen),
         "count": inc.count,
         "status": inc.status,
         "sample_lines": inc.sample_lines,
@@ -81,7 +138,7 @@ def _incident_to_dict(
             "diagnosis_status": latest_inv.diagnosis_status,
             "root_cause": (latest_inv.report_json or {}).get("root_cause"),
             "linked_pr": latest_inv.linked_pr_json,
-            "created_at": latest_inv.created_at.isoformat() if latest_inv.created_at else None,
+            "created_at": _iso_utc(latest_inv.created_at),
         }
 
     if analysis:
@@ -238,9 +295,25 @@ def get_incident(
     alert_events = (
         db.query(IncidentAlertEvent)
         .filter(IncidentAlertEvent.incident_id == incident_id)
-        .order_by(IncidentAlertEvent.triggered_at.desc())
         .all()
     )
+    alert_events.sort(
+        key=lambda evt: (parse_utc_timestamp(evt.received_at or evt.triggered_at) or utc_now()).timestamp(),
+        reverse=True,
+    )
+    integration = (
+        db.query(ProjectIntegration)
+        .filter(
+            ProjectIntegration.project_id == project.id,
+            ProjectIntegration.integration_type == "grafana_mcp",
+        )
+        .first()
+    )
+    integration_config = integration.config_json or {} if integration else {}
+    internal_grafana_url = str(
+        integration_config.get("grafana_url") or integration_config.get("mcp_endpoint") or ""
+    ).strip() or None
+    public_grafana_url = os.getenv("GRAFANA_PUBLIC_URL", "http://localhost:3001").strip()
 
     result = _incident_to_dict(
         incident,
@@ -248,19 +321,81 @@ def get_incident(
         latest_inv=investigations[0] if investigations else None,
     )
     result["lifecycle_transitions"] = list(ALLOWED_LIFECYCLE_STATUSES)
-    result["alert_timeline"] = [
-        {
-            "id": evt.id,
-            "source_system": evt.source_system,
-            "monitor_id": evt.monitor_id,
-            "monitor_name": evt.monitor_name,
-            "alert_state": evt.alert_state,
-            "priority": evt.priority,
-            "message": evt.message,
-            "triggered_at": evt.triggered_at.isoformat() if evt.triggered_at else None,
+    timeline: list[dict[str, Any]] = []
+    for evt in alert_events:
+        normalized = _event_normalized(evt)
+        raw_payload = evt.raw_payload_json if isinstance(evt.raw_payload_json, dict) else {}
+        raw_alert = _event_alert(raw_payload, evt)
+        source_link = safe_grafana_link(
+            normalized.get("generator_url"),
+            internal_url=internal_grafana_url,
+            public_url=public_grafana_url,
+        )
+        dashboard_link = safe_grafana_link(
+            normalized.get("dashboard_url"),
+            internal_url=internal_grafana_url,
+            public_url=public_grafana_url,
+        )
+        panel_link = safe_grafana_link(
+            normalized.get("panel_url"),
+            internal_url=internal_grafana_url,
+            public_url=public_grafana_url,
+        )
+        event_received_at = evt.received_at or parse_utc_timestamp(normalized.get("received_at")) or evt.triggered_at
+        timeline.append(
+            {
+                "id": evt.id,
+                "provider": normalized.get("provider") or evt.source_system,
+                "source_system": evt.source_system,
+                "monitor_id": evt.monitor_id,
+                "alert_name": normalized.get("alert_name") or evt.monitor_name,
+                "monitor_name": normalized.get("alert_name") or evt.monitor_name,
+                "service": normalized.get("service") or incident.source,
+                "folder": normalized.get("folder"),
+                "alert_state": _display_alert_state(normalized.get("state") or evt.alert_state),
+                "priority": evt.priority,
+                "severity": normalized.get("severity"),
+                "summary": normalized.get("summary") or evt.message,
+                "description": normalized.get("description"),
+                "condition": normalized.get("condition"),
+                "metric_name": normalized.get("metric_name"),
+                "metric_unit": normalized.get("metric_unit"),
+                "metric_ref": normalized.get("metric_ref"),
+                "observed_value": normalized.get("observed_value"),
+                "comparator": normalized.get("comparator"),
+                "threshold": normalized.get("threshold"),
+                "triggered_at": _iso_utc(evt.triggered_at),
+                "starts_at": _iso_utc(parse_utc_timestamp(normalized.get("starts_at")) or evt.triggered_at),
+                "ends_at": _iso_utc(parse_utc_timestamp(normalized.get("ends_at"))),
+                "received_at": _iso_utc(event_received_at),
+                "fingerprint": normalized.get("fingerprint"),
+                "generator_url": source_link,
+                "dashboard_url": dashboard_link,
+                "panel_url": panel_link,
+                "message": normalized.get("summary") or normalized.get("description") or evt.message,
+                "raw_alert": raw_alert,
+                "raw_payload": raw_payload,
+            }
+        )
+    result["alert_timeline"] = timeline
+    latest_alert = timeline[0] if timeline else None
+    if latest_alert:
+        result["title"] = latest_alert.get("alert_name") or result["title"]
+        result["monitor_name"] = latest_alert.get("alert_name") or result.get("monitor_name")
+        result["alert_provider"] = latest_alert.get("provider")
+        result["alert_state"] = latest_alert.get("alert_state")
+        result["folder"] = latest_alert.get("folder")
+        result["alert_summary"] = latest_alert.get("summary")
+        result["description"] = latest_alert.get("description")
+        result["detection_rule"] = result.get("detection_rule") or latest_alert.get("condition")
+        result["latest_metric"] = {
+            "name": latest_alert.get("metric_name"),
+            "unit": latest_alert.get("metric_unit"),
+            "ref": latest_alert.get("metric_ref"),
+            "value": latest_alert.get("observed_value"),
+            "comparator": latest_alert.get("comparator"),
+            "threshold": latest_alert.get("threshold"),
         }
-        for evt in alert_events
-    ]
     result["investigations"] = [
         {
             "investigation_id": inv.id,
@@ -275,8 +410,8 @@ def get_incident(
             "latency_ms": (inv.metrics_json or {}).get("latency_ms"),
             "total_tokens": (inv.metrics_json or {}).get("total_tokens"),
             "estimated_cost_usd": (inv.metrics_json or {}).get("estimated_cost_usd"),
-            "created_at": inv.created_at.isoformat() if inv.created_at else None,
-            "finished_at": inv.finished_at.isoformat() if inv.finished_at else None,
+            "created_at": _iso_utc(inv.created_at),
+            "finished_at": _iso_utc(inv.finished_at),
         }
         for inv in investigations
     ]
@@ -310,7 +445,7 @@ def get_incident(
             result["root_cause_incident"] = {
                 "id": cause.id,
                 "signature": cause.signature,
-                "first_seen": cause.first_seen.isoformat(),
+                "first_seen": _iso_utc(cause.first_seen),
                 "ticket_title": cause_analysis.ticket_title if cause_analysis else None,
                 "severity": cause_analysis.severity if cause_analysis else None,
             }

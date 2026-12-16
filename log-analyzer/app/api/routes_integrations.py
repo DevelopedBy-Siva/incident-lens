@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import secrets
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -82,6 +83,10 @@ def _mask_secret(value: Any, is_test: bool) -> Optional[str]:
     if is_test:
         return HIDDEN
     return MASKED_VALUE
+
+
+def _generate_webhook_secret() -> str:
+    return f"whsec_{secrets.token_urlsafe(32)}"
 
 
 def _iso_utc(dt: datetime | None) -> str | None:
@@ -260,12 +265,19 @@ def _build_view(
         config.setdefault("mcp_endpoint", "")
         config.setdefault("service", "")
         config["webhook_url"] = f"/api/webhooks/grafana/{project.id}"
+        direct_connection_configured = bool(
+            str(stored.get("grafana_url") or "").strip()
+            and str(stored.get("auth_token") or "").strip()
+        )
+        mcp_connection_configured = bool(
+            str(stored.get("mcp_endpoint") or "").strip()
+            and stored.get("tools_source") == "mcp_discovery"
+            and not stored.get("tools_discovery_error")
+        )
         connected = bool(
             row
             and row.enabled
-            and stored.get("mcp_endpoint")
-            and stored.get("tools_source") == "mcp_discovery"
-            and not stored.get("tools_discovery_error")
+            and (direct_connection_configured or mcp_connection_configured)
         )
     elif key == "supabase_mcp":
         config.setdefault("project_ref", "")
@@ -323,6 +335,10 @@ def list_integrations(
     dirty = False
     for key, row in rows.items():
         config = dict(row.config_json or {})
+        if key == "grafana_mcp" and not str(config.get("webhook_secret") or "").strip():
+            config["webhook_secret"] = _generate_webhook_secret()
+            row.config_json = config
+            dirty = True
         endpoint_field = MCP_INTEGRATION_ENDPOINTS.get(key)
         if (
             row.enabled
@@ -344,6 +360,66 @@ def list_integrations(
         "observability_provider": by_key["grafana_mcp"]["config"].get("provider", "grafana"),
         "live_workflow_ready": bool(by_key["grafana_mcp"]["connected"]),
     }
+
+
+@router.get("/integrations/grafana_mcp/webhook-secret")
+def get_grafana_webhook_secret(
+    project: Project = Depends(get_current_project),
+    db: Session = Depends(get_db),
+):
+    """Reveal the current project's webhook secret to its authenticated owner."""
+    if project.is_test:
+        raise HTTPException(status_code=403, detail="Test project credentials are unavailable")
+    row = (
+        db.query(ProjectIntegration)
+        .filter(
+            ProjectIntegration.project_id == project.id,
+            ProjectIntegration.integration_type == "grafana_mcp",
+        )
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Grafana integration is not configured")
+    config = dict(row.config_json or {})
+    secret = str(config.get("webhook_secret") or "").strip()
+    if not secret:
+        secret = _generate_webhook_secret()
+        config["webhook_secret"] = secret
+        row.config_json = config
+        db.commit()
+    return {"webhook_secret": secret}
+
+
+class WebhookSecretRotationPayload(BaseModel):
+    confirm: bool = False
+
+
+@router.post("/integrations/grafana_mcp/webhook-secret/rotate")
+def regenerate_grafana_webhook_secret(
+    body: WebhookSecretRotationPayload,
+    project: Project = Depends(get_current_project),
+    db: Session = Depends(get_db),
+):
+    """Rotate the webhook credential after an explicit project-owner confirmation."""
+    if project.is_test:
+        raise HTTPException(status_code=403, detail="Test project integrations are read-only")
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="Secret rotation confirmation is required")
+    row = (
+        db.query(ProjectIntegration)
+        .filter(
+            ProjectIntegration.project_id == project.id,
+            ProjectIntegration.integration_type == "grafana_mcp",
+        )
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Grafana integration is not configured")
+    config = dict(row.config_json or {})
+    config["webhook_secret"] = _generate_webhook_secret()
+    row.config_json = config
+    db.commit()
+    return {"rotated": True}
 
 
 @router.put("/integrations/{integration_key}")
@@ -375,6 +451,11 @@ def update_integration(
     if integration_key == "grafana_mcp":
         merged.setdefault("provider", "grafana")
         merged.pop("webhook_url", None)
+        # Preserve provisioned credentials; only the backend may create or rotate them.
+        merged["webhook_secret"] = (
+            str(existing_cfg.get("webhook_secret") or "").strip()
+            or _generate_webhook_secret()
+        )
     elif integration_key == "langsmith":
         merged.pop("tracing_enabled", None)
         merged.pop("evaluations_enabled", None)
@@ -434,8 +515,18 @@ def update_integration(
         row.status = "connected" if body.enabled else "not_connected"
 
     discovery_error = None
-    if body.enabled and integration_key in MCP_INTEGRATION_ENDPOINTS:
+    has_mcp_endpoint = bool(
+        str(merged.get(MCP_INTEGRATION_ENDPOINTS.get(integration_key, "")) or "").strip()
+    )
+    if body.enabled and integration_key in MCP_INTEGRATION_ENDPOINTS and has_mcp_endpoint:
         discovery_error = _refresh_tool_catalog(row)
+    elif integration_key == "grafana_mcp" and not has_mcp_endpoint:
+        # Grafana's direct API/Loki integration works without Grafana MCP.
+        # Do not turn an omitted optional MCP endpoint into a connection error.
+        saved_config = dict(row.config_json or {})
+        saved_config.pop("tools_discovery_error", None)
+        saved_config.pop("tools_discovery_checked_at", None)
+        row.config_json = saved_config
 
     db.commit()
     db.refresh(row)
@@ -480,7 +571,7 @@ def verify_integration(
             )
             with GrafanaLogConnector(cfg) as conn:
                 conn.verify_access()
-            return {"valid": True, "message": "Grafana MCP credentials verified."}
+            return {"valid": True, "message": "Grafana credentials verified."}
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except LogSourceAuthenticationError as exc:

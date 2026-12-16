@@ -19,14 +19,18 @@ function RequireAuth({ children }) {
   return isAuthenticated() ? children : <Navigate to="/login" replace />;
 }
 
+function RequireGuest({ children }) {
+  return isAuthenticated() ? <Navigate to="/incidents" replace /> : children;
+}
+
 function App() {
   return (
     <AppDataProvider>
       <Router>
         <Routes>
-          <Route path="/" element={<Navigate to="/login" replace />} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/register" element={<Register />} />
+          <Route path="/" element={<Navigate to={isAuthenticated() ? "/dashboard" : "/login"} replace />} />
+          <Route path="/login" element={<RequireGuest><Login /></RequireGuest>} />
+          <Route path="/register" element={<RequireGuest><Register /></RequireGuest>} />
           <Route path="/dashboard" element={<Navigate to="/incidents" replace />} />
           <Route path="/incidents" element={<RequireAuth><IncidentsPage /></RequireAuth>} />
           <Route path="/incidents/:id" element={<RequireAuth><IncidentDetailPage /></RequireAuth>} />

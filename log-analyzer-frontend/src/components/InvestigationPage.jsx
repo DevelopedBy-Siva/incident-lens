@@ -3,6 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
 import { investigationsAPI } from "../services/api";
+import { formatLocalDateTime } from "../utils/dateTime";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -86,7 +87,7 @@ function InvestigationPage() {
                 <span className="font-mono text-sm text-white">{item.display_id}</span>
                 <span className="text-xs text-google-muted">{item.status}</span>
               </div>
-              <p className="mt-2 text-xs text-google-muted">{item.incident_id || item.scenario_id} · {item.workflow} · {item.created_at ? new Date(item.created_at).toLocaleString() : ""}</p>
+              <p className="mt-2 text-xs text-google-muted">{item.incident_id || item.scenario_id} · {item.workflow} · {formatLocalDateTime(item.created_at)}</p>
             </Link>
           ))}
         </main>
@@ -141,7 +142,7 @@ function InvestigationPage() {
               {detail.workflow === "agentic"
                 ? "Agentic investigation"
                 : `${detail.workflow} investigation`}{" "}
-              {detail.created_at ? ` · ${new Date(detail.created_at).toLocaleString()}` : ""}
+              {detail.created_at ? ` · ${formatLocalDateTime(detail.created_at)}` : ""}
             </p>
           </div>
 

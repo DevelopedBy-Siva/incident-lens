@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hmac
+import secrets
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_current_project
@@ -21,6 +22,7 @@ from app.data.ingestion.log_source import (
     LogSourceAuthenticationError,
     LogSourceError,
 )
+from app.data.alert_normalization import as_utc, normalize_alert_metadata, parse_utc_timestamp, utc_now
 from app.data.models import AlertMonitor, Incident, IncidentAlertEvent
 from app.serving.live_incident_runner import ensure_default_safety_policies
 from app.shared.database import get_db
@@ -34,6 +36,8 @@ class SyncMonitorsRequest(BaseModel):
 
 
 class AlertWebhookPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: Optional[str | int] = None
     monitor_id: Optional[str | int] = None
     ruleUid: Optional[str] = None
@@ -163,18 +167,33 @@ def _ingest_monitor_alert(
     tags: list[str],
     raw_payload: dict[str, Any],
     triggered_at: datetime,
+    received_at: datetime | None = None,
+    normalized_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    triggered_at = as_utc(triggered_at)
+    received_at = as_utc(received_at, triggered_at)
     signature = f"alert:{monitor_id}" if monitor_id else f"alert:{monitor_name[:60]}"
-    incident = (
+    active_query = (
         db.query(Incident)
         .filter(
             Incident.project_id == project.id,
             Incident.signature == signature,
             Incident.status.in_(["open", "investigating", "mitigated"]),
         )
-        .order_by(Incident.last_seen.desc())
-        .first()
     )
+    incident = active_query.order_by(Incident.last_seen.desc()).first()
+    if incident is None and alert_state == "Recovered":
+        # A late resolution still belongs to its firing incident, even if an operator
+        # already changed the incident lifecycle status.
+        incident = (
+            db.query(Incident)
+            .filter(
+                Incident.project_id == project.id,
+                Incident.signature == signature,
+            )
+            .order_by(Incident.last_seen.desc())
+            .first()
+        )
 
     created = False
     if incident is None:
@@ -197,7 +216,7 @@ def _ingest_monitor_alert(
             monitor_name=monitor_name,
             detection_rule=detection_rule,
             first_seen=triggered_at,
-            last_seen=triggered_at,
+            last_seen=received_at,
             count=1,
             sample_lines=[message] if message else [f"[{alert_state}] {monitor_name}"],
             status="open",
@@ -207,13 +226,17 @@ def _ingest_monitor_alert(
         db.flush()
         created = True
     else:
-        incident.last_seen = max(incident.last_seen or triggered_at, triggered_at)
-        incident.count = int(incident.count or 0) + 1
-        if monitor_name and not incident.title:
+        incident.last_seen = max(as_utc(incident.last_seen), received_at)
+        if alert_state != "Recovered":
+            incident.count = int(incident.count or 0) + 1
+        if monitor_name:
             incident.title = monitor_name
+            incident.monitor_name = monitor_name
+        if service:
+            incident.source = service
         if priority:
             incident.priority = priority
-        if detection_rule and not incident.detection_rule:
+        if detection_rule:
             incident.detection_rule = detection_rule
         existing_lines = list(incident.sample_lines or [])
         if message and message not in existing_lines:
@@ -230,6 +253,8 @@ def _ingest_monitor_alert(
         message=message,
         raw_payload_json=raw_payload,
         triggered_at=triggered_at,
+        received_at=received_at,
+        normalized_json=normalized_metadata,
     )
     db.add(alert_event)
     db.commit()
@@ -296,7 +321,7 @@ def sync_monitors(
     except LogSourceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    now = datetime.utcnow()
+    now = utc_now()
     synced: list[AlertMonitor] = []
     incidents_triggered = 0
 
@@ -363,6 +388,18 @@ def sync_monitors(
                     tags=list(mon.tags_json or []),
                     raw_payload={"source": f"{provider}_sync", "monitor_id": mon.external_monitor_id},
                     triggered_at=now,
+                    received_at=now,
+                    normalized_metadata={
+                        "provider": provider,
+                        "alert_name": mon.name,
+                        "service": mon.service or "application",
+                        "severity": mon.priority,
+                        "state": mon.overall_state,
+                        "summary": mon.message,
+                        "condition": mon.query,
+                        "starts_at": now.isoformat(),
+                        "received_at": now.isoformat(),
+                    },
                 )
                 if result["created"]:
                     incidents_triggered += 1
@@ -393,52 +430,90 @@ def receive_alert_webhook(
     configured_secret = (
         (integration.config_json or {}).get("webhook_secret") if integration else None
     )
+    if integration and not str(configured_secret or "").strip():
+        integration_config = dict(integration.config_json or {})
+        configured_secret = f"whsec_{secrets.token_urlsafe(32)}"
+        integration_config["webhook_secret"] = configured_secret
+        integration.config_json = integration_config
+        db.commit()
     if configured_secret:
         presented = (x_webhook_secret or secret or "").strip()
         if not presented or not hmac.compare_digest(str(configured_secret), presented):
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
 
-    alert = payload.alerts[0] if payload.alerts else {}
-    labels = {**payload.commonLabels, **(alert.get("labels") or {}), **payload.labels}
-    annotations = {**payload.commonAnnotations, **(alert.get("annotations") or {})}
-    tags = _parse_tags(payload.tags, labels)
-    monitor_id = str(payload.monitor_id or payload.ruleUid or payload.id or labels.get("alertname") or "manual-alert")
-    monitor_name = payload.monitor_name or payload.title or labels.get("alertname") or payload.receiver or f"Alert {monitor_id}"
-    alert_state = _normalize_alert_state(
-        payload.alert_transition or payload.alert_state or payload.state or payload.status or alert.get("status")
-    )
-    raw_pri = payload.priority or labels.get("priority") or labels.get("severity") or _tag_value(tags, "priority")
-    priority = normalize_priority(raw_pri)
+    notification = payload.model_dump(mode="json")
+    raw_alerts = payload.alerts or [{}]
+    received_at = utc_now()
     integration_service = (integration.config_json or {}).get("service") if integration else None
-    service = payload.service or labels.get("service") or _tag_value(tags, "service") or integration_service or "application"
-    message = payload.message or payload.body or annotations.get("summary") or annotations.get("description") or f"[{alert_state}] {monitor_name}"
-    triggered_at = datetime.utcnow()
-    triggered_at_value = payload.triggered_at or alert.get("startsAt") or alert.get("endsAt")
-    if triggered_at_value:
-        try:
-            triggered_at = datetime.fromisoformat(
-                triggered_at_value.replace("Z", "+00:00")
-            ).replace(tzinfo=None)
-        except ValueError:
-            triggered_at = datetime.utcnow()
+    normalized_results: list[dict[str, Any]] = []
 
-    result = _ingest_monitor_alert(
-        db,
-        project=project,
-        source_system=provider,
-        monitor_id=monitor_id,
-        monitor_name=monitor_name,
-        alert_state=alert_state,
-        priority=priority,
-        service=str(service),
-        environment=payload.environment or labels.get("env") or _tag_value(tags, "env") or "prod",
-        detection_rule=payload.detection_rule or payload.query,
-        message=message,
-        tags=tags,
-        raw_payload=payload.model_dump(mode="json"),
-        triggered_at=triggered_at,
-    )
-    return {"status": "accepted", "provider": provider, **result}
+    for alert in raw_alerts:
+        if not isinstance(alert, dict):
+            alert = {}
+        metadata = normalize_alert_metadata(
+            notification,
+            alert,
+            provider=provider,
+            integration_service=integration_service,
+            received_at=received_at,
+        )
+        labels = metadata.get("labels") or {}
+        alert_name = str(metadata["alert_name"])
+        rule_uid = (
+            alert.get("ruleUid")
+            or labels.get("__rule_uid__")
+            or notification.get("ruleUid")
+            or notification.get("monitor_id")
+        )
+        if not rule_uid and len(raw_alerts) == 1:
+            rule_uid = notification.get("id")
+        monitor_id = str(rule_uid or alert_name or metadata.get("fingerprint") or "manual-alert")
+        alert_state = str(metadata["state"])
+        priority = normalize_priority(metadata.get("severity"))
+        service = str(metadata.get("service") or "application")
+        tags = _parse_tags(payload.tags, labels)
+        message = (
+            metadata.get("summary")
+            or metadata.get("description")
+            or f"{alert_state}: {alert_name}"
+        )
+        started_at = parse_utc_timestamp(metadata.get("starts_at")) or received_at
+        result = _ingest_monitor_alert(
+            db,
+            project=project,
+            source_system=provider,
+            monitor_id=monitor_id,
+            monitor_name=alert_name,
+            alert_state=alert_state,
+            priority=priority,
+            service=service,
+            environment=str(labels.get("env") or payload.environment or "prod"),
+            detection_rule=metadata.get("condition") or payload.detection_rule or payload.query,
+            message=message,
+            tags=tags,
+            raw_payload=notification,
+            triggered_at=started_at,
+            received_at=received_at,
+            normalized_metadata=metadata,
+        )
+        normalized_results.append(
+            {
+                **result,
+                "title": alert_name,
+                "service": service,
+                "priority": priority,
+                "alert_state": alert_state,
+            }
+        )
+
+    if len(normalized_results) == 1:
+        return {"status": "accepted", "provider": provider, **normalized_results[0]}
+    return {
+        "status": "accepted",
+        "provider": provider,
+        "alerts": normalized_results,
+        "incident_ids": [item["incident_id"] for item in normalized_results if item["incident_id"]],
+    }
 
 
 @router.get("/safety-policies")

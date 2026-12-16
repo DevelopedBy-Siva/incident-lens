@@ -19,6 +19,7 @@ import {
   BrainCircuit,
 } from "lucide-react";
 import { incidentsAPI } from "../services/api";
+import { formatLocalDateTime } from "../utils/dateTime";
 
 const SEVERITY_STYLES = {
   critical: "bg-red-500/15 text-google-red border border-google-red/30",
@@ -54,7 +55,7 @@ function fallbackSeverity(count) {
   return "low";
 }
 function fmt(ts) {
-  return new Date(ts).toLocaleTimeString();
+  return formatLocalDateTime(ts);
 }
 
 function TrailSection({ icon: Icon, label, children, accent = "sky" }) {
@@ -247,7 +248,7 @@ function AgentTrail({ incidentId }) {
           {actions.map((al, i) => (
             <div key={i} className="text-xs mb-1">
               <div className="flex justify-between text-google-muted">
-                <span>{new Date(al.actioned_at).toLocaleTimeString()}</span>
+                <span>{formatLocalDateTime(al.actioned_at)}</span>
                 <span className={OUTCOME_STYLES[al.outcome] || "text-google-muted"}>
                   {al.outcome}
                 </span>
@@ -278,7 +279,7 @@ function AgentTrail({ incidentId }) {
           <div className="text-xs flex justify-between">
             <span className="text-google-muted">
               {inv.verifier.checked_at
-                ? `Checked at ${new Date(inv.verifier.checked_at).toLocaleTimeString()}`
+                ? `Checked at ${formatLocalDateTime(inv.verifier.checked_at)}`
                 : "Pending verification"}
             </span>
             <span

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import logging
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -11,8 +13,8 @@ from sqlalchemy.pool import StaticPool
 
 from app.api import routes_monitors
 from app.api.routes_auth import get_current_project, get_optional_project
-from app.control.models import Project
-from app.main import app
+from app.control.models import Project, ProjectIntegration
+from app.main import _RedactWebhookQuerySecret, app
 from app.shared.database import Base, get_db
 from app.shared.migrations.runner import run_migrations
 
@@ -148,12 +150,14 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
                     "provider": "grafana",
                     "grafana_url": "https://shopeasy.grafana.net",
                     "auth_token": "gf-tok-1",
-                    "webhook_secret": "whsec-123",
                 },
             },
         )
         assert gf_save.status_code == 200
         assert gf_save.json()["integration"]["connected"] is True
+        webhook_secret = client.get(
+            "/api/integrations/grafana_mcp/webhook-secret"
+        ).json()["webhook_secret"]
 
         pol_res = client.get("/api/safety-policies")
         assert pol_res.status_code == 200
@@ -218,7 +222,7 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
                 "message": "Checkout HTTP 500 rate at 14.2% with DB pool timeout",
                 "tags": ["service:checkout-service", "env:prod"],
             },
-            headers={"X-Webhook-Secret": "whsec-123"},
+            headers={"X-Webhook-Secret": webhook_secret},
         )
         assert wh_res.status_code == 200
         wh_data = wh_res.json()
@@ -241,13 +245,62 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
                 }],
                 "commonLabels": {"service": "checkout"},
             },
-            headers={"X-Webhook-Secret": "whsec-123"},
+            headers={"X-Webhook-Secret": webhook_secret},
         )
         assert grafana_payload.status_code == 200
         grafana_incident = client.get(f"/api/incidents/{grafana_payload.json()['incident_id']}").json()
         assert grafana_incident["source"] == "checkout"
         assert grafana_incident["monitor_name"] == "ShopEasy checkout error rate elevated"
         assert "Checkout failure rate exceeds 5%" in grafana_incident["sample_lines"][0]
+        assert grafana_incident["first_seen"].endswith("+00:00")
+        assert grafana_incident["alert_timeline"][0]["condition"] == "Checkout failure rate exceeds 5%"
+
+        # Multiple alerts in one Grafana notification are ingested separately, while
+        # repeated firing notifications for the same rule continue the same incident.
+        shared_alert = {
+            "labels": {"alertname": "Checkout p95 elevated", "service": "checkout", "severity": "warning"},
+            "annotations": {"summary": "Checkout p95 exceeds 5.5s", "metric_ref": "A", "metric_unit": "seconds", "threshold": "5.5", "comparator": ">"},
+            "values": {"A": 8.083333333333332, "B": 8.08, "C": 1},
+            "startsAt": "2026-12-14T10:00:00Z",
+            "generatorURL": "http://localhost:3000/alerting/grafana/rule/view?orgId=1",
+        }
+        multiple = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [shared_alert, {
+                **shared_alert,
+                "labels": {"alertname": "Payment p95 elevated", "service": "payment", "severity": "warning"},
+                "annotations": {"summary": "Payment p95 exceeds 2.75s"},
+                "values": {"A": 3.125, "C": 1},
+            }]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert multiple.status_code == 200
+        multiple_data = multiple.json()
+        assert len(multiple_data["alerts"]) == 2
+        checkout_id = multiple_data["alerts"][0]["incident_id"]
+        repeat = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [shared_alert]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert repeat.json()["incident_id"] == checkout_id
+        checkout_detail = client.get(f"/api/incidents/{checkout_id}").json()
+        assert checkout_detail["title"] == "Checkout p95 elevated"
+        assert checkout_detail["count"] == 2
+        assert checkout_detail["latest_metric"]["value"] == 8.083333333333332
+        assert checkout_detail["latest_metric"]["threshold"] == "5.5"
+        assert checkout_detail["alert_timeline"][0]["generator_url"].startswith("http://localhost:3001/")
+        resolved = {**shared_alert, "status": "resolved", "endsAt": "2026-12-14T10:06:00Z"}
+        recovery = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "resolved", "alerts": [resolved]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert recovery.json()["incident_id"] == checkout_id
+        recovered_detail = client.get(f"/api/incidents/{checkout_id}").json()
+        assert recovered_detail["status"] == "open"
+        assert recovered_detail["alert_state"] == "Resolved"
+        assert recovered_detail["count"] == 2
 
         inc_detail = client.get(f"/api/incidents/{inc_id}").json()
         assert inc_detail["status"] != "closed"
@@ -276,3 +329,131 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
+
+
+def test_grafana_webhook_secret_generation_persistence_rotation_and_auth():
+    client, SessionTesting, project, engine = _make_client()
+    try:
+        saved = client.put(
+            "/api/integrations/grafana_mcp",
+            json={
+                "enabled": True,
+                "config": {
+                    "grafana_url": "https://shopeasy.grafana.net",
+                    "auth_token": "grafana-test-token",
+                },
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["integration"]["config"]["webhook_secret"] == "••••••"
+
+        secret_response = client.get("/api/integrations/grafana_mcp/webhook-secret")
+        assert secret_response.status_code == 200
+        first_secret = secret_response.json()["webhook_secret"]
+        assert first_secret.startswith("whsec_")
+        assert len(first_secret) > 40
+
+        with SessionTesting() as db:
+            other_project = Project(name="another-shop", password_hash="hash")
+            db.add(other_project)
+            db.commit()
+            db.refresh(other_project)
+        current_project_override = app.dependency_overrides[get_current_project]
+        app.dependency_overrides[get_current_project] = lambda: other_project
+        try:
+            other_save = client.put(
+                "/api/integrations/grafana_mcp",
+                json={"enabled": True, "config": {"grafana_url": "https://other.grafana.net"}},
+            )
+            assert other_save.status_code == 200
+            other_secret = client.get(
+                "/api/integrations/grafana_mcp/webhook-secret"
+            ).json()["webhook_secret"]
+        finally:
+            app.dependency_overrides[get_current_project] = current_project_override
+        assert not hmac.compare_digest(other_secret, first_secret)
+
+        # An integration edit and a fresh read preserve the generated credential.
+        edited = client.put(
+            "/api/integrations/grafana_mcp",
+            json={
+                "enabled": True,
+                "config": {
+                    "grafana_url": "https://shopeasy.grafana.net",
+                    "service": "checkout-service",
+                    # Client attempts to set a new credential are ignored.
+                    "webhook_secret": "client-chosen-secret",
+                },
+            },
+        )
+        assert edited.status_code == 200
+        refreshed_secret = client.get(
+            "/api/integrations/grafana_mcp/webhook-secret"
+        ).json()["webhook_secret"]
+        assert hmac.compare_digest(refreshed_secret, first_secret)
+        with SessionTesting() as db:
+            row = (
+                db.query(ProjectIntegration)
+                .filter_by(project_id=project.id, integration_type="grafana_mcp")
+                .one()
+            )
+            assert hmac.compare_digest(row.config_json["webhook_secret"], first_secret)
+
+        # Reveal requires the authenticated project context.
+        current_project_override = app.dependency_overrides.pop(get_current_project)
+        try:
+            unauthorized = client.get("/api/integrations/grafana_mcp/webhook-secret")
+            assert unauthorized.status_code == 403
+        finally:
+            app.dependency_overrides[get_current_project] = current_project_override
+
+        no_confirmation = client.post(
+            "/api/integrations/grafana_mcp/webhook-secret/rotate", json={}
+        )
+        assert no_confirmation.status_code == 400
+        rotated = client.post(
+            "/api/integrations/grafana_mcp/webhook-secret/rotate",
+            json={"confirm": True},
+        )
+        assert rotated.status_code == 200
+        second_secret = client.get(
+            "/api/integrations/grafana_mcp/webhook-secret"
+        ).json()["webhook_secret"]
+        assert not hmac.compare_digest(second_secret, first_secret)
+
+        payload = {"title": "Webhook authentication regression", "status": "firing"}
+        rejected = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json=payload,
+            headers={"X-Webhook-Secret": first_secret},
+        )
+        assert rejected.status_code == 401
+
+        real_compare_digest = hmac.compare_digest
+        with patch.object(
+            routes_monitors.hmac, "compare_digest", wraps=real_compare_digest
+        ) as compare_digest:
+            accepted = client.post(
+                f"/api/webhooks/grafana/{project.id}",
+                json=payload,
+                headers={"X-Webhook-Secret": second_secret},
+            )
+        assert accepted.status_code == 200
+        compare_digest.assert_called_once()
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_webhook_query_secret_is_redacted_from_access_logs():
+    record = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname="test",
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1", "POST", "/api/webhooks/grafana/project?secret=synthetic-secret", "1.1", 401),
+        exc_info=None,
+    )
+    assert _RedactWebhookQuerySecret().filter(record)
+    assert record.args[2].endswith("secret=%5BREDACTED%5D")

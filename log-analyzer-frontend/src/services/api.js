@@ -72,6 +72,9 @@ export const incidentsAPI = {
 export const integrationsAPI = {
   list: () => api.get("/api/integrations"),
   update: (key, data) => api.put(`/api/integrations/${key}`, data),
+  getGrafanaWebhookSecret: () => api.get("/api/integrations/grafana_mcp/webhook-secret"),
+  rotateGrafanaWebhookSecret: (confirm) =>
+    api.post("/api/integrations/grafana_mcp/webhook-secret/rotate", { confirm }),
   disconnect: (key) => api.delete(`/api/integrations/${key}`),
 };
 

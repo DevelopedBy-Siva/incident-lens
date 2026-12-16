@@ -5,11 +5,14 @@ app/main.py  —  IncidentLens
 import os
 import threading
 import logging
+import time
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api import (
     routes_auth,
@@ -56,6 +59,28 @@ def _configure_logging() -> None:
         level=level,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    logging.getLogger("uvicorn.access").addFilter(_RedactWebhookQuerySecret())
+
+
+class _RedactWebhookQuerySecret(logging.Filter):
+    """Keep the legacy webhook query credential out of HTTP access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 3 or not isinstance(args[2], str):
+            return True
+        parts = urlsplit(args[2])
+        if not parts.query:
+            return True
+        query = urlencode([
+            (key, "[REDACTED]" if key.lower() == "secret" else value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        ])
+        safe_path = urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, query, parts.fragment)
+        )
+        record.args = (*args[:2], safe_path, *args[3:])
+        return True
 
 
 _configure_logging()
@@ -67,11 +92,29 @@ def _should_reset_data_on_startup() -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
+def _initialize_database_with_retry(max_attempts: int = 5) -> None:
+    for attempt in range(1, max_attempts + 1):
+        try:
+            init_db()
+            return
+        except SQLAlchemyError as exc:
+            if attempt == max_attempts:
+                logger.error("[DB] Database initialization failed (%s)", type(exc).__name__)
+                raise
+            delay = min(2 ** (attempt - 1), 8)
+            logger.warning(
+                "[DB] Database not ready; retrying initialization (attempt %d, %s)",
+                attempt,
+                type(exc).__name__,
+            )
+            time.sleep(delay)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("[MAIN] Starting IncidentLens")
     _validate_production_config()
-    init_db()
+    _initialize_database_with_retry()
     if _should_reset_data_on_startup():
         cleanup_all_data()
         logger.warning("[MAIN] RESET_DATA_ON_STARTUP enabled; cleared incident-processing data")

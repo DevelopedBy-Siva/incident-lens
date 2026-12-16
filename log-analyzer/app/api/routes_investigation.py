@@ -11,6 +11,8 @@ Register in app/main.py:
     app.include_router(routes_investigation.router, prefix="/api", tags=["investigation"])
 """
 
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -32,6 +34,14 @@ from app.shared.database import get_db
 from app.shared.llm import configured_llm_settings, has_llm_credentials
 from app.shared.schemas import IncidentInput
 from app.api.routes_auth import get_current_project
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
 router = APIRouter()
 
@@ -257,7 +267,7 @@ def get_evidence(
             return {
                 "incident_id": incident_id,
                 "source": "investigation_run",
-                "gathered_at": run.started_at.isoformat(),
+                "gathered_at": _iso_utc(run.started_at),
                 "evidence_samples": run.evidence_samples,
                 "evidence_related_count": run.evidence_related_count,
                 "snapshot": run.evidence_snapshot,
@@ -276,7 +286,7 @@ def get_evidence(
     return {
         "incident_id": incident_id,
         "source": "live",
-        "gathered_at": evidence.gathered_at.isoformat(),
+        "gathered_at": _iso_utc(evidence.gathered_at),
         "evidence_samples": len(evidence.sample_lines),
         "evidence_related_count": len(evidence.related_incidents),
         "snapshot": evidence.as_prompt_context(),
@@ -292,7 +302,7 @@ def get_evidence(
                 "count": r.count,
                 "severity": r.severity,
                 "disposition": r.disposition,
-                "first_seen": r.first_seen.isoformat(),
+                "first_seen": _iso_utc(r.first_seen),
             }
             for r in evidence.related_incidents
         ],
@@ -340,7 +350,7 @@ def get_actions(
             "actions": [
                 {
                     "id": log.id,
-                    "actioned_at": log.actioned_at.isoformat(),
+                    "actioned_at": _iso_utc(log.actioned_at),
                     "requested_actions": getattr(log, "requested_actions", None) or [],
                     "allowed_actions": getattr(log, "allowed_actions", None) or [],
                     "blocked_actions": getattr(log, "blocked_actions", None) or [],
@@ -352,7 +362,7 @@ def get_actions(
                     "policy_tags": log.policy_tags or [],
                     "outcome": log.outcome,
                     "resolved_at": (
-                        log.resolved_at.isoformat() if log.resolved_at else None
+                        _iso_utc(log.resolved_at)
                     ),
                 }
                 for log in logs
@@ -423,8 +433,8 @@ def get_investigation(
         )
         if run:
             result["investigation"] = {
-                "started_at": run.started_at.isoformat(),
-                "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+                "started_at": _iso_utc(run.started_at),
+                "finished_at": _iso_utc(run.finished_at),
                 "evidence": {
                     "samples": run.evidence_samples,
                     "related_incidents": run.evidence_related_count,
@@ -445,9 +455,7 @@ def get_investigation(
                 "verifier": {
                     "outcome": run.verifier_outcome,
                     "checked_at": (
-                        run.verifier_checked_at.isoformat()
-                        if run.verifier_checked_at
-                        else None
+                        _iso_utc(run.verifier_checked_at)
                     ),
                 },
                 "result": {
@@ -469,7 +477,7 @@ def get_investigation(
         )
         result["action_log"] = [
             {
-                "actioned_at": al.actioned_at.isoformat(),
+                "actioned_at": _iso_utc(al.actioned_at),
                 "requested_actions": getattr(al, "requested_actions", None) or [],
                 "allowed_actions": getattr(al, "allowed_actions", None) or [],
                 "blocked_actions": getattr(al, "blocked_actions", None) or [],

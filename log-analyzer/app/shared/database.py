@@ -15,9 +15,17 @@ DATABASE_URL = os.getenv(
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL.removeprefix("postgres://")
 
-# Neon may suspend idle compute and close old connections. These settings make
-# SQLAlchemy validate pooled connections and periodically replace them.
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
+# Supabase session pooler connections are reused and checked before checkout.
+# Bound the application pool so concurrent requests cannot consume the project limit.
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=300,
+    pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
+    max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "2")),
+    pool_timeout=int(os.getenv("DB_POOL_TIMEOUT_SECONDS", "30")),
+    connect_args={"connect_timeout": 10},
+)
 SessionLocal = sessionmaker(bind=engine)
 Base = declarative_base()
 
@@ -58,8 +66,8 @@ def _ensure_action_log_columns():
                             f"ALTER TABLE action_logs ADD COLUMN {column_name} {column_type}"
                         )
                     )
-    except Exception as e:
-        print(f"[DB] ActionLog column check skipped: {e}")
+    except Exception as exc:
+        print(f"[DB] ActionLog column check skipped ({type(exc).__name__})")
 
 
 def get_db():
