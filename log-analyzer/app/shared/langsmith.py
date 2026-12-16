@@ -116,6 +116,24 @@ def sanitize_sensitive_text(
     return cleaned
 
 
+_SAFE_METRIC_TOKEN_KEYS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "cached_tokens",
+        "total_tokens",
+        "max_total_tokens",
+    }
+)
+
+
+def _is_dropped_sensitive_entry(key: str, value: Any) -> bool:
+    if key in _SAFE_METRIC_TOKEN_KEYS and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return False
+    return _is_sensitive_key(key)
+
+
 def sanitize_payload(
     value: Any,
     *,
@@ -126,7 +144,7 @@ def sanitize_payload(
         return {
             str(k): sanitize_payload(v, extra_secrets=extra_secrets)
             for k, v in value.items()
-            if not _is_sensitive_key(str(k))
+            if not _is_dropped_sensitive_entry(str(k), v)
         }
     if isinstance(value, (list, tuple)):
         return [sanitize_payload(item, extra_secrets=extra_secrets) for item in value]

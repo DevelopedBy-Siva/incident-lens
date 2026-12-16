@@ -132,7 +132,7 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with hardcoded d
     expect(screen.getByDisplayValue("oncall@shopeasy.io")).toBeInTheDocument();
     expect(screen.getByLabelText("Provider")).toHaveValue("groq");
     expect(screen.getByLabelText("Model")).toHaveValue("llama-3.3-70b-versatile");
-    expect(screen.getByLabelText("Groq API Key")).toHaveValue("gsk_shopeasy_demo_key");
+    expect(screen.getByLabelText("API Key")).toHaveValue("gsk_shopeasy_demo_key");
     expect(screen.queryByText("Agent Preferences")).not.toBeInTheDocument();
     expect(screen.queryByText("Automatically create draft pull requests")).not.toBeInTheDocument();
     expect(screen.getByText("Agent Safety Policies")).toBeInTheDocument();

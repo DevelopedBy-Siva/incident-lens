@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from time import perf_counter
 from typing import Any
 
 from app.data.scenarios import ScenarioEnvironment
 from app.serving.evidence_retrieval import PredefinedEvidenceBundle, collect_predefined_evidence
+from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.triage import classify
 from app.shared.incident_policy import POLICY_VERSION
@@ -498,6 +499,8 @@ def run_deterministic_investigation(
     scenario: ScenarioEnvironment,
     *,
     investigation_id: str | None = None,
+    auth_context: ToolAuthorizationContext | None = None,
+    extra_secrets: Sequence[str] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> "InvestigationReport":
     """Run the deterministic baseline investigation on an injected scenario."""
@@ -535,6 +538,8 @@ def run_deterministic_investigation(
             workflow_name=WORKFLOW_NAME,
             model_name="deterministic",
             model_provider="rules",
+            auth_context=auth_context,
+            extra_secrets=extra_secrets,
         )
         _emit(
             on_event,
@@ -612,6 +617,7 @@ def run_deterministic_investigation(
             unavailable_signals=bundle.unavailable_signals,
             execution_status=ExecutionStatus.COMPLETED,
             metrics=metrics,
+            project_id=bundle.incident.project_id,
         )
         _emit(
             on_event,

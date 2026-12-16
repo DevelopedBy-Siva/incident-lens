@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
-import { logout } from "../services/api";
+import { authAPI, logout } from "../services/api";
 import {
   Save,
   CheckCircle,
@@ -13,9 +13,49 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Plug,
   Shield,
   Trash2,
 } from "lucide-react";
+
+const LLM_PROVIDERS = [
+  { id: "groq", label: "Groq", defaultModel: "openai/gpt-oss-120b" },
+  { id: "gemini", label: "Google Gemini", defaultModel: "gemini-4-hydrogen" },
+  { id: "nvidia", label: "NVIDIA", defaultModel: "nvidia/nemotron-3.5-lightning-30b-a3b" },
+];
+
+function providerDefaultModel(providerId) {
+  return (
+    LLM_PROVIDERS.find((p) => p.id === providerId)?.defaultModel ||
+    "openai/gpt-oss-120b"
+  );
+}
+
+function getRequestErrorMessage(error, fallback) {
+  const detail = error?.response?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  const issues = Array.isArray(detail)
+    ? detail
+    : detail && typeof detail === "object"
+    ? [detail]
+    : null;
+  if (issues) {
+    const messages = issues
+      .map((issue) => {
+        if (typeof issue === "string") return issue;
+        if (!issue || typeof issue !== "object") return "";
+        const message = typeof issue.msg === "string" ? issue.msg : "";
+        const location = Array.isArray(issue.loc)
+          ? issue.loc.filter((part) => part !== "body").join(".")
+          : "";
+        if (message && location) return `${location}: ${message}`;
+        return message || "";
+      })
+      .filter(Boolean);
+    if (messages.length) return messages.join("; ");
+  }
+  return fallback;
+}
 
 function SectionHeader({ title, description, open, onToggle }) {
   return (
@@ -58,16 +98,31 @@ function Settings() {
   });
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [llmTestResult, setLlmTestResult] = useState(null);
+  const [draftModelsByProvider, setDraftModelsByProvider] = useState({});
+  const [draftKeysByProvider, setDraftKeysByProvider] = useState({});
   const [showLlmKey, setShowLlmKey] = useState(false);
   const [maintenanceMessage, setMaintenanceMessage] = useState("");
   const [requestError, setRequestError] = useState("");
 
   useEffect(() => {
+    const activeProvider = settings.llm_provider || "groq";
+    const providersInfo = settings.llm_providers || {};
+    const initialModels = {};
+    for (const prov of LLM_PROVIDERS) {
+      initialModels[prov.id] =
+        providersInfo[prov.id]?.model ||
+        (prov.id === activeProvider ? settings.llm_model : "") ||
+        prov.defaultModel;
+    }
+    setDraftModelsByProvider(initialModels);
+    setDraftKeysByProvider({});
     setForm((current) => ({
       ...current,
       user_email: settings.user_email || "",
-      llm_provider: settings.llm_provider || "groq",
-      llm_model: settings.llm_model || "",
+      llm_provider: activeProvider,
+      llm_model: initialModels[activeProvider] || providerDefaultModel(activeProvider),
       llm_api_key: "",
     }));
   }, [settings]);
@@ -78,12 +133,89 @@ function Settings() {
       (sum, investigation) => sum + Number(investigation?.metrics?.estimated_cost_usd || 0),
       0
     );
-    return { count: invList.length, cost: cost.toFixed(2) };
+    const hasUnavailableCost = invList.some(
+      (investigation) => investigation?.metrics?.estimated_cost_usd == null
+    );
+    return {
+      count: invList.length,
+      cost: hasUnavailableCost ? "Unavailable" : `$${cost.toFixed(2)}`,
+    };
   }, [investigations]);
 
   const handleChange = (e) => {
-    setForm((prev) => ({ ...prev, [e.target.name]: e.target.value }));
+    const { name, value } = e.target;
+    if (name === "llm_provider") {
+      const nextProvider = value;
+      const savedProviderModel = settings.llm_providers?.[nextProvider]?.model;
+      const nextModel =
+        draftModelsByProvider[nextProvider] ||
+        savedProviderModel ||
+        providerDefaultModel(nextProvider);
+      const nextKey = draftKeysByProvider[nextProvider] || "";
+      setForm((prev) => ({
+        ...prev,
+        llm_provider: nextProvider,
+        llm_model: nextModel,
+        llm_api_key: nextKey,
+      }));
+      setLlmTestResult(null);
+      setSaved(false);
+      return;
+    }
+    if (name === "llm_model") {
+      setDraftModelsByProvider((prev) => ({
+        ...prev,
+        [form.llm_provider]: value,
+      }));
+    } else if (name === "llm_api_key") {
+      setDraftKeysByProvider((prev) => ({
+        ...prev,
+        [form.llm_provider]: value,
+      }));
+    }
+    setForm((prev) => ({ ...prev, [name]: value }));
+    if (name === "llm_model" || name === "llm_api_key") {
+      setLlmTestResult(null);
+    }
     setSaved(false);
+  };
+
+  const selectedProviderMeta = settings.llm_providers?.[form.llm_provider];
+  const isSelectedKeyConfigured = Boolean(
+    selectedProviderMeta
+      ? selectedProviderMeta.api_key_configured
+      : settings.llm_provider === form.llm_provider && settings.llm_api_key_configured
+  );
+
+  const handleTestLlmConnection = async () => {
+    if (testingLlm) return;
+    setTestingLlm(true);
+    setLlmTestResult(null);
+    setRequestError("");
+    try {
+      const response = await authAPI.testLlmConnection({
+        llm_provider: form.llm_provider,
+        llm_model: (form.llm_model || "").trim() || providerDefaultModel(form.llm_provider),
+        llm_api_key: form.llm_api_key || undefined,
+      });
+      setLlmTestResult({
+        ok: true,
+        message:
+          response.data?.message ||
+          `Connected to ${form.llm_provider} (${form.llm_model}).`,
+        latency_ms: response.data?.latency_ms,
+      });
+    } catch (error) {
+      setLlmTestResult({
+        ok: false,
+        message: getRequestErrorMessage(
+          error,
+          "Connection test failed. Verify your provider, model, and API key."
+        ),
+      });
+    } finally {
+      setTestingLlm(false);
+    }
   };
 
   const toggleSection = (key) => {
@@ -107,7 +239,7 @@ function Settings() {
       setSaved(true);
       setTimeout(() => setSaved(false), 3000);
     } catch (error) {
-      setRequestError(error.response?.data?.detail || "Could not save settings.");
+      setRequestError(getRequestErrorMessage(error, "Could not save settings."));
     } finally {
       setSaving(false);
     }
@@ -119,7 +251,7 @@ function Settings() {
       await clearIncidentData();
       setMaintenanceMessage("Incident data cleared.");
     } catch (error) {
-      setRequestError(error.response?.data?.detail || "Could not clear incident data.");
+      setRequestError(getRequestErrorMessage(error, "Could not clear incident data."));
     }
   };
 
@@ -130,7 +262,7 @@ function Settings() {
       logout();
       navigate("/login", { replace: true });
     } catch (error) {
-      setRequestError(error.response?.data?.detail || "Could not delete the project.");
+      setRequestError(getRequestErrorMessage(error, "Could not delete the project."));
     }
   };
 
@@ -192,7 +324,7 @@ function Settings() {
           <div className="soft-card px-5">
             <SectionHeader
               title="LLM Provider"
-              description="Model and API credentials for agentic investigations."
+              description="Model and API credentials for AI investigations."
               open={openSections.llm}
               onToggle={() => toggleSection("llm")}
             />
@@ -213,7 +345,11 @@ function Settings() {
                       onChange={handleChange}
                       className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm"
                     >
-                      <option value={settings.llm_provider || "groq"}>{settings.llm_provider || "groq"}</option>
+                      {LLM_PROVIDERS.map((prov) => (
+                        <option key={prov.id} value={prov.id}>
+                          {prov.label}
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div>
@@ -229,6 +365,7 @@ function Settings() {
                       name="llm_model"
                       value={form.llm_model}
                       onChange={handleChange}
+                      placeholder={providerDefaultModel(form.llm_provider)}
                       className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm font-mono"
                     />
                   </div>
@@ -238,7 +375,7 @@ function Settings() {
                     htmlFor="llm-api-key"
                     className="block text-xs text-google-muted mb-1"
                   >
-                    Groq API Key
+                    API Key
                   </label>
                   <div className="relative">
                     <Cpu
@@ -251,18 +388,63 @@ function Settings() {
                       name="llm_api_key"
                       value={form.llm_api_key}
                       onChange={handleChange}
-                      placeholder={settings.llm_api_key_configured ? "Key is configured" : "Enter an API key"}
+                      autoComplete="off"
+                      placeholder={
+                        isSelectedKeyConfigured ? "Key is configured" : "Enter an API key"
+                      }
                       className="w-full pl-9 pr-9 py-2 bg-black text-white border border-google-border rounded-lg text-sm font-mono"
                     />
                     <button
                       type="button"
-                      aria-label={showLlmKey ? "Hide Groq API Key" : "Show Groq API Key"}
+                      aria-label={showLlmKey ? "Hide API Key" : "Show API Key"}
                       onClick={() => setShowLlmKey((v) => !v)}
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 text-google-muted hover:text-white"
                     >
                       {showLlmKey ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
                   </div>
+                  <p className="mt-1.5 text-[11px] text-google-muted">
+                    {isSelectedKeyConfigured
+                      ? "Key is configured for this provider. Leave blank to keep the saved credential."
+                      : "Enter credentials for the selected provider. Deterministic investigations work without LLM credentials."}
+                  </p>
+                </div>
+
+                {llmTestResult && (
+                  <div
+                    role="status"
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      llmTestResult.ok
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        : "border-red-500/30 bg-red-500/10 text-red-300"
+                    }`}
+                  >
+                    {llmTestResult.message}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleTestLlmConnection}
+                    disabled={testingLlm || saving}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-google-border bg-black px-3 py-2 text-xs font-medium text-neutral-200 hover:bg-neutral-900 transition-colors disabled:cursor-wait disabled:opacity-70"
+                  >
+                    {testingLlm ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Plug size={13} />
+                    )}
+                    <span>{testingLlm ? "Testing connection…" : "Test connection"}</span>
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving || testingLlm}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs font-medium text-neutral-200 hover:bg-neutral-700 transition-colors disabled:cursor-wait disabled:opacity-70"
+                  >
+                    {saving ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                    <span>{saving ? "Saving…" : "Save changes"}</span>
+                  </button>
                 </div>
               </div>
             )}
@@ -313,7 +495,7 @@ function Settings() {
                 <div className="rounded-xl border border-google-border bg-black px-4 py-3 flex items-center justify-between gap-4">
                   <span className="text-sm text-google-muted">AI usage this month</span>
                   <span className="font-mono text-sm text-white">
-                    {monthlyUsage.count} investigations · ${monthlyUsage.cost}
+                    {monthlyUsage.count} investigations · {monthlyUsage.cost}
                   </span>
                 </div>
               </div>
@@ -350,7 +532,7 @@ function Settings() {
             className="w-full py-3 rounded-lg text-sm font-medium text-neutral-200 flex items-center justify-center gap-2 bg-neutral-800 border border-neutral-700 hover:bg-neutral-700 transition-colors disabled:cursor-wait disabled:opacity-70"
           >
             {saving ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
-            <span>{saving ? "Saving Settings…" : "Save Settings"}</span>
+            <span>{saving ? "Saving settings…" : "Save settings"}</span>
           </button>
         </form>
 

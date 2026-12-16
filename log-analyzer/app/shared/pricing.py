@@ -30,6 +30,7 @@ DEFAULT_MODEL_PRICING_USD_PER_1M: dict[str, ModelPricing] = {
     "claude-3-7-sonnet-latest": ModelPricing(input_per_1m_usd=3.00, output_per_1m_usd=15.00),
     "gemini-2.5-flash": ModelPricing(input_per_1m_usd=0.30, output_per_1m_usd=2.50),
     "gemini-2.5-pro": ModelPricing(input_per_1m_usd=1.25, output_per_1m_usd=10.00),
+    "gemini-4-hydrogen": ModelPricing(input_per_1m_usd=1.50, output_per_1m_usd=7.50),
 }
 
 

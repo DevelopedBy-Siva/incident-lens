@@ -33,6 +33,8 @@ class InvestigationState(TypedDict, total=False):
     iterations: int
     input_tokens: int
     output_tokens: int
+    reasoning_tokens: int
+    cached_tokens: int
     total_tokens: int
     model_latency_ms: float
     tool_latency_ms: float
@@ -42,6 +44,10 @@ class InvestigationState(TypedDict, total=False):
     failed_tool_calls: int
     guardrail_events: Annotated[list[dict[str, Any]], add]
     executed_tool_signatures: dict[str, str]
+    tool_query_cache: dict[str, dict[str, Any]]
+    llm_seen_evidence_ids: list[str]
+    consecutive_no_progress_rounds: int
+    force_final_report: bool
     pending_tool_calls: list[dict[str, Any]]
     candidate_output: Optional[ModelInvestigationOutput]
     unavailable_signals: list[str]
@@ -72,6 +78,8 @@ def create_initial_state(
         iterations=0,
         input_tokens=0,
         output_tokens=0,
+        reasoning_tokens=0,
+        cached_tokens=0,
         total_tokens=0,
         model_latency_ms=0.0,
         tool_latency_ms=0.0,
@@ -81,6 +89,10 @@ def create_initial_state(
         failed_tool_calls=0,
         guardrail_events=[],
         executed_tool_signatures={},
+        tool_query_cache={},
+        llm_seen_evidence_ids=[],
+        consecutive_no_progress_rounds=0,
+        force_final_report=False,
         pending_tool_calls=[],
         candidate_output=None,
         unavailable_signals=[],

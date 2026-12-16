@@ -780,31 +780,48 @@ def test_invalid_evidence_references_and_malformed_report():
 
 
 def test_budget_exhaustion_on_repeated_tool_requests():
+    from app.shared.schemas import EvidenceRecord
+
     env = load_scenario("ecom-inc-01")
-    repeated_log_call = _ai_tool_msg(
+    env.query_logs = lambda **kw: (  # type: ignore[method-assign]
         [
-            {
-                "id": "call-rep-1",
-                "name": "search_logs",
-                "args": {
-                    "service": "checkout-service",
-                    "time_range": {"start": "2026-11-16T09:40:00Z", "end": "2026-11-16T10:05:00Z"},
-                    "query": "status=500",
-                },
-            },
-            {
-                "id": "call-rep-2",
-                "name": "search_logs",
-                "args": {
-                    "service": "checkout-service",
-                    "time_range": {"start": "2026-11-16T09:40:00Z", "end": "2026-11-16T10:05:00Z"},
-                    "query": "ERROR",
-                },
-            },
-        ]
+            EvidenceRecord(
+                evidence_id=f"ev-turn-{kw.get('query')}",
+                source_type="log",
+                source="checkout-service",
+                summary=f"Log match {kw.get('query')}",
+                content=f"Log match {kw.get('query')}",
+            )
+        ],
+        1,
     )
-    # Provide more turns than MAX_TOOL_CALLS / MAX_MODEL_CALLS so budget terminates loop.
-    model, _ = _scripted_agent_model([repeated_log_call] * (MAX_MODEL_CALLS + 2))
+    # Provide more turns than MAX_TOOL_CALLS / MAX_MODEL_CALLS with distinct queries so budget terminates loop.
+    turns = [
+        _ai_tool_msg(
+            [
+                {
+                    "id": f"call-rep-{turn}-1",
+                    "name": "search_logs",
+                    "args": {
+                        "service": "checkout-service",
+                        "time_range": {"start": "2026-11-16T09:40:00Z", "end": "2026-11-16T10:05:00Z"},
+                        "query": f"status=500-{turn}",
+                    },
+                },
+                {
+                    "id": f"call-rep-{turn}-2",
+                    "name": "search_logs",
+                    "args": {
+                        "service": "checkout-service",
+                        "time_range": {"start": "2026-11-16T09:40:00Z", "end": "2026-11-16T10:05:00Z"},
+                        "query": f"ERROR-{turn}",
+                    },
+                },
+            ]
+        )
+        for turn in range(MAX_MODEL_CALLS + 2)
+    ]
+    model, _ = _scripted_agent_model(turns)
     report = run_agentic_investigation(
         env, investigation_id="p5-budget-01", settings=_settings(), chat_model=model
     )

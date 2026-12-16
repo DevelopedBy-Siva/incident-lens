@@ -49,6 +49,7 @@ export const authAPI = {
   login: (data) => api.post("/api/auth/login", data),
   getMe: () => api.get("/api/auth/me"),
   updateSettings: (data) => api.put("/api/auth/settings", data),
+  testLlmConnection: (data) => api.post("/api/auth/settings/llm/test", data),
   deleteProject: () => api.delete("/api/auth/project"),
   settingsStatus: () => api.get("/api/auth/settings/status"),
 };
@@ -60,7 +61,7 @@ export const incidentsAPI = {
   close: (id) => api.post(`/api/incidents/${id}/close`),
   ignore: (id) => api.post(`/api/incidents/${id}/ignore`),
   updateStatus: (id, status) => api.post(`/api/incidents/${id}/status`, { status }),
-  investigate: (id, payload = { workflow: "auto" }) =>
+  investigate: (id, payload = { workflow: "agentic" }) =>
     api.post(`/api/incidents/${id}/investigate`, payload),
   analyze: (id) => api.post(`/api/incidents/${id}/analyze`),
   // Agent visibility — new

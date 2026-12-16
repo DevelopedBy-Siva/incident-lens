@@ -7,7 +7,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.shared.incident_policy import DISPOSITIONS, SEVERITIES
 
@@ -158,6 +158,8 @@ class ExecutionMetrics(BaseModel):
     iterations: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+    reasoning_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
     total_tokens: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0)
     model_latency_ms: float = Field(default=0.0, ge=0.0)
@@ -168,6 +170,15 @@ class ExecutionMetrics(BaseModel):
     failed_tool_calls: int = Field(default=0, ge=0)
     model_name: Optional[str] = None
     provider: Optional[str] = None
+
+
+class StructuredRemediationStep(BaseModel):
+    """Strict structured remediation entry compatible with provider JSON Schema validation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: str
+    action: str
 
 
 class ModelInvestigationOutput(BaseModel):
@@ -200,7 +211,7 @@ class ModelInvestigationOutput(BaseModel):
     supporting_evidence_ids: list[str] = Field(default_factory=list)
     retrieved_evidence_ids: list[str] = Field(default_factory=list)
     recommended_remediation: list[str] = Field(default_factory=list)
-    structured_remediation: list[dict[str, str]] = Field(default_factory=list)
+    structured_remediation: list[StructuredRemediationStep] = Field(default_factory=list)
     ticket_title: str = ""
     ticket_body: str = ""
 

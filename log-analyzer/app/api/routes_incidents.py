@@ -405,6 +405,7 @@ def get_incident(
             "diagnosis_status": inv.diagnosis_status,
             "root_cause": (inv.report_json or {}).get("root_cause"),
             "summary": (inv.report_json or {}).get("summary"),
+            "error_message": inv.error_message,
             "linked_pr": inv.linked_pr_json,
             "human_feedback": inv.human_feedback,
             "latency_ms": (inv.metrics_json or {}).get("latency_ms"),

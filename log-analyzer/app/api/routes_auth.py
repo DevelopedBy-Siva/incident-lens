@@ -15,6 +15,18 @@ from app.control.auth import (
 from app.control.maintenance import delete_project
 from app.control.models import Project, ProjectIntegration
 from app.shared.database import get_db
+from app.shared.llm import (
+    DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_PROVIDER,
+    SUPPORTED_PROJECT_LLM_PROVIDERS,
+    LLMSettings,
+    default_model_for_provider,
+    extract_project_llm_providers,
+    normalize_llm_error,
+    normalize_project_llm_provider,
+    provider_env_api_key,
+    test_llm_connection,
+)
 from app.shared.observability import trace_operation
 
 router = APIRouter()
@@ -77,10 +89,17 @@ class ProjectSettings(BaseModel):
     def validate_llm_provider(cls, v):
         if v is None:
             return None
-        cleaned = str(v).strip().lower()
-        if cleaned != "groq":
-            raise ValueError("Only 'groq' is supported as an LLM provider right now")
-        return cleaned
+        return normalize_project_llm_provider(v)
+
+
+class LLMConnectionTestRequest(BaseModel):
+    llm_provider: str
+    llm_model: Optional[str] = None
+    llm_api_key: Optional[str] = None
+
+    @validator("llm_provider")
+    def validate_llm_provider(cls, v):
+        return normalize_project_llm_provider(v)
 
 
 def _project_observability_status(project: Project, db: Session | None) -> tuple[str, bool]:
@@ -103,31 +122,43 @@ def _project_observability_status(project: Project, db: Session | None) -> tuple
 
 
 def _project_llm_status(project: Project, db: Session | None) -> dict:
-    default = {
-        "provider": "groq",
-        "model": "openai/gpt-oss-120b",
-        "api_key_configured": False,
-        "api_key": None,
-    }
-    if db is None:
-        return default
-    row = (
-        db.query(ProjectIntegration)
-        .filter(
-            ProjectIntegration.project_id == project.id,
-            ProjectIntegration.integration_type == "llm_provider",
+    providers_map = extract_project_llm_providers(None)
+    active_provider = DEFAULT_LLM_PROVIDER
+
+    if db is not None:
+        row = (
+            db.query(ProjectIntegration)
+            .filter(
+                ProjectIntegration.project_id == project.id,
+                ProjectIntegration.integration_type == "llm_provider",
+            )
+            .first()
         )
-        .first()
-    )
-    if not row:
-        return default
-    cfg = row.config_json or {}
-    has_key = bool(str(cfg.get("api_key") or "").strip())
+        if row and isinstance(row.config_json, dict):
+            cfg = row.config_json
+            raw_prov = str(cfg.get("provider") or DEFAULT_LLM_PROVIDER).strip().lower()
+            if raw_prov in SUPPORTED_PROJECT_LLM_PROVIDERS:
+                active_provider = raw_prov
+            providers_map = extract_project_llm_providers(cfg)
+
+    active_entry = providers_map.get(active_provider, {})
+    has_key = bool(str(active_entry.get("api_key") or "").strip())
+    masked_providers = {
+        prov_id: {
+            "provider": prov_id,
+            "label": SUPPORTED_PROJECT_LLM_PROVIDERS[prov_id]["label"],
+            "default_model": SUPPORTED_PROJECT_LLM_PROVIDERS[prov_id]["default_model"],
+            "model": entry.get("model") or default_model_for_provider(prov_id),
+            "api_key_configured": bool(str(entry.get("api_key") or "").strip()),
+        }
+        for prov_id, entry in providers_map.items()
+    }
     return {
-        "provider": str(cfg.get("provider") or "groq"),
-        "model": str(cfg.get("model") or "openai/gpt-oss-120b"),
+        "provider": active_provider,
+        "model": active_entry.get("model") or default_model_for_provider(active_provider),
         "api_key_configured": has_key,
         "api_key": (HIDDEN if project.is_test else "••••••") if has_key else None,
+        "providers": masked_providers,
     }
 
 
@@ -147,6 +178,7 @@ def _project_to_dict(project: Project, db: Session | None = None) -> dict:
         "llm_model": llm_info["model"],
         "llm_api_key_configured": llm_info["api_key_configured"],
         "llm_api_key": llm_info["api_key"],
+        "llm_providers": llm_info["providers"],
         "observability": {
             "provider": provider,
             "configured": obs_configured,
@@ -278,19 +310,36 @@ def update_settings(
             .first()
         )
         cfg = dict(llm_row.config_json or {}) if llm_row else {}
-        cfg["provider"] = settings.llm_provider or cfg.get("provider") or "groq"
+        providers_map = extract_project_llm_providers(cfg)
+
+        raw_current_prov = str(cfg.get("provider") or DEFAULT_LLM_PROVIDER).strip().lower()
+        current_prov = raw_current_prov if raw_current_prov in SUPPORTED_PROJECT_LLM_PROVIDERS else DEFAULT_LLM_PROVIDER
+        target_provider = settings.llm_provider or current_prov
+        entry = dict(providers_map.get(target_provider) or {})
+
         if settings.llm_model is not None and settings.llm_model.strip():
-            cfg["model"] = settings.llm_model.strip()
-        else:
-            cfg.setdefault("model", "openai/gpt-oss-120b")
+            entry["model"] = settings.llm_model.strip()
+        elif not entry.get("model"):
+            entry["model"] = default_model_for_provider(target_provider)
+
         if settings.llm_api_key is not None and settings.llm_api_key not in {"••••••", HIDDEN}:
             cleaned_key = settings.llm_api_key.strip()
             if cleaned_key:
-                cfg["api_key"] = cleaned_key
-                cfg["access_mode"] = "custom"
+                entry["api_key"] = cleaned_key
             else:
-                cfg.pop("api_key", None)
-                cfg["access_mode"] = "platform"
+                entry.pop("api_key", None)
+
+        providers_map[target_provider] = entry
+        cfg["providers"] = providers_map
+        cfg["provider"] = target_provider
+        cfg["model"] = entry["model"]
+        if entry.get("api_key"):
+            cfg["api_key"] = entry["api_key"]
+            cfg["access_mode"] = "custom"
+        else:
+            cfg.pop("api_key", None)
+            cfg["access_mode"] = "platform"
+
         if llm_row is None:
             db.add(
                 ProjectIntegration(
@@ -319,6 +368,68 @@ def update_settings(
     except Exception:
         db.rollback()
         raise HTTPException(status_code=500, detail="Failed to update settings")
+
+
+@router.post("/settings/llm/test")
+def test_llm_settings(
+    body: LLMConnectionTestRequest,
+    project: Project = Depends(get_current_project),
+    db: Session = Depends(get_db),
+):
+    """Test unsaved or stored LLM provider settings with a lightweight inference request."""
+    llm_row = (
+        db.query(ProjectIntegration)
+        .filter(
+            ProjectIntegration.project_id == project.id,
+            ProjectIntegration.integration_type == "llm_provider",
+        )
+        .first()
+    )
+    providers_map = extract_project_llm_providers(llm_row.config_json if llm_row else None)
+    saved_entry = providers_map.get(body.llm_provider) or {}
+
+    target_model = (
+        (body.llm_model or "").strip()
+        or str(saved_entry.get("model") or "").strip()
+        or default_model_for_provider(body.llm_provider)
+    )
+
+    candidate_key = (
+        ""
+        if body.llm_api_key in {None, "••••••", HIDDEN}
+        else str(body.llm_api_key).strip()
+    )
+    resolved_key = candidate_key or str(saved_entry.get("api_key") or "").strip() or (provider_env_api_key(body.llm_provider) or "")
+    label = SUPPORTED_PROJECT_LLM_PROVIDERS[body.llm_provider]["label"]
+    if not resolved_key:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Enter an API key for {label} or save credentials first.",
+        )
+
+    extra_secrets = tuple(k for k in (resolved_key,) if len(k) >= 6)
+    try:
+        result = test_llm_connection(
+            LLMSettings(
+                provider=body.llm_provider,
+                model=target_model,
+                api_key=resolved_key,
+            ),
+            extra_secrets=extra_secrets,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=normalize_llm_error(
+                exc,
+                provider=body.llm_provider,
+                model=target_model,
+                extra_secrets=extra_secrets,
+            ),
+        ) from exc
+    return result
 
 
 @router.delete("/project")

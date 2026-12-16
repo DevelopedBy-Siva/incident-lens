@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from time import perf_counter
 from typing import Any
 
@@ -13,6 +15,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.data.scenarios import ScenarioEnvironment
 from app.serving.evidence_retrieval import PredefinedEvidenceBundle, collect_predefined_evidence
+from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.triage import classify
 from app.shared.incident_policy import POLICY_TEXT, POLICY_VERSION, SYSTEM_PROMPT
@@ -23,7 +26,15 @@ from app.shared.langsmith import (
     trace_stage,
     trace_workflow,
 )
-from app.shared.llm import LLMSettings, configured_llm_settings, get_chat_model
+from app.shared.llm import (
+    LLMSettings,
+    configured_llm_settings,
+    extract_token_usage,
+    get_chat_model,
+    invoke_with_backoff,
+    is_structured_output_error,
+    normalize_llm_error,
+)
 from app.shared.schemas import (
     DiagnosisStatus,
     ExecutionMetrics,
@@ -36,7 +47,11 @@ from app.shared.schemas import (
 WORKFLOW_NAME = "single_call_llm_investigation"
 
 
-def _build_single_call_messages(bundle: PredefinedEvidenceBundle) -> list[Any]:
+def _build_single_call_messages(
+    bundle: PredefinedEvidenceBundle,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> list[Any]:
     incident = bundle.incident
     incident_summary = sanitize_payload(
         {
@@ -49,21 +64,31 @@ def _build_single_call_messages(bundle: PredefinedEvidenceBundle) -> list[Any]:
             "last_seen": incident.last_seen.isoformat() if incident.last_seen else None,
             "sample_lines": incident.sample_lines,
             "metadata": incident.metadata,
-        }
+        },
+        extra_secrets=extra_secrets,
     )
 
     evidence_lines: list[str] = []
+    max_line_chars = 220 if len(bundle.evidence_records) > 10 else 450
     for rec in bundle.evidence_records:
         ts = rec.timestamp.isoformat() if rec.timestamp else "unknown"
-        raw_content = sanitize_sensitive_text(rec.content or rec.summary)
-        safe_meta = sanitize_payload(rec.metadata)
+        raw_content = sanitize_sensitive_text(rec.content or rec.summary, extra_secrets=extra_secrets)
+        if len(raw_content) > max_line_chars:
+            raw_content = raw_content[:max_line_chars] + "..."
+        if len(bundle.evidence_records) <= 10:
+            safe_meta = sanitize_payload(rec.metadata, extra_secrets=extra_secrets)
+            meta_suffix = f" | metadata={json.dumps(safe_meta, separators=(',', ':'), sort_keys=True)}"
+        else:
+            meta_suffix = ""
         evidence_lines.append(
-            f"- [{rec.evidence_id}] ({rec.source_type}, service={rec.source}, ts={ts}): "
-            f"{raw_content} | metadata={json.dumps(safe_meta, sort_keys=True)}"
+            f"- [{rec.evidence_id}] ({rec.source_type}, {rec.source}, {ts}): {raw_content}{meta_suffix}"
         )
 
     unavailable_text = (
-        "\n".join(f"- {sanitize_sensitive_text(item)}" for item in bundle.unavailable_signals)
+        "\n".join(
+            f"- {sanitize_sensitive_text(item, extra_secrets=extra_secrets)}"
+            for item in bundle.unavailable_signals
+        )
         if bundle.unavailable_signals
         else "(none)"
     )
@@ -80,7 +105,7 @@ def _build_single_call_messages(bundle: PredefinedEvidenceBundle) -> list[Any]:
         "- Clearly distinguish observed_facts, supported diagnosis (root_cause + diagnosis_status='supported'), "
         "hypotheses (unproven candidates), and uncertainties (missing telemetry or open questions).\n"
         "- Acknowledge missing information explicitly and use diagnosis_status='inconclusive' and root_cause=null if evidence is insufficient.\n\n"
-        f"INCIDENT:\n{json.dumps(incident_summary, indent=2)}\n\n"
+        f"INCIDENT:\n{json.dumps(incident_summary, separators=(',', ':'))}\n\n"
         f"COLLECTED EVIDENCE:\n" + ("\n".join(evidence_lines) if evidence_lines else "(none)") + "\n\n"
         f"UNAVAILABLE TELEMETRY:\n{unavailable_text}"
     )
@@ -98,22 +123,8 @@ def _build_single_call_messages(bundle: PredefinedEvidenceBundle) -> list[Any]:
     ]
 
 
-def _extract_usage(raw_message: Any) -> tuple[int, int, int]:
-    usage = getattr(raw_message, "usage_metadata", None)
-    if isinstance(usage, dict):
-        inp = int(usage.get("input_tokens") or 0)
-        out = int(usage.get("output_tokens") or 0)
-        total = int(usage.get("total_tokens") or (inp + out))
-        return inp, out, total
-    response_meta = getattr(raw_message, "response_metadata", None)
-    if isinstance(response_meta, dict):
-        token_usage = response_meta.get("token_usage") or response_meta.get("usage") or {}
-        if isinstance(token_usage, dict):
-            inp = int(token_usage.get("prompt_tokens") or token_usage.get("input_tokens") or 0)
-            out = int(token_usage.get("completion_tokens") or token_usage.get("output_tokens") or 0)
-            total = int(token_usage.get("total_tokens") or (inp + out))
-            return inp, out, total
-    return 0, 0, 0
+def _extract_usage(raw_message: Any) -> dict[str, int]:
+    return extract_token_usage(raw_message)
 
 
 def _is_timeout_error(exc: Exception) -> bool:
@@ -143,6 +154,40 @@ def _fallback_candidate(
     )
 
 
+def _parse_json_report(content: Any) -> ModelInvestigationOutput:
+    if isinstance(content, ModelInvestigationOutput):
+        return content
+    if isinstance(content, dict):
+        return ModelInvestigationOutput.model_validate(content)
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+        ]
+        text = "\n".join(parts)
+    else:
+        text = str(content or "")
+
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    try:
+        return ModelInvestigationOutput.model_validate_json(cleaned)
+    except Exception:
+        start_idx = cleaned.find("{")
+        if start_idx >= 0:
+            decoder = json.JSONDecoder()
+            parsed, _ = decoder.raw_decode(cleaned[start_idx:])
+            return ModelInvestigationOutput.model_validate(parsed)
+        raise ValueError("Response did not contain a valid JSON investigation report")
+
+
 def _emit(on_event: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
     if on_event is not None:
         on_event(payload)
@@ -155,6 +200,8 @@ def run_single_call_investigation(
     settings: LLMSettings | None = None,
     chat_model: BaseChatModel | None = None,
     timeout_seconds: float = 60.0,
+    auth_context: ToolAuthorizationContext | None = None,
+    extra_secrets: Sequence[str] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> InvestigationReport:
     """Run predefined evidence collection followed by one structured LLM call.
@@ -198,6 +245,8 @@ def run_single_call_investigation(
             workflow_name=WORKFLOW_NAME,
             model_name=resolved_settings.model,
             model_provider=resolved_settings.provider,
+            auth_context=auth_context,
+            extra_secrets=extra_secrets,
         )
         _emit(
             on_event,
@@ -212,7 +261,7 @@ def run_single_call_investigation(
             },
         )
 
-        messages = _build_single_call_messages(bundle)
+        messages = _build_single_call_messages(bundle, extra_secrets=extra_secrets)
         run_config = langsmith_run_config(
             investigation_id=inv_id,
             workflow_name=WORKFLOW_NAME,
@@ -230,6 +279,8 @@ def run_single_call_investigation(
         model_latency_ms = 0.0
         input_tokens = 0
         output_tokens = 0
+        reasoning_tokens = 0
+        cached_tokens = 0
         total_tokens = 0
         execution_status = ExecutionStatus.COMPLETED
         error_message: str | None = None
@@ -275,15 +326,64 @@ def run_single_call_investigation(
                         include_raw=True,
                     )
                     model_calls = 1
-                    response = structured_runnable.invoke(messages, config=run_config)
+                    try:
+                        response = invoke_with_backoff(
+                            structured_runnable,
+                            messages,
+                            config=run_config,
+                            timeout_seconds=timeout_seconds,
+                            started_at_monotonic=started,
+                        )
+                    except Exception as struct_exc:
+                        if not is_structured_output_error(struct_exc):
+                            raise
+                        schema_json = json.dumps(
+                            ModelInvestigationOutput.model_json_schema(),
+                            separators=(",", ":"),
+                        )
+                        fallback_messages = [
+                            *messages[:-1],
+                            HumanMessage(
+                                content=(
+                                    f"{messages[-1].content}\n\n"
+                                    "Keep all text concise and respond ONLY with one valid JSON object matching this schema:\n"
+                                    f"{schema_json}"
+                                )
+                            ),
+                        ]
+                        raw_fallback = invoke_with_backoff(
+                            model,
+                            fallback_messages,
+                            config=run_config,
+                            timeout_seconds=timeout_seconds,
+                            started_at_monotonic=started,
+                        )
+                        model_latency_ms = round((perf_counter() - model_started) * 1000.0, 3)
+                        usage_counts = _extract_usage(raw_fallback)
+                        input_tokens = usage_counts["input_tokens"]
+                        output_tokens = usage_counts["output_tokens"]
+                        reasoning_tokens = usage_counts["reasoning_tokens"]
+                        cached_tokens = usage_counts["cached_tokens"]
+                        total_tokens = usage_counts["total_tokens"]
+                        candidate = _parse_json_report(
+                            getattr(raw_fallback, "content", raw_fallback)
+                        )
+                        response = None
                     model_latency_ms = round((perf_counter() - model_started) * 1000.0, 3)
 
-                    if isinstance(response, ModelInvestigationOutput):
+                    if response is None:
+                        pass
+                    elif isinstance(response, ModelInvestigationOutput):
                         candidate = response
                     elif isinstance(response, dict):
                         raw_msg = response.get("raw")
                         if raw_msg is not None:
-                            input_tokens, output_tokens, total_tokens = _extract_usage(raw_msg)
+                            usage_counts = _extract_usage(raw_msg)
+                            input_tokens = usage_counts["input_tokens"]
+                            output_tokens = usage_counts["output_tokens"]
+                            reasoning_tokens = usage_counts["reasoning_tokens"]
+                            cached_tokens = usage_counts["cached_tokens"]
+                            total_tokens = usage_counts["total_tokens"]
                         parsing_error = response.get("parsing_error")
                         parsed = response.get("parsed")
                         if parsing_error is not None or parsed is None:
@@ -306,7 +406,12 @@ def run_single_call_investigation(
                         if _is_timeout_error(exc)
                         else ExecutionStatus.FAILED
                     )
-                    error_message = f"{type(exc).__name__}: {exc}"
+                    error_message = normalize_llm_error(
+                        exc,
+                        provider=resolved_settings.provider,
+                        model=resolved_settings.model,
+                        extra_secrets=tuple(extra_secrets),
+                    )
 
             if candidate is None:
                 candidate = _fallback_candidate(
@@ -325,6 +430,16 @@ def run_single_call_investigation(
                         if error_message is None
                         else f"Model error: {error_message}"
                     ),
+                    "model_name": resolved_settings.model,
+                    "provider": resolved_settings.provider,
+                    "token_usage": {
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "reasoning_tokens": reasoning_tokens,
+                        "cached_tokens": cached_tokens,
+                        "total_tokens": total_tokens,
+                    },
+                    "error": error_message,
                 },
             )
 
@@ -355,6 +470,8 @@ def run_single_call_investigation(
             iterations=1,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            cached_tokens=cached_tokens,
             total_tokens=total_tokens,
             latency_ms=latency_ms,
             model_latency_ms=model_latency_ms,
@@ -376,6 +493,7 @@ def run_single_call_investigation(
             execution_status=execution_status,
             metrics=metrics,
             error_message=error_message,
+            project_id=bundle.incident.project_id,
         )
         _emit(
             on_event,

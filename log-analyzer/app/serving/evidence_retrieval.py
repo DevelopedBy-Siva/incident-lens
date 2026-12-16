@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.data.scenarios import ScenarioEnvironment
+from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.tools import build_investigation_tools
 from app.shared.incident_policy import POLICY_VERSION
 from app.shared.langsmith import trace_stage
@@ -77,6 +79,8 @@ def collect_predefined_evidence(
     workflow_name: str,
     model_name: str = "deterministic",
     model_provider: str | None = None,
+    auth_context: ToolAuthorizationContext | None = None,
+    extra_secrets: Sequence[str] = (),
 ) -> PredefinedEvidenceBundle:
     """Gather logs, metrics, deployments, and traces via the shared tools."""
     incident = scenario.get_initial_incident()
@@ -99,6 +103,8 @@ def collect_predefined_evidence(
             investigation_id=investigation_id,
             workflow_name=workflow_name,
             model_name=model_name,
+            auth_context=auth_context,
+            extra_secrets=extra_secrets,
         )
     }
 

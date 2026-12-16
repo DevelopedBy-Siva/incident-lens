@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+import traceback
+from collections.abc import Sequence
 from datetime import datetime, timezone
+from time import perf_counter
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -23,10 +27,22 @@ from app.serving.mcp_guardrails import (
 )
 from app.serving.models import Analysis, ScenarioInvestigation
 from app.serving.single_call_investigator import run_single_call_investigation
-from app.shared.llm import LLMSettings, configured_llm_settings, has_llm_credentials
+from app.shared.langsmith import sanitize_payload, sanitize_sensitive_text
+from app.shared.llm import (
+    DEFAULT_LLM_PROVIDER,
+    SUPPORTED_PROJECT_LLM_PROVIDERS,
+    LLMSettings,
+    configured_llm_settings,
+    default_model_for_provider,
+    extract_project_llm_providers,
+    has_llm_credentials,
+    normalize_llm_error,
+    provider_env_api_key,
+)
 from app.shared.pricing import estimate_model_cost_usd
 from app.shared.schemas import EvidenceRecord, ExecutionStatus, IncidentInput, InvestigationReport
 
+logger = logging.getLogger(__name__)
 _DAILY_PROJECT_LIMIT_LOCK = threading.Lock()
 
 
@@ -73,7 +89,14 @@ def _collect_project_secrets(integrations: list[ProjectIntegration]) -> tuple[st
             val = str(cfg.get(key) or "").strip()
             if len(val) >= 6:
                 secrets.append(val)
-    return tuple(secrets)
+        providers_map = cfg.get("providers")
+        if isinstance(providers_map, dict):
+            for entry in providers_map.values():
+                if isinstance(entry, dict):
+                    val = str(entry.get("api_key") or "").strip()
+                    if len(val) >= 6:
+                        secrets.append(val)
+    return tuple(dict.fromkeys(secrets))
 
 DEFAULT_SAFETY_POLICIES: tuple[dict[str, Any], ...] = (
     {
@@ -277,22 +300,27 @@ def _resolve_project_llm_settings(db: Session, project: Project) -> tuple[bool, 
     )
     if integration and integration.enabled:
         cfg = integration.config_json or {}
-        mode = str(cfg.get("access_mode") or ("custom" if cfg.get("api_key") else "platform")).lower()
-        provider = str(cfg.get("provider") or "groq").strip().lower()
-        model = str(cfg.get("model") or "openai/gpt-oss-120b").strip()
-        if cfg.get("api_key"):
+        raw_provider = str(cfg.get("provider") or DEFAULT_LLM_PROVIDER).strip().lower()
+        provider = raw_provider if raw_provider in SUPPORTED_PROJECT_LLM_PROVIDERS else DEFAULT_LLM_PROVIDER
+        providers_map = extract_project_llm_providers(cfg)
+        entry = providers_map.get(provider) or {}
+        model = str(entry.get("model") or default_model_for_provider(provider)).strip()
+        api_key = str(entry.get("api_key") or "").strip()
+        mode = str(cfg.get("access_mode") or ("custom" if api_key else "platform")).lower()
+        if api_key:
             return True, LLMSettings(
                 provider=provider,
                 model=model,
-                api_key=str(cfg.get("api_key")),
+                api_key=api_key,
             )
-        if mode == "platform" and has_llm_credentials():
-            base = configured_llm_settings()
+        env_key = provider_env_api_key(provider)
+        if mode == "platform" and env_key:
             return True, LLMSettings(
-                provider=provider or base.provider,
-                model=model or base.model,
-                api_key=base.api_key,
+                provider=provider,
+                model=model,
+                api_key=env_key,
             )
+        return False, LLMSettings(provider=provider, model=model, api_key=None)
     if has_llm_credentials():
         return True, configured_llm_settings()
     return False, None
@@ -305,6 +333,261 @@ def _next_display_id(db: Session, project_id: str) -> str:
         .count()
     )
     return f"INV-{count + 1:03d}"
+
+
+def _iso_utc(dt: datetime | None = None) -> str:
+    value = dt or datetime.utcnow()
+    if value.tzinfo is None:
+        return value.isoformat() + "Z"
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class _LiveInvestigationEventAdapter:
+    """Thread-safe event adapter translating workflow on_event payloads into persisted DB state."""
+
+    def __init__(
+        self,
+        *,
+        db: Session,
+        row: ScenarioInvestigation,
+        initial_steps: list[dict[str, Any]],
+        started_monotonic: float,
+        resolved_workflow: str,
+        llm_settings: LLMSettings | None,
+        extra_secrets: Sequence[str] = (),
+    ) -> None:
+        self.db = db
+        self.row = row
+        self.steps_log: list[dict[str, Any]] = list(initial_steps)
+        self.tool_events: list[dict[str, Any]] = []
+        self.evidence_records: list[dict[str, Any]] = []
+        self.guardrail_json: dict[str, Any] | None = None
+        self.langsmith_trace_id: str | None = None
+        self.current_stage: str = initial_steps[-1]["stage"] if initial_steps else "queued"
+        self.latest_error: str | None = None
+        self.started_monotonic = started_monotonic
+        self.model_name: str | None = (
+            "deterministic"
+            if resolved_workflow == "deterministic"
+            else (llm_settings.model if llm_settings else None)
+        )
+        self.provider: str | None = (
+            "rules"
+            if resolved_workflow == "deterministic"
+            else (llm_settings.provider if llm_settings else None)
+        )
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.reasoning_tokens = 0
+        self.cached_tokens = 0
+        self.total_tokens = 0
+        self.model_calls = 0
+
+        self._lock = threading.Lock()
+        self._extra_secrets = extra_secrets
+        self._seen_evidence_ids: set[str] = set()
+        self._seen_tool_keys: set[str] = set()
+        self._seen_step_keys: set[tuple[str, str, str, str]] = {
+            (
+                str(s.get("stage") or ""),
+                str(s.get("status") or ""),
+                str(s.get("title") or ""),
+                str(s.get("detail") or ""),
+            )
+            for s in self.steps_log
+        }
+
+    def _sanitize_text(self, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return sanitize_sensitive_text(str(value), extra_secrets=self._extra_secrets)
+
+    def _append_step(
+        self,
+        *,
+        stage: str,
+        status: str,
+        title: str,
+        detail: str,
+        now: datetime,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        safe_title = self._sanitize_text(title) or "Step update"
+        safe_detail = self._sanitize_text(detail) or ""
+        model_call_no = extra.get("model_call_number") if isinstance(extra, dict) else None
+        step_key = (stage, status, safe_title, safe_detail)
+        if step_key in self._seen_step_keys and model_call_no is None:
+            return
+        self._seen_step_keys.add(step_key)
+        self.current_stage = stage
+        step_entry: dict[str, Any] = {
+            "step_index": len(self.steps_log) + 1,
+            "stage": stage,
+            "status": status,
+            "title": safe_title,
+            "detail": safe_detail,
+            "timestamp": _iso_utc(now),
+        }
+        if isinstance(extra, dict):
+            for key in (
+                "model_call_number",
+                "token_usage",
+                "latency_ms",
+                "estimated_input_tokens",
+                "requested_tool_call_ids",
+                "tool_call_ids",
+            ):
+                if extra.get(key) is not None:
+                    step_entry[key] = sanitize_payload(extra[key], extra_secrets=self._extra_secrets)
+        self.steps_log.append(step_entry)
+
+    def _append_tool_events(self, items: list[dict[str, Any]], *, timestamp: str | None = None) -> None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            req = item.get("request")
+            res = item.get("result")
+            req_dict = req.model_dump(mode="json") if hasattr(req, "model_dump") else (dict(req) if isinstance(req, dict) else {})
+            res_dict = res.model_dump(mode="json") if hasattr(res, "model_dump") else (dict(res) if isinstance(res, dict) else {})
+            call_id = str(res_dict.get("call_id") or req_dict.get("call_id") or "").strip()
+            tool_name = str(res_dict.get("tool_name") or req_dict.get("tool_name") or "").strip()
+            dedup_key = f"id:{call_id}" if call_id and call_id != "pending" else f"anon:{tool_name}:{req_dict.get('arguments')}:{res_dict.get('status')}"
+            if dedup_key in self._seen_tool_keys:
+                continue
+            self._seen_tool_keys.add(dedup_key)
+            event_payload = {"request": req_dict, "result": res_dict}
+            if timestamp and not item.get("timestamp"):
+                event_payload["timestamp"] = timestamp
+            elif item.get("timestamp"):
+                event_payload["timestamp"] = item["timestamp"]
+            self.tool_events.append(
+                sanitize_payload(
+                    event_payload,
+                    extra_secrets=self._extra_secrets,
+                )
+            )
+
+    def _append_evidence(self, items: list[Any]) -> None:
+        for rec in items:
+            dumped = rec.model_dump(mode="json") if hasattr(rec, "model_dump") else (dict(rec) if isinstance(rec, dict) else None)
+            if not dumped:
+                continue
+            eid = str(dumped.get("evidence_id") or "").strip()
+            if not eid or eid in self._seen_evidence_ids:
+                continue
+            self._seen_evidence_ids.add(eid)
+            self.evidence_records.append(sanitize_payload(dumped, extra_secrets=self._extra_secrets))
+
+    def _apply_metrics(self, event: dict[str, Any]) -> None:
+        if event.get("model_name"):
+            self.model_name = str(event["model_name"])
+        if event.get("provider"):
+            self.provider = str(event["provider"])
+        usage = event.get("token_usage")
+        if isinstance(usage, dict):
+            in_tok = int(usage.get("input_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or 0)
+            reason_tok = int(usage.get("reasoning_tokens") or 0)
+            cached_tok = int(usage.get("cached_tokens") or 0)
+            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+            self.input_tokens += in_tok
+            self.output_tokens += out_tok
+            self.reasoning_tokens += reason_tok
+            self.cached_tokens += cached_tok
+            self.total_tokens += tot_tok
+            self.model_calls += 1
+        elif isinstance(event.get("metrics"), dict):
+            m = event["metrics"]
+            if m.get("model_name"):
+                self.model_name = str(m["model_name"])
+            if m.get("provider"):
+                self.provider = str(m["provider"])
+            if m.get("total_tokens") is not None:
+                self.input_tokens = int(m.get("input_tokens") or self.input_tokens)
+                self.output_tokens = int(m.get("output_tokens") or self.output_tokens)
+                self.reasoning_tokens = int(m.get("reasoning_tokens") or self.reasoning_tokens)
+                self.cached_tokens = int(m.get("cached_tokens") or self.cached_tokens)
+                self.total_tokens = int(m.get("total_tokens") or self.total_tokens)
+            if m.get("model_calls") is not None:
+                self.model_calls = int(m.get("model_calls") or self.model_calls)
+
+    def partial_metrics(self) -> dict[str, Any]:
+        return {
+            "model_calls": self.model_calls,
+            "tool_calls": len(self.tool_events),
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "cached_tokens": self.cached_tokens,
+            "total_tokens": self.total_tokens,
+            "latency_ms": round((perf_counter() - self.started_monotonic) * 1000.0, 3),
+            "model_name": self.model_name,
+            "provider": self.provider,
+            "estimated_cost_usd": estimate_model_cost_usd(
+                model_name=self.model_name,
+                input_tokens=self.input_tokens,
+                output_tokens=self.output_tokens,
+            ),
+        }
+
+    def __call__(self, event: dict[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
+        with self._lock:
+            now = datetime.utcnow()
+            ev_type = str(event.get("type") or "")
+            if ev_type == "trace":
+                trace_id = event.get("langsmith_trace_id")
+                if trace_id:
+                    self.langsmith_trace_id = str(trace_id)
+                    self.row.langsmith_trace_id = self.langsmith_trace_id
+            elif ev_type == "step":
+                stage = str(event.get("stage") or "step")
+                status = str(event.get("status") or "completed")
+                title = str(event.get("title") or "Step update")
+                detail = str(event.get("detail") or "")
+                self._append_step(stage=stage, status=status, title=title, detail=detail, now=now, extra=event)
+                if isinstance(event.get("tool_events"), list):
+                    self._append_tool_events(event["tool_events"], timestamp=_iso_utc(now))
+                if isinstance(event.get("evidence"), list):
+                    self._append_evidence(event["evidence"])
+                if event.get("guardrail") is not None:
+                    self.guardrail_json = sanitize_payload(event["guardrail"], extra_secrets=self._extra_secrets)
+                if event.get("error"):
+                    self.latest_error = self._sanitize_text(str(event["error"]))
+                self._apply_metrics(event)
+            elif ev_type in {"tool_call", "tool_result"}:
+                payload = event.get("tool_event") or {"request": event.get("request") or {}, "result": event.get("result") or {}}
+                self._append_tool_events([payload])
+            elif ev_type == "evidence":
+                items = event.get("records") or event.get("evidence") or ([event["record"]] if "record" in event else [])
+                self._append_evidence(items)
+            elif ev_type == "guardrail":
+                guardrail_payload = event.get("guardrail") or event.get("guardrail_decision")
+                if guardrail_payload is not None:
+                    self.guardrail_json = sanitize_payload(guardrail_payload, extra_secrets=self._extra_secrets)
+            elif ev_type == "error":
+                err_msg = self._sanitize_text(str(event.get("error") or event.get("detail") or "Investigation error"))
+                self.latest_error = err_msg
+                self._append_step(
+                    stage=str(event.get("stage") or "failed"),
+                    status="failed",
+                    title=str(event.get("title") or "Execution error"),
+                    detail=err_msg or "",
+                    now=now,
+                )
+
+            self.row.steps_json = list(self.steps_log)
+            self.row.tool_events_json = list(self.tool_events)
+            self.row.evidence_json = list(self.evidence_records)
+            if self.guardrail_json is not None:
+                self.row.guardrail_json = self.guardrail_json
+            if self.latest_error:
+                self.row.error_message = self.latest_error
+            if self.model_calls > 0 or self.tool_events:
+                self.row.metrics_json = self.partial_metrics()
+            self.row.updated_at = now
+            self.db.commit()
 
 
 def run_incident_investigation_sync(
@@ -338,11 +621,10 @@ def run_incident_investigation_sync(
 
     llm_ready, llm_settings = _resolve_project_llm_settings(db, project)
     resolved_workflow = workflow
-    if resolved_workflow != "deterministic" and not llm_ready:
-        resolved_workflow = "deterministic"
 
     display_id = _next_display_id(db, project.id)
     now = datetime.utcnow()
+    started_monotonic = perf_counter()
     alert_events = (
         db.query(IncidentAlertEvent)
         .filter(IncidentAlertEvent.incident_id == incident.id)
@@ -372,6 +654,76 @@ def run_incident_investigation_sync(
         },
     )
 
+    if resolved_workflow != "deterministic" and not llm_ready:
+        selected_provider = llm_settings.provider if llm_settings else DEFAULT_LLM_PROVIDER
+        provider_label = SUPPORTED_PROJECT_LLM_PROVIDERS.get(
+            selected_provider, {}
+        ).get("label", selected_provider)
+        config_error = (
+            f"LLM provider credentials are not configured for {provider_label}. "
+            "Configure an API key in Settings or select the Deterministic workflow."
+        )
+        steps_log = [
+            {
+                "step_index": 1,
+                "stage": "queued",
+                "status": "completed",
+                "title": f"Investigation triggered ({trigger_source})",
+                "detail": f"Evaluating alert for {incident.source} ({incident.priority or 'P2'})",
+                "timestamp": _iso_utc(now),
+            },
+            {
+                "step_index": 2,
+                "stage": "configuration_check",
+                "status": "failed",
+                "title": "LLM configuration required",
+                "detail": config_error,
+                "timestamp": _iso_utc(now),
+            },
+        ]
+        row = ScenarioInvestigation(
+            project_id=project.id,
+            incident_id=incident.id,
+            display_id=display_id,
+            scenario_id=incident.monitor_id or f"inc-{incident.id[:8]}",
+            telemetry_source="grafana_mcp" if grafana_config else "alert_snapshot",
+            workflow=resolved_workflow,
+            status="failed",
+            diagnosis_status="inconclusive",
+            error_message=config_error,
+            initial_incident_json=inc_input.model_dump(mode="json"),
+            steps_json=steps_log,
+            tool_events_json=[],
+            evidence_json=[],
+            metrics_json={
+                "model_calls": 0,
+                "tool_calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "cached_tokens": 0,
+                "total_tokens": 0,
+                "latency_ms": round((perf_counter() - started_monotonic) * 1000.0, 3),
+                "provider": selected_provider,
+                "model_name": llm_settings.model if llm_settings else None,
+                "estimated_cost_usd": None,
+            },
+            started_at=now,
+            finished_at=now,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        logger.warning(
+            "[LIVE_INVESTIGATION_TERMINATED] investigation_id=%s incident_id=%s project_id=%s workflow=%s stage=configuration_check status=failed diagnosis=inconclusive error=%s",
+            row.id,
+            incident.id,
+            project.id,
+            resolved_workflow,
+            config_error,
+        )
+        return row
+
     if grafana_config is not None:
         provider: Any = GrafanaLiveProvider(
             project=project, incident=inc_input, grafana_config=grafana_config
@@ -388,7 +740,7 @@ def run_incident_investigation_sync(
             "status": "completed",
             "title": f"Investigation triggered ({trigger_source})",
             "detail": f"Evaluating alert for {incident.source} ({incident.priority or 'P2'})",
-            "timestamp": now.isoformat() + "Z",
+            "timestamp": _iso_utc(now),
         },
         {
             "step_index": 2,
@@ -396,7 +748,7 @@ def run_incident_investigation_sync(
             "status": "completed",
             "title": "Agent safety policies loaded",
             "detail": "Read-only diagnostics enforced; no automated service mutations or incident auto-resolution.",
-            "timestamp": now.isoformat() + "Z",
+            "timestamp": _iso_utc(now),
         },
     ]
 
@@ -418,40 +770,33 @@ def run_incident_investigation_sync(
     db.commit()
     db.refresh(row)
 
-    tool_events: list[dict[str, Any]] = []
-    evidence_records: list[dict[str, Any]] = []
-
-    def _on_tool_event(req: Any, res: Any) -> None:
-        tool_events.append(
-            {
-                "request": req.model_dump(mode="json") if hasattr(req, "model_dump") else req,
-                "result": res.model_dump(mode="json") if hasattr(res, "model_dump") else res,
-            }
-        )
-
-    def _on_evidence(records: list[EvidenceRecord]) -> None:
-        seen = {item["evidence_id"] for item in evidence_records}
-        for rec in records:
-            dumped = rec.model_dump(mode="json")
-            if dumped["evidence_id"] not in seen:
-                seen.add(dumped["evidence_id"])
-                evidence_records.append(dumped)
+    adapter = _LiveInvestigationEventAdapter(
+        db=db,
+        row=row,
+        initial_steps=steps_log,
+        started_monotonic=started_monotonic,
+        resolved_workflow=resolved_workflow,
+        llm_settings=llm_settings,
+        extra_secrets=extra_secrets,
+    )
 
     try:
         if resolved_workflow == "deterministic":
             report = run_deterministic_investigation(
                 provider,
                 investigation_id=row.id,
-                on_tool_event=_on_tool_event,
-                on_evidence=_on_evidence,
+                auth_context=auth_context,
+                extra_secrets=extra_secrets,
+                on_event=adapter,
             )
         elif resolved_workflow == "single_call_llm":
             report = run_single_call_investigation(
                 provider,
                 investigation_id=row.id,
                 settings=llm_settings,
-                on_tool_event=_on_tool_event,
-                on_evidence=_on_evidence,
+                auth_context=auth_context,
+                extra_secrets=extra_secrets,
+                on_event=adapter,
             )
         else:
             report = run_agentic_investigation(
@@ -460,30 +805,63 @@ def run_incident_investigation_sync(
                 settings=llm_settings,
                 auth_context=auth_context,
                 extra_secrets=extra_secrets,
-                on_tool_event=_on_tool_event,
-                on_evidence=_on_evidence,
+                on_event=adapter,
             )
     except Exception as exc:
+        finished_at = datetime.utcnow()
+        safe_error = (
+            normalize_llm_error(
+                exc,
+                provider=llm_settings.provider,
+                model=llm_settings.model,
+                extra_secrets=extra_secrets,
+            )
+            if llm_settings and resolved_workflow != "deterministic"
+            else sanitize_sensitive_text(
+                f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets
+            )
+        )
+        safe_tb = sanitize_sensitive_text(
+            traceback.format_exc(), extra_secrets=extra_secrets
+        )
+        logger.error(
+            "[LIVE_INVESTIGATION_FAILED] investigation_id=%s incident_id=%s project_id=%s workflow=%s stage=%s exception_type=%s error=%s\n%s",
+            row.id,
+            incident.id,
+            project.id,
+            resolved_workflow,
+            adapter.current_stage,
+            type(exc).__name__,
+            safe_error,
+            safe_tb,
+        )
+        db.rollback()
+        adapter._append_step(
+            stage="failed",
+            status="failed",
+            title="Investigation failed",
+            detail=safe_error,
+            now=finished_at,
+        )
         row.status = "failed"
         row.diagnosis_status = "inconclusive"
-        row.error_message = str(exc)
-        row.finished_at = datetime.utcnow()
-        steps_log.append(
-            {
-                "step_index": len(steps_log) + 1,
-                "stage": "failed",
-                "status": "failed",
-                "title": "Investigation failed",
-                "detail": str(exc),
-                "timestamp": datetime.utcnow().isoformat() + "Z",
-            }
-        )
-        row.steps_json = steps_log
+        row.error_message = safe_error
+        row.finished_at = finished_at
+        row.updated_at = finished_at
+        row.steps_json = list(adapter.steps_log)
+        row.tool_events_json = list(adapter.tool_events)
+        row.evidence_json = list(adapter.evidence_records)
+        if adapter.guardrail_json is not None:
+            row.guardrail_json = adapter.guardrail_json
+        row.metrics_json = adapter.partial_metrics()
         db.commit()
         db.refresh(row)
         return row
 
+    finished_at = datetime.utcnow()
     metrics_dict = report.metrics.model_dump(mode="json")
+    if not metrics_dict.get("latency_ms"):
+        metrics_dict["latency_ms"] = round((perf_counter() - started_monotonic) * 1000.0, 3)
     if metrics_dict.get("estimated_cost_usd") is None:
         metrics_dict["estimated_cost_usd"] = estimate_model_cost_usd(
             model_name=metrics_dict.get("model_name"),
@@ -491,53 +869,86 @@ def run_incident_investigation_sync(
             output_tokens=metrics_dict.get("output_tokens") or 0,
         )
 
-    steps_log.append(
-        {
-            "step_index": len(steps_log) + 1,
-            "stage": "finished",
-            "status": "completed",
-            "title": "Investigation completed",
-            "detail": f"Diagnosis: {report.diagnosis_status.value}. Incident remains {incident.status} pending human review.",
-            "timestamp": datetime.utcnow().isoformat() + "Z",
-        }
-    )
-
-    row.status = (
+    final_exec_status = (
         "completed"
         if report.execution_status == ExecutionStatus.COMPLETED
         else report.execution_status.value
     )
+    safe_report_error = (
+        sanitize_sensitive_text(report.error_message, extra_secrets=extra_secrets)
+        if report.error_message
+        else None
+    )
+
+    if report.execution_status == ExecutionStatus.COMPLETED:
+        adapter._append_step(
+            stage="finished",
+            status="completed",
+            title="Investigation completed",
+            detail=f"Diagnosis: {report.diagnosis_status.value}. Incident remains {incident.status} pending human review.",
+            now=finished_at,
+        )
+    else:
+        logger.error(
+            "[LIVE_INVESTIGATION_TERMINATED] investigation_id=%s incident_id=%s project_id=%s workflow=%s stage=%s status=%s diagnosis=%s error=%s",
+            row.id,
+            incident.id,
+            project.id,
+            resolved_workflow,
+            adapter.current_stage,
+            final_exec_status,
+            report.diagnosis_status.value,
+            safe_report_error or "Unknown execution failure",
+        )
+        adapter._append_step(
+            stage="finished",
+            status=final_exec_status,
+            title=f"Investigation {final_exec_status.replace('_', ' ')}",
+            detail=safe_report_error or f"Execution terminated with status {final_exec_status}.",
+            now=finished_at,
+        )
+
+    row.status = final_exec_status
     row.diagnosis_status = report.diagnosis_status.value
-    row.steps_json = steps_log
-    row.tool_events_json = tool_events
-    row.evidence_json = evidence_records
+    row.error_message = safe_report_error
+    row.steps_json = list(adapter.steps_log)
+    row.tool_events_json = list(adapter.tool_events)
+    row.evidence_json = list(adapter.evidence_records)
     row.guardrail_json = (
-        report.guardrail_decision.model_dump(mode="json")
+        sanitize_payload(
+            report.guardrail_decision.model_dump(mode="json"),
+            extra_secrets=extra_secrets,
+        )
         if report.guardrail_decision
         else None
     )
-    row.report_json = report.model_dump(mode="json")
-    row.metrics_json = metrics_dict
-    row.finished_at = datetime.utcnow()
-
-    # Record summary Analysis for backward-compatible incident list display,
-    # WITHOUT auto-resolving or closing the incident.
-    analysis = Analysis(
-        incident_id=incident.id,
-        severity=report.severity,
-        disposition=report.disposition,
-        confidence=report.confidence,
-        summary=report.summary,
-        suspected_root_cause=report.root_cause,
-        next_steps=report.recommended_remediation,
-        ticket_title=report.ticket_title or incident.title or incident.signature,
-        ticket_body=report.ticket_body or report.summary,
-        analysis_source=resolved_workflow,
+    row.report_json = sanitize_payload(
+        report.model_dump(mode="json"),
+        extra_secrets=extra_secrets,
     )
-    db.add(analysis)
+    row.metrics_json = metrics_dict
+    row.finished_at = finished_at
+    row.updated_at = finished_at
 
-    if incident.status == "open":
-        incident.status = "investigating"
+    if report.execution_status == ExecutionStatus.COMPLETED:
+        # Record summary Analysis for backward-compatible incident list display,
+        # WITHOUT auto-resolving or closing the incident.
+        analysis = Analysis(
+            incident_id=incident.id,
+            severity=report.severity,
+            disposition=report.disposition,
+            confidence=report.confidence,
+            summary=report.summary,
+            suspected_root_cause=report.root_cause,
+            next_steps=report.recommended_remediation,
+            ticket_title=report.ticket_title or incident.title or incident.signature,
+            ticket_body=report.ticket_body or report.summary,
+            analysis_source=resolved_workflow,
+        )
+        db.add(analysis)
+
+        if incident.status == "open":
+            incident.status = "investigating"
 
     db.commit()
     db.refresh(row)

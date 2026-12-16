@@ -127,9 +127,10 @@ def investigate_live_incident(
 
     llm_ready, project_llm_settings = _resolve_project_llm_settings(db, project)
     if body.workflow != "deterministic" and not llm_ready:
+        selected_provider = project_llm_settings.provider if project_llm_settings else "llm"
         raise HTTPException(
             status_code=503,
-            detail="LLM credentials (Groq) are not configured in Settings or environment.",
+            detail=f"LLM credentials ({selected_provider}) are not configured in Settings or environment.",
         )
 
     integrations = (
@@ -164,9 +165,18 @@ def investigate_live_incident(
     settings = project_llm_settings or configured_llm_settings()
 
     if body.workflow == "deterministic":
-        report = run_deterministic_investigation(provider)
+        report = run_deterministic_investigation(
+            provider,
+            auth_context=auth_context,
+            extra_secrets=extra_secrets,
+        )
     elif body.workflow == "single_call_llm":
-        report = run_single_call_investigation(provider, settings=settings)
+        report = run_single_call_investigation(
+            provider,
+            settings=settings,
+            auth_context=auth_context,
+            extra_secrets=extra_secrets,
+        )
     else:
         report = run_agentic_investigation(
             provider,

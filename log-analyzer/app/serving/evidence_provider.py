@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
@@ -94,7 +95,7 @@ class GrafanaLiveProvider:
         incident: IncidentInput,
         grafana_config: GrafanaConfig,
         allowed_services: tuple[str, ...] | None = None,
-        connector_factory: Any = GrafanaLogConnector,
+        connector_factory: Any = None,
     ) -> None:
         self._project = project
         self._incident = incident
@@ -133,8 +134,18 @@ class GrafanaLiveProvider:
         limit: int,
         max_content_chars: int,
     ) -> tuple[list[EvidenceRecord], int]:
-        with self._connector_factory(self._config) as connector:
-            envelopes = connector.fetch(_utc(start), _utc(end))
+        factory = self._connector_factory or GrafanaLogConnector
+        with factory(self._config) as connector:
+            fetch_params = inspect.signature(connector.fetch).parameters
+            if "query" in fetch_params or "service" in fetch_params:
+                envelopes = connector.fetch(
+                    _utc(start),
+                    _utc(end),
+                    service=service,
+                    query=query,
+                )
+            else:
+                envelopes = connector.fetch(_utc(start), _utc(end))
 
         needle = query.strip().lower()
         target_svc = service.strip().lower()

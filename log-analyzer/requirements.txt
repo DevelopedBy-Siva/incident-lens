@@ -12,5 +12,6 @@ python-jose[cryptography]==3.3.0
 langchain>=0.3,<2
 langchain-openai>=0.2,<2
 langchain-anthropic>=0.2,<2
+google-genai>=1.0.0
 langgraph>=0.2,<2
 langsmith>=0.2,<1

@@ -5,13 +5,21 @@ import { useAppData } from "../data/AppDataContext";
 import { incidentsAPI } from "../services/api";
 import { formatLocalDateTime, formatMetricValue, isSafeHttpUrl } from "../utils/dateTime";
 import {
+  executionStatusStyle,
+  formatDuration,
+  formatStatusLabel,
+  formatWorkflowLabel,
+} from "../utils/investigationPresentation";
+import {
   ArrowLeft,
   ArrowRight,
   ExternalLink,
   GitPullRequest,
   Loader2,
-  Plus,
+  Play,
 } from "lucide-react";
+
+const RECENT_INVESTIGATIONS_LIMIT = 5;
 
 const SEVERITY_BADGE = {
   P1: { label: "Critical", cls: "bg-red-500/15 text-red-400 border-red-500/30" },
@@ -20,25 +28,34 @@ const SEVERITY_BADGE = {
   P4: { label: "Low", cls: "bg-neutral-800 text-neutral-300 border-neutral-700" },
 };
 
-function formatDuration(ms) {
-  if (!ms) return "—";
-  return `${Math.round(ms / 1000)} seconds`;
-}
+const WORKFLOW_OPTIONS = [
+  { id: "agentic", label: "Agentic" },
+  { id: "single_call_llm", label: "Single-call LLM" },
+  { id: "deterministic", label: "Deterministic" },
+];
 
 function alertStateClass(state) {
-  if (["Firing", "Alert", "Critical"].includes(state)) return "border-red-500/30 bg-red-500/10 text-red-300";
-  if (["Resolved", "Recovered"].includes(state)) return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
-  if (["Warning", "Warn", "Pending"].includes(state)) return "border-amber-500/30 bg-amber-500/10 text-amber-300";
-  return "border-google-border bg-black/30 text-google-muted";
+  if (["Firing", "Alert", "Critical"].includes(state)) {
+    return "border-red-500/30 bg-red-500/10 text-red-300";
+  }
+  if (["Resolved", "Recovered"].includes(state)) {
+    return "border-emerald-500/30 bg-emerald-500/10 text-emerald-300";
+  }
+  if (["Warning", "Warn", "Pending"].includes(state)) {
+    return "border-amber-500/30 bg-amber-500/10 text-amber-300";
+  }
+  return "border-google-border bg-black/30 text-neutral-300";
 }
 
 function IncidentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { updateIncidentStatus, triggerInvestigation } = useAppData();
+  const { updateIncidentStatus, triggerInvestigation, settings } = useAppData();
   const [incident, setIncident] = useState(null);
   const [loadedIncidentId, setLoadedIncidentId] = useState(null);
   const [incidentLoading, setIncidentLoading] = useState(true);
+  const [selectedWorkflow, setSelectedWorkflow] = useState("agentic");
+  const [showAllRuns, setShowAllRuns] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -47,8 +64,10 @@ function IncidentDetailPage() {
     setIncident(null);
     setLoadedIncidentId(null);
     setIncidentLoading(true);
+    setShowAllRuns(false);
     setError("");
-    incidentsAPI.get(id)
+    incidentsAPI
+      .get(id)
       .then((response) => {
         if (active) {
           setIncident(response.data);
@@ -64,15 +83,20 @@ function IncidentDetailPage() {
       .finally(() => {
         if (active) setIncidentLoading(false);
       });
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [id]);
 
   const incidentIsCurrent = loadedIncidentId === id;
   if (!incidentIsCurrent || incidentLoading) {
     return (
       <AppLayout>
-        <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-sm text-google-muted" role="status">
-          <Loader2 size={30} className="animate-spin text-google-muted" aria-hidden="true" />
+        <div
+          className="flex min-h-[60vh] flex-col items-center justify-center gap-3 text-sm text-neutral-400"
+          role="status"
+        >
+          <Loader2 size={28} className="animate-spin text-neutral-400" aria-hidden="true" />
           <span>Loading incident…</span>
         </div>
       </AppLayout>
@@ -82,7 +106,7 @@ function IncidentDetailPage() {
   if (!incident) {
     return (
       <AppLayout>
-        <div className="max-w-4xl mx-auto px-4 py-12 text-sm text-google-muted">
+        <div className="max-w-4xl mx-auto px-4 py-12 text-sm text-neutral-400">
           {error || "Incident not found."}
         </div>
       </AppLayout>
@@ -94,13 +118,18 @@ function IncidentDetailPage() {
   const incidentInvestigations = incident.investigations || [];
   const timelineItems = incident.alert_timeline || [];
 
-  const firstDetectedLabel = formatLocalDateTime(incident.first_seen);
-  const lastObservedLabel = formatLocalDateTime(incident.last_seen);
+  const detectedLabel = formatLocalDateTime(incident.first_seen);
   const latestMetric = incident.latest_metric || {};
   const latestMetricValue = formatMetricValue(latestMetric.value, latestMetric.unit);
   const thresholdValue = formatMetricValue(latestMetric.threshold, latestMetric.unit);
+  const alertCondition =
+    incident.detection_rule || incident.alert_summary || "Not provided by the alert source";
 
   const isResolved = ["resolved", "closed"].includes(incident.status);
+  const visibleInvestigations = showAllRuns
+    ? incidentInvestigations
+    : incidentInvestigations.slice(0, RECENT_INVESTIGATIONS_LIMIT);
+  const olderCount = Math.max(0, incidentInvestigations.length - RECENT_INVESTIGATIONS_LIMIT);
 
   const changeStatus = async (status) => {
     try {
@@ -115,7 +144,7 @@ function IncidentDetailPage() {
     setBusy(true);
     setError("");
     try {
-      const invId = await triggerInvestigation(incident.id);
+      const invId = await triggerInvestigation(incident.id, selectedWorkflow);
       if (invId) navigate(`/investigations/${invId}`);
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Could not start the investigation.");
@@ -126,221 +155,289 @@ function IncidentDetailPage() {
 
   return (
     <AppLayout>
-      <main className="mx-auto w-full min-w-0 max-w-4xl px-4 sm:px-6 pt-8 pb-16 space-y-6">
-        <div className="min-w-0 rounded-2xl border border-google-border bg-google-surface p-6 space-y-6">
-          {/* Breadcrumb & Header */}
-          <div className="space-y-3 border-b border-google-border pb-5">
-            <Link
-              to="/incidents"
-              className="inline-flex items-center gap-1.5 text-xs text-google-muted hover:text-white"
-            >
-              <ArrowLeft size={13} />
-              <span>Incidents / {incident.display_id || incident.id}</span>
-            </Link>
-
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <span
-                className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${sev.cls}`}
+      <main className="mx-auto w-full min-w-0 max-w-5xl px-4 sm:px-6 lg:px-8 pt-10 pb-16">
+        <div className="min-w-0 rounded-2xl border border-google-border bg-google-surface p-5 sm:p-6 space-y-6">
+          {/* Header: Breadcrumb, Title, Severity/Service/Status, Prominent Investigate CTA */}
+          <header className="space-y-4 border-b border-google-border pb-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Link
+                to="/incidents"
+                className="inline-flex items-center gap-1.5 text-xs text-neutral-400 hover:text-white"
               >
-                {sev.label}
-              </span>
-              <span className="text-xs font-medium capitalize text-google-muted">
-                {incident.status}
-              </span>
+                <ArrowLeft size={13} />
+                <span>Incidents</span>
+              </Link>
+
+              <div className="flex items-center gap-2 text-xs">
+                <span className={`rounded-full border px-2.5 py-0.5 font-medium ${sev.cls}`}>
+                  {sev.label}
+                </span>
+                <span className="rounded-full border border-google-border bg-black/40 px-2.5 py-0.5 font-medium capitalize text-neutral-200">
+                  {incident.status}
+                </span>
+              </div>
             </div>
 
-            <div>
-              <h1 className="break-words text-2xl font-semibold tracking-tight text-white">
-                {incident.title}
-              </h1>
-              <p className="text-xs text-google-muted mt-1">
-                Service: {incident.source} · Provider: {incident.alert_provider || "Alert source"}
-              </p>
-            </div>
-          </div>
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <h1 className="break-words text-2xl sm:text-3xl font-semibold tracking-[-0.025em] text-google-text">
+                  {incident.title}
+                </h1>
+                <p className="text-xs text-neutral-400">
+                  Service: <span className="text-neutral-200">{incident.source}</span>
+                </p>
+              </div>
 
-          {/* Alert Metadata */}
-          <div className="grid min-w-0 grid-cols-1 gap-x-8 gap-y-4 text-xs sm:grid-cols-2">
-            <div className="min-w-0">
-              <div className="text-google-muted">Alert name</div>
-              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
-                {incident.monitor_name || incident.source}
+              <div className="flex items-center gap-2 shrink-0">
+                <select
+                  aria-label="Investigation approach"
+                  value={selectedWorkflow}
+                  onChange={(e) => setSelectedWorkflow(e.target.value)}
+                  disabled={busy}
+                  className="rounded-lg border border-google-border bg-black/60 px-2.5 py-2 text-xs font-medium text-neutral-200 focus:border-neutral-500 focus:outline-none"
+                >
+                  {WORKFLOW_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={handleTrigger}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-neutral-200 transition-colors disabled:opacity-60"
+                >
+                  {busy ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <Play size={12} className="fill-current" />
+                  )}
+                  <span>{busy ? "Starting…" : "Investigate"}</span>
+                </button>
               </div>
             </div>
+          </header>
+
+          {/* Compact Essential Metadata */}
+          <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-b border-google-border pb-5 text-xs">
             <div className="min-w-0">
-              <div className="text-google-muted">First detected</div>
-              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
-                {firstDetectedLabel}
-              </div>
+              <dt className="text-[11px] uppercase tracking-wider text-neutral-400">
+                Detection time
+              </dt>
+              <dd className="mt-1 text-sm font-medium text-neutral-100">
+                {detectedLabel}
+              </dd>
             </div>
+
             <div className="min-w-0">
-              <div className="text-google-muted">Last observed</div>
-              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
-                {lastObservedLabel}
-              </div>
+              <dt className="text-[11px] uppercase tracking-wider text-neutral-400">
+                Alert condition
+              </dt>
+              <dd className="mt-1 break-words text-sm font-medium text-neutral-100 [overflow-wrap:anywhere]">
+                {alertCondition}
+              </dd>
             </div>
-            <div className="min-w-0">
-              <div className="text-google-muted">Alert condition</div>
-              <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
-                {incident.detection_rule || incident.alert_summary || "Not provided by the alert source"}
-              </div>
-            </div>
-            <div className="min-w-0">
-              <div className="text-google-muted">Occurrences</div>
-              <div className="text-sm font-medium text-white mt-0.5">{incident.count}</div>
-            </div>
-            {incident.alert_state && (
-              <div className="min-w-0">
-                <div className="text-google-muted">Current alert state</div>
-                <div className="mt-1">
-                  <span className={`inline-flex rounded-full border px-2.5 py-1 text-xs font-medium ${alertStateClass(incident.alert_state)}`}>
-                    {incident.alert_state}
-                  </span>
-                </div>
-              </div>
-            )}
+
             {latestMetricValue !== null && (
               <div className="min-w-0">
-                <div className="text-google-muted">Latest observed value{latestMetric.name ? ` · ${latestMetric.name}` : ""}</div>
-                <div className="mt-0.5 break-words text-sm font-medium text-white [overflow-wrap:anywhere]">
+                <dt className="text-[11px] uppercase tracking-wider text-neutral-400">
+                  Observed value{latestMetric.name ? ` (${latestMetric.name})` : ""}
+                </dt>
+                <dd className="mt-1 text-sm font-medium text-white">
                   {latestMetricValue}
-                </div>
+                  {thresholdValue !== null && (
+                    <span className="ml-1.5 text-xs font-normal text-neutral-400">
+                      (threshold {latestMetric.comparator ? `${latestMetric.comparator} ` : ""}
+                      {thresholdValue})
+                    </span>
+                  )}
+                </dd>
               </div>
             )}
-            {thresholdValue !== null && (
-              <div className="min-w-0">
-                <div className="text-google-muted">Configured threshold</div>
-                <div className="mt-0.5 text-sm font-medium text-white">
-                  {latestMetric.comparator ? `${latestMetric.comparator} ` : ""}{thresholdValue}
-                </div>
-              </div>
-            )}
-            {incident.folder && (
-              <div className="min-w-0">
-                <div className="text-google-muted">Grafana folder</div>
-                <div className="mt-0.5 text-sm font-medium text-white">{incident.folder}</div>
-              </div>
-            )}
-          </div>
+          </dl>
 
-          {/* Alert Timeline */}
-          <div className="min-w-0 space-y-3 pt-2">
-            <h2 className="text-sm font-semibold text-white">Alert timeline</h2>
-            {timelineItems.length === 0 && <p className="text-xs text-google-muted">No alert timeline recorded.</p>}
-            {timelineItems.map((item, idx) => (
-              <article key={item.id || idx} className="min-w-0 rounded-xl border border-google-border bg-black/30 p-4 space-y-3">
-                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                  <span className={`inline-flex rounded-full border px-2.5 py-1 text-[11px] font-medium ${alertStateClass(item.alert_state)}`}>
-                    {item.alert_state || "Alert"}
-                  </span>
-                  <time className="text-[11px] text-google-muted">
-                    {formatLocalDateTime(item.received_at || item.triggered_at)}
-                  </time>
-                </div>
-                <div className="break-words text-sm text-white [overflow-wrap:anywhere]">
-                  {item.summary || item.message || item.description || "Alert notification"}
-                </div>
-                {((item.observed_value !== null && item.observed_value !== undefined) || (item.threshold !== null && item.threshold !== undefined)) && (
-                  <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-google-muted">
-                    {item.observed_value !== null && item.observed_value !== undefined && (
-                      <span>Observed: <strong className="font-medium text-white">{formatMetricValue(item.observed_value, item.metric_unit) || String(item.observed_value)}</strong></span>
-                    )}
-                    {item.threshold !== null && item.threshold !== undefined && (
-                      <span>Threshold: <strong className="font-medium text-white">{item.comparator ? `${item.comparator} ` : ""}{formatMetricValue(item.threshold, item.metric_unit) || String(item.threshold)}</strong></span>
-                    )}
-                  </div>
-                )}
-                {(item.generator_url || item.dashboard_url || item.panel_url) && (
-                  <div className="flex flex-wrap gap-4 text-xs">
-                    {[["Source", item.generator_url], ["Dashboard", item.dashboard_url], ["Panel", item.panel_url]].map(([label, href]) => (
-                      isSafeHttpUrl(href) && (
-                        <a key={label} href={href} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-google-blue hover:underline">
-                          {label}<ExternalLink size={12} />
-                        </a>
-                      )
-                    ))}
-                  </div>
-                )}
-                <details className="text-xs text-google-muted">
-                  <summary className="cursor-pointer select-none hover:text-white">Raw alert details</summary>
-                  <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-google-border bg-black p-3 text-[11px] text-neutral-300 [overflow-wrap:anywhere]">
-                    {JSON.stringify({ alert: item.raw_alert, notification: item.raw_payload }, null, 2)}
-                  </pre>
-                </details>
-              </article>
-            ))}
-          </div>
+          {/* Compact Alert Timeline */}
+          <section className="space-y-2.5">
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+              Alert timeline
+            </h2>
+            {timelineItems.length === 0 ? (
+              <p className="rounded-xl border border-google-border bg-black/35 px-4 py-3 text-xs text-neutral-400">
+                No alert timeline recorded.
+              </p>
+            ) : (
+              <div className="rounded-xl border border-google-border bg-black/35 divide-y divide-google-border/70">
+                {timelineItems.map((item, idx) => (
+                  <article key={item.id || idx} className="px-4 py-3 space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span
+                          className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${alertStateClass(
+                            item.alert_state
+                          )}`}
+                        >
+                          {item.alert_state || "Alert"}
+                        </span>
+                        <span className="text-neutral-200 break-words [overflow-wrap:anywhere]">
+                          {item.summary || item.message || item.description || "Alert notification"}
+                        </span>
+                      </div>
+                      <time className="text-[11px] text-neutral-400 shrink-0">
+                        {formatLocalDateTime(item.received_at || item.triggered_at)}
+                      </time>
+                    </div>
 
-          {/* Investigations Section */}
-          <div className="border-t border-google-border pt-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-white">
-                Investigations
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-neutral-400">
+                      {item.observed_value !== null && item.observed_value !== undefined && (
+                        <span>
+                          Observed:{" "}
+                          <strong className="font-medium text-neutral-200">
+                            {formatMetricValue(item.observed_value, item.metric_unit) ||
+                              String(item.observed_value)}
+                          </strong>
+                        </span>
+                      )}
+                      {item.threshold !== null && item.threshold !== undefined && (
+                        <span>
+                          Threshold:{" "}
+                          <strong className="font-medium text-neutral-200">
+                            {item.comparator ? `${item.comparator} ` : ""}
+                            {formatMetricValue(item.threshold, item.metric_unit) ||
+                              String(item.threshold)}
+                          </strong>
+                        </span>
+                      )}
+                      {[["Source", item.generator_url], ["Dashboard", item.dashboard_url], ["Panel", item.panel_url]].map(
+                        ([label, href]) =>
+                          isSafeHttpUrl(href) && (
+                            <a
+                              key={label}
+                              href={href}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 text-neutral-300 hover:text-white"
+                            >
+                              {label}
+                              <ExternalLink size={11} />
+                            </a>
+                          )
+                      )}
+                    </div>
+
+                    <details className="text-[11px] text-neutral-400 pt-0.5">
+                      <summary className="cursor-pointer select-none hover:text-white">
+                        Raw alert details
+                      </summary>
+                      <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-google-border bg-black p-3 text-[11px] text-neutral-300 [overflow-wrap:anywhere]">
+                        {JSON.stringify(
+                          { alert: item.raw_alert, notification: item.raw_payload },
+                          null,
+                          2
+                        )}
+                      </pre>
+                    </details>
+                  </article>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Compact Investigation History Table */}
+          <section className="border-t border-google-border pt-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                Investigation history
               </h2>
-              <button
-                type="button"
-                onClick={handleTrigger}
-                disabled={busy}
-                className="inline-flex items-center gap-1 text-xs font-medium text-google-muted hover:text-white transition-colors"
-              >
-                <Plus size={13} />
-                <span>{busy ? "Starting…" : "Investigate"}</span>
-              </button>
+              {olderCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllRuns((prev) => !prev)}
+                  className="text-xs text-neutral-300 hover:text-white"
+                >
+                  {showAllRuns
+                    ? "Show recent only"
+                    : `Show older runs (${olderCount})`}
+                </button>
+              )}
             </div>
 
+            {settings &&
+              settings.llm_api_key_configured === false &&
+              selectedWorkflow !== "deterministic" && (
+                <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  No API key is configured for{" "}
+                  {settings.llm_provider === "gemini"
+                    ? "Google Gemini"
+                    : settings.llm_provider === "nvidia"
+                    ? "NVIDIA"
+                    : "Groq"} in Settings.
+                  Configure credentials in Settings or choose the Deterministic approach.
+                </p>
+              )}
+
             {incidentInvestigations.length === 0 ? (
-              <div className="rounded-xl border border-google-border bg-black p-4 text-xs text-google-muted">
-                No investigations yet. Click Reinvestigate to run a bounded read-only investigation.
+              <div className="rounded-xl border border-google-border bg-black/40 px-4 py-4 text-xs text-neutral-400">
+                No investigations yet. Click Investigate above to run an investigation.
               </div>
             ) : (
-              <div className="space-y-3">
-                {incidentInvestigations.map((inv) => {
-                  return (
-                    <div
-                      key={inv.investigation_id}
-                      className="rounded-xl border border-google-border bg-black p-4 space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="text-google-muted font-mono">
-                          {inv.display_id} · {inv.workflow}
-                        </span>
-                        <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400 capitalize">
-                          {inv.status}
-                        </span>
-                      </div>
-
-                      <div className="break-words text-sm font-semibold text-white [overflow-wrap:anywhere]">
-                        {inv.root_cause || inv.summary || "Investigation report not available yet."}
-                      </div>
-
-                      <div className="text-xs text-google-muted">
-                        {inv.diagnosis_status || "Diagnosis pending"}
-                      </div>
-
-                      <div className="pt-1 flex items-center justify-between gap-2 text-xs">
-                        <span className="text-google-muted">
+              <div className="rounded-xl border border-google-border bg-black/40 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-google-border text-[11px] text-neutral-400">
+                    <tr>
+                      <th className="px-4 py-2.5 font-medium">Investigation</th>
+                      <th className="px-4 py-2.5 font-medium">Approach</th>
+                      <th className="px-4 py-2.5 font-medium">Status</th>
+                      <th className="px-4 py-2.5 font-medium">Duration</th>
+                      <th className="px-4 py-2.5 font-medium text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-google-border/70">
+                    {visibleInvestigations.map((inv) => (
+                      <tr
+                        key={inv.investigation_id}
+                        className="hover:bg-google-hover/40 transition-colors"
+                      >
+                        <td className="px-4 py-2.5 font-mono font-medium text-white whitespace-nowrap">
+                          {inv.display_id}
+                        </td>
+                        <td className="px-4 py-2.5 text-neutral-200 whitespace-nowrap">
+                          {formatWorkflowLabel(inv.workflow)}
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <span
+                            className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium capitalize ${executionStatusStyle(
+                              inv.status
+                            )}`}
+                          >
+                            {formatStatusLabel(inv.status)}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-neutral-300 whitespace-nowrap">
                           {formatDuration(inv.latency_ms)}
-                        </span>
-                        <Link
-                          to={`/investigations/${inv.investigation_id}`}
-                          className="inline-flex items-center gap-1 font-medium text-white hover:underline"
-                        >
-                          <span>View investigation</span>
-                          <ArrowRight size={13} />
-                        </Link>
-                      </div>
-                    </div>
-                  );
-                })}
+                        </td>
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <Link
+                            to={`/investigations/${inv.investigation_id}`}
+                            className="inline-flex items-center gap-1 font-medium text-white hover:underline"
+                          >
+                            <span>View investigation</span>
+                            <ArrowRight size={12} />
+                          </Link>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
-          </div>
+          </section>
 
-          {/* Linked Draft Pull Requests */}
+          {/* Linked Draft Pull Requests (when present) */}
           {linkedPrs.map((pr) => (
             <div
               key={pr.pr_number}
-              className="rounded-xl border border-google-border bg-black p-4 flex items-center justify-between gap-3 text-xs"
+              className="rounded-xl border border-google-border bg-black/40 p-4 flex items-center justify-between gap-3 text-xs"
             >
               <div className="flex items-start gap-2.5">
                 <GitPullRequest size={15} className="text-emerald-400 mt-0.5 shrink-0" />
@@ -348,7 +445,7 @@ function IncidentDetailPage() {
                   <div className="text-sm font-semibold text-white">
                     PR #{pr.pr_number} — {pr.title}
                   </div>
-                  <div className="text-google-muted mt-0.5">
+                  <div className="text-neutral-400 mt-0.5">
                     {pr.status} · Awaiting GitHub review
                   </div>
                 </div>
@@ -359,7 +456,7 @@ function IncidentDetailPage() {
                   target="_blank"
                   rel="noreferrer"
                   aria-label={`Open PR #${pr.pr_number} on GitHub`}
-                  className="text-google-muted hover:text-white"
+                  className="text-neutral-400 hover:text-white"
                 >
                   <ExternalLink size={14} />
                 </a>
@@ -367,9 +464,13 @@ function IncidentDetailPage() {
             </div>
           ))}
 
-          {/* Resolve / Close / Reopen Actions */}
-          {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
-          <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
+          {/* Incident Resolution Actions */}
+          {error && (
+            <p role="alert" className="text-sm text-red-300">
+              {error}
+            </p>
+          )}
+          <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
             {!isResolved ? (
               <>
                 <button
@@ -382,7 +483,7 @@ function IncidentDetailPage() {
                 <button
                   type="button"
                   onClick={() => changeStatus("closed")}
-                  className="rounded-xl border border-google-border bg-black py-2.5 px-5 text-sm font-medium text-google-muted hover:text-white hover:bg-google-hover transition-colors"
+                  className="rounded-xl border border-google-border bg-black py-2.5 px-5 text-sm font-medium text-neutral-300 hover:text-white hover:bg-google-hover transition-colors"
                 >
                   Close
                 </button>

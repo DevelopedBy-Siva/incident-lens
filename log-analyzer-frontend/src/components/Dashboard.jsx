@@ -218,7 +218,7 @@ function Dashboard() {
     fetchIncidents(debouncedFilters, pagination.page, pagination.pageSize);
   };
   const handleAnalyze = async (id) => {
-    await incidentsAPI.investigate(id, { workflow: "auto" });
+    await incidentsAPI.investigate(id, { workflow: "agentic" });
     await fetchIncidents(debouncedFilters, pagination.page, pagination.pageSize);
   };
 

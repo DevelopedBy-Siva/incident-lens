@@ -16,10 +16,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_optional_project
-from app.control.models import Project
+from app.control.models import Project, ProjectIntegration
 from app.data.models import Incident
 from app.data.scenarios import list_scenario_ids, load_scenario
+from app.serving.mcp_guardrails import (
+    DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
+    DEFAULT_MAX_LLM_CALLS,
+    DEFAULT_MAX_TOOL_CALLS,
+    DEFAULT_MAX_TOTAL_TOKENS,
+)
 from app.serving.models import ScenarioInvestigation
+from app.serving.policy import MIN_CONFIDENCE
 from app.serving.scenario_runner import (
     ALLOWED_WORKFLOWS,
     InvestigationRejectedError,
@@ -159,6 +166,64 @@ def _langsmith_trace_url(trace_id: str | None) -> str | None:
     return f"{base}/o/default/projects/p/{settings.project}/r/{trace_id}"
 
 
+def _alertname_from_tags(tags: Any) -> str | None:
+    if isinstance(tags, dict):
+        return str(tags.get("alertname") or "").strip() or None
+    if isinstance(tags, list):
+        for tag in tags:
+            text = str(tag)
+            if text.startswith("alertname:"):
+                return text[len("alertname:"):].strip() or None
+    return None
+
+
+def _integration_transports(row: ScenarioInvestigation, db: Session | None) -> dict[str, dict[str, str]]:
+    transports: dict[str, dict[str, str]] = {}
+    if row.project_id and db is not None:
+        integrations = (
+            db.query(ProjectIntegration)
+            .filter(ProjectIntegration.project_id == row.project_id)
+            .all()
+        )
+        for item in integrations:
+            cfg = item.config_json or {}
+            if item.integration_type == "grafana_mcp":
+                if str(cfg.get("mcp_endpoint") or "").strip():
+                    transports["grafana_mcp"] = {"label": "Grafana MCP", "transport": "mcp"}
+                elif str(cfg.get("grafana_url") or cfg.get("loki_url") or "").strip():
+                    transports["grafana_mcp"] = {"label": "Grafana / Loki", "transport": "direct_api"}
+                else:
+                    transports["grafana_mcp"] = {"label": "Grafana", "transport": "unknown"}
+            elif item.integration_type == "supabase_mcp":
+                has_mcp = bool(str(cfg.get("endpoint") or "").strip())
+                transports["supabase_mcp"] = {"label": "Supabase", "transport": "mcp" if has_mcp else "unknown"}
+            elif item.integration_type == "github_mcp":
+                has_mcp = bool(str(cfg.get("server_url") or "").strip())
+                transports["github_mcp"] = {"label": "GitHub", "transport": "mcp" if has_mcp else "unknown"}
+    if row.telemetry_source == "alert_snapshot":
+        transports["alert_snapshot"] = {"label": "Alert snapshot", "transport": "internal"}
+    elif row.telemetry_source == "fixture_replay":
+        transports["fixture_replay"] = {"label": "Scenario fixture", "transport": "fixture"}
+    return transports
+
+
+def _execution_budgets(workflow: str | None) -> dict[str, Any]:
+    wf = str(workflow or "").strip().lower()
+    if wf == "agentic":
+        return {
+            "max_model_calls": DEFAULT_MAX_LLM_CALLS,
+            "max_tool_calls": DEFAULT_MAX_TOOL_CALLS,
+            "max_total_tokens": DEFAULT_MAX_TOTAL_TOKENS,
+            "timeout_seconds": DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
+        }
+    if wf == "single_call_llm":
+        return {
+            "max_model_calls": 1,
+            "timeout_seconds": DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
+        }
+    return {"max_model_calls": 0}
+
+
 def _serialize_investigation(
     row: ScenarioInvestigation,
     *,
@@ -167,11 +232,15 @@ def _serialize_investigation(
 ) -> dict[str, Any]:
     incident_display_id = None
     incident_title = None
+    incident_service = None
+    incident_environment = None
     if row.incident_id and db is not None:
         inc = db.query(Incident).filter(Incident.id == row.incident_id).first()
         if inc:
             incident_display_id = f"INC-{inc.id[:8].upper()}"
-            incident_title = inc.title or inc.monitor_name or inc.signature
+            incident_title = _alertname_from_tags(inc.auto_tags) or inc.title or inc.monitor_name or inc.signature
+            incident_service = inc.source
+            incident_environment = inc.environment
 
     return {
         "investigation_id": row.id,
@@ -179,8 +248,13 @@ def _serialize_investigation(
         "incident_id": row.incident_id,
         "incident_display_id": incident_display_id,
         "incident_title": incident_title,
+        "incident_service": incident_service,
+        "incident_environment": incident_environment,
         "scenario_id": row.scenario_id,
         "telemetry_source": row.telemetry_source or "fixture_replay",
+        "integration_transports": _integration_transports(row, db),
+        "execution_budgets": _execution_budgets(row.workflow),
+        "confidence_threshold": MIN_CONFIDENCE,
         "workflow": row.workflow,
         "status": row.status,
         "diagnosis_status": row.diagnosis_status,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 import httpx
@@ -71,16 +72,30 @@ class GrafanaLogConnector(LogSourceConnector):
             "Authorization": f"Bearer {self.config.auth_token}",
         }
 
-    def fetch(self, start: datetime, end: datetime) -> list[LogEnvelope]:
+    def fetch(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        service: str | None = None,
+        query: str | None = None,
+    ) -> list[LogEnvelope]:
         if start >= end:
             return []
-        query = (
-            f'{{service_name="{self.config.service_filter}"}}'
-            if self.config.service_filter
+        target_service = (service or self.config.service_filter or "").strip()
+        stream_selector = (
+            f'{{service_name="{_escape_logql_string(target_service)}"}}'
+            if target_service
             else '{level=~"error|warn|critical"}'
         )
+        cleaned_query = (query or "").strip()
+        if cleaned_query:
+            escaped_regex = _escape_logql_string(re.escape(cleaned_query))
+            logql = f'{stream_selector} |~ "(?i){escaped_regex}"'
+        else:
+            logql = stream_selector
         params = {
-            "query": query,
+            "query": logql,
             "start": _ns(start),
             "end": _ns(end),
             "limit": self.limit,
@@ -242,6 +257,11 @@ def normalize_priority(raw_priority: Any) -> str:
         if cleaned.isdigit() and 1 <= int(cleaned) <= 5:
             return f"P{min(int(cleaned), 4)}"
     return "P2"
+
+
+def _escape_logql_string(value: str) -> str:
+    cleaned = value.replace("\r", " ").replace("\n", " ")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _ns(dt: datetime) -> str:

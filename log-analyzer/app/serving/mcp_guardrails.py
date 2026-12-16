@@ -176,6 +176,8 @@ _SQL_SENSITIVE_TABLES = re.compile(
 )
 _REPO_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
 _DEFAULT_ALLOWED_LOG_TOOLS = frozenset({"search_logs", "get_metrics", "get_deployments", "get_traces"})
+DIRECT_GRAFANA_API_TOOLS: frozenset[str] = frozenset({"search_logs"})
+IntegrationMode = Literal["direct_api", "mcp"]
 
 
 def _supported_tools_for_workflow(workflow: WorkflowScope) -> frozenset[str]:
@@ -206,6 +208,7 @@ class ToolAuthorizationContext:
     workflow: WorkflowScope = "investigation"
     server_tool_names: Mapping[str, frozenset[str]] = field(default_factory=dict)
     project_authorized_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    provider_modes: Mapping[str, IntegrationMode] = field(default_factory=dict)
     allowed_repositories: frozenset[str] = frozenset()
     allowed_grafana_sources: frozenset[str] = frozenset()
     allowed_supabase_refs: frozenset[str] = frozenset()
@@ -225,6 +228,7 @@ class ToolAuthorizationContext:
     ) -> "ToolAuthorizationContext":
         server_tools: dict[str, frozenset[str]] = {}
         project_authorized: dict[str, frozenset[str]] = {}
+        provider_modes: dict[str, IntegrationMode] = {}
         repos: set[str] = set()
         grafana_sources: set[str] = set()
         supabase_refs: set[str] = set()
@@ -243,6 +247,15 @@ class ToolAuthorizationContext:
             if not int_type or not enabled:
                 continue
 
+            is_direct_grafana = (
+                int_type == "grafana_mcp"
+                and workflow == "investigation"
+                and not str(cfg.get("mcp_endpoint") or "").strip()
+                and bool(str(cfg.get("grafana_url") or cfg.get("loki_url") or "").strip())
+            )
+            if int_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
+                provider_modes[int_type] = "direct_api" if is_direct_grafana else "mcp"
+
             configured_tools = cfg.get("tools")
             auth_set: set[str] = set()
             if isinstance(configured_tools, list) and configured_tools:
@@ -252,26 +265,40 @@ class ToolAuthorizationContext:
                     t_name = str(entry.get("name") or "").strip()
                     if not t_name or t_name in PROHIBITED_TOOLS:
                         continue
-                    supported = INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
+                    is_approved = entry.get("available")
+                    if is_approved is None:
+                        is_approved = entry.get("exposed", True)
+                    if not bool(is_approved):
+                        continue
+                    supported = (
+                        DIRECT_GRAFANA_API_TOOLS
+                        if is_direct_grafana
+                        else INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
+                    )
                     if workflow == "remediation":
                         supported = supported | REMEDIATION_TOOL_CATALOG.get(int_type, frozenset())
                     if t_name in supported and t_name not in DISABLED_BY_DEFAULT_TOOLS:
                         auth_set.add(t_name)
+            elif is_direct_grafana:
+                auth_set.update(DIRECT_GRAFANA_API_TOOLS)
             elif not strict_mcp_intersection:
                 defaults = INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
                 auth_set.update(t for t in defaults if t not in DISABLED_BY_DEFAULT_TOOLS)
                 if workflow == "remediation":
                     auth_set.update(REMEDIATION_TOOL_CATALOG.get(int_type, frozenset()))
 
-            # Map alias query_metrics <-> get_metrics for Grafana MCP
-            if int_type == "grafana_mcp" and "query_metrics" in auth_set:
-                auth_set.add("get_metrics")
-            if int_type == "grafana_mcp" and "get_metrics" in auth_set:
-                auth_set.add("query_metrics")
+            # Map alias query_metrics <-> get_metrics only for Grafana MCP (not logs-only direct API)
+            if int_type == "grafana_mcp" and not is_direct_grafana:
+                if "query_metrics" in auth_set:
+                    auth_set.add("get_metrics")
+                if "get_metrics" in auth_set:
+                    auth_set.add("query_metrics")
 
             project_authorized[int_type] = frozenset(auth_set - PROHIBITED_TOOLS)
 
-            if server_tool_name_overrides and int_type in server_tool_name_overrides:
+            if is_direct_grafana:
+                server_tools[int_type] = project_authorized[int_type]
+            elif server_tool_name_overrides and int_type in server_tool_name_overrides:
                 server_tools[int_type] = frozenset(server_tool_name_overrides[int_type])
             elif isinstance(cfg.get("server_tool_names"), list):
                 server_tools[int_type] = frozenset(
@@ -316,6 +343,7 @@ class ToolAuthorizationContext:
             workflow=workflow,
             server_tool_names=server_tools,
             project_authorized_tools=project_authorized,
+            provider_modes=provider_modes,
             allowed_repositories=frozenset(repos),
             allowed_grafana_sources=frozenset(grafana_sources),
             allowed_supabase_refs=frozenset(supabase_refs),
@@ -390,24 +418,35 @@ def authorize_tool_call(
                 reason=f"Tool {cleaned_name!r} has no authorized MCP provider.",
                 tool_name=cleaned_name,
             )
-        server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
+        mode = auth_context.provider_modes.get(provider)
         authorized = auth_context.project_authorized_tools.get(provider, frozenset())
-        if cleaned_name not in server_tool_names:
-            return AuthorizationDecision(
-                allowed=False,
-                event_type="tool_authorization_denied",
-                reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
-                tool_name=cleaned_name,
-                provider=provider,
-            )
-        if cleaned_name not in authorized:
-            return AuthorizationDecision(
-                allowed=False,
-                event_type="tool_authorization_denied",
-                reason=f"Tool {cleaned_name!r} is not authorized for this project on {provider}.",
-                tool_name=cleaned_name,
-                provider=provider,
-            )
+        if mode == "direct_api":
+            if cleaned_name not in authorized:
+                return AuthorizationDecision(
+                    allowed=False,
+                    event_type="tool_authorization_denied",
+                    reason=f"Tool {cleaned_name!r} is not implemented or authorized for direct {provider} API access.",
+                    tool_name=cleaned_name,
+                    provider=provider,
+                )
+        else:
+            server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
+            if cleaned_name not in server_tool_names:
+                return AuthorizationDecision(
+                    allowed=False,
+                    event_type="tool_authorization_denied",
+                    reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
+                    tool_name=cleaned_name,
+                    provider=provider,
+                )
+            if cleaned_name not in authorized:
+                return AuthorizationDecision(
+                    allowed=False,
+                    event_type="tool_authorization_denied",
+                    reason=f"Tool {cleaned_name!r} is not authorized for this project on {provider}.",
+                    tool_name=cleaned_name,
+                    provider=provider,
+                )
 
     # Argument-level security validation (cross-project ownership & dangerous inputs)
     if auth_context:

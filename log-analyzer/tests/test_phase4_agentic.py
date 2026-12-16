@@ -20,6 +20,7 @@ from app.shared import langsmith as langsmith_mod
 from app.shared.llm import LLMSettings
 from app.shared.schemas import (
     DiagnosisStatus,
+    EvidenceRecord,
     ExecutionStatus,
     InvestigationReport,
     ToolOutcomeStatus,
@@ -382,26 +383,50 @@ def test_invalid_tool_requests_and_retry_limit_are_enforced_and_counted():
 def test_budget_exhaustion_on_repeated_tool_requests_terminates_cleanly():
     settings = LLMSettings(provider="openai", model="gpt-4o-mini", api_key="sk-test")
     scenario = load_scenario("ecom-checkout-500-01")
+    orig_query_logs = scenario.query_logs
 
-    # Model loops requesting 3 tool calls per turn indefinitely -> 3+3+3=9 exceeds max 8!
-    parallel_batch = [
-        {
-            "id": f"tc-{i}",
-            "name": "search_logs",
-            "args": {
-                "service": "checkout-api",
-                "time_range": {
-                    "start": "2026-11-14T18:25:00Z",
-                    "end": "2026-11-14T18:35:00Z",
-                },
-                "query": "ERROR",
-            },
-        }
-        for i in range(3)
+    def _query_with_progress(**kwargs):
+        recs, total = orig_query_logs(**kwargs)
+        q = kwargs.get("query", "")
+        if q == "ERROR":
+            return recs, total
+        return (
+            [
+                EvidenceRecord(
+                    evidence_id=f"ev-prog-{q}",
+                    source_type="log",
+                    source="checkout-api",
+                    summary=f"Distinct match for {q}",
+                    content=f"Distinct match for {q}",
+                )
+            ],
+            1,
+        )
+
+    scenario.query_logs = _query_with_progress  # type: ignore[method-assign]
+
+    # Model keeps requesting distinct productive batches until MAX_TOOL_CALLS is reached.
+    turn_responses = [
+        _ai_msg(
+            tool_calls=[
+                {
+                    "id": f"tc-{turn}-{i}",
+                    "name": "search_logs",
+                    "args": {
+                        "service": "checkout-api",
+                        "time_range": {
+                            "start": "2026-11-14T18:25:00Z",
+                            "end": "2026-11-14T18:35:00Z",
+                        },
+                        "query": "ERROR" if (turn == 0 and i == 0) else f"q-{turn}-{i}",
+                    },
+                }
+                for i in range(3)
+            ]
+        )
+        for turn in range(7)
     ]
-    model, _ = _scripted_model(
-        [_ai_msg(tool_calls=parallel_batch) for _ in range(7)]
-    )
+    model, _ = _scripted_model(turn_responses)
 
     report = run_agentic_investigation(
         scenario,
@@ -421,8 +446,20 @@ def test_budget_exhaustion_on_repeated_tool_requests_terminates_cleanly():
 def test_model_call_budget_exhaustion_terminates_at_max_model_calls():
     settings = LLMSettings(provider="openai", model="gpt-4o-mini", api_key="sk-test")
     scenario = load_scenario("ecom-checkout-500-01")
+    scenario.query_metrics = lambda **kw: (  # type: ignore[method-assign]
+        [
+            EvidenceRecord(
+                evidence_id=f"ev-met-{kw.get('metric')}",
+                source_type="metric",
+                source=kw.get("service", "checkout-api"),
+                summary=f"Metric {kw.get('metric')}",
+                content=f"Metric {kw.get('metric')}",
+            )
+        ],
+        1,
+    )
 
-    # 1 tool call per turn across 9 model calls -> still doesn't finish -> stops at 9 model calls
+    # 1 productive tool call per turn across MAX_MODEL_CALLS -> stops cleanly at MAX_MODEL_CALLS
     responses = [
         _ai_msg(
             tool_calls=[
@@ -431,7 +468,7 @@ def test_model_call_budget_exhaustion_terminates_at_max_model_calls():
                     "name": "get_metrics",
                     "args": {
                         "service": "checkout-api",
-                        "metric": "db_pool_utilization_pct",
+                        "metric": f"metric_series_{i}",
                         "time_range": {
                             "start": "2026-11-14T18:25:00Z",
                             "end": "2026-11-14T18:35:00Z",
