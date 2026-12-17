@@ -47,6 +47,7 @@ from app.shared.schemas import (
 )
 
 WORKFLOW_NAME = "single_call_llm_investigation"
+SINGLE_CALL_MIN_OUTPUT_TOKENS = 2200
 
 
 def _build_single_call_messages(
@@ -290,10 +291,16 @@ def run_single_call_investigation(
                     clamped_timeout = max(
                         0.1, min(resolved_settings.timeout_seconds, remaining_seconds)
                     )
+                    single_call_kwargs: dict[str, Any] = {
+                        "timeout": clamped_timeout,
+                        "max_tokens": max(resolved_settings.max_tokens, SINGLE_CALL_MIN_OUTPUT_TOKENS),
+                        "max_retries": 0,
+                    }
+                    if resolved_settings.provider == "nvidia":
+                        single_call_kwargs["reasoning_budget"] = 0
                     model = chat_model or get_chat_model(
                         resolved_settings,
-                        timeout=clamped_timeout,
-                        max_retries=0,
+                        **single_call_kwargs,
                     )
                     model_calls = 1
                     use_structured = supports_structured_output(resolved_settings.provider) or chat_model is not None

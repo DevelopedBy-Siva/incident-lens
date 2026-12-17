@@ -205,6 +205,46 @@ _NO_METRIC_SERIES_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _CAUSAL_ASSERTION_RE = re.compile(r"\b(?:caused by|caused|causing|due to|because of|resulted in|led to|leading to)\b", re.IGNORECASE)
+_CAUSAL_HEDGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:were|was|is|are)\s+caused\s+by\b", re.IGNORECASE), "coincided with"),
+    (re.compile(r"\bcaused\s+by\b", re.IGNORECASE), "associated with"),
+    (re.compile(r"\bcausing\b", re.IGNORECASE), "coinciding with"),
+    (re.compile(r"\bcaused\b", re.IGNORECASE), "aligned with"),
+    (re.compile(r"\b(?:due\s+to|because\s+of)\b", re.IGNORECASE), "alongside"),
+    (re.compile(r"\b(?:resulted\s+in|led\s+to)\b", re.IGNORECASE), "coincided with"),
+    (re.compile(r"\bleading\s+to\b", re.IGNORECASE), "coinciding with"),
+)
+
+
+def _hedge_causal_language(text: str) -> str:
+    """Replace unestablished causal connectives with observational hedging."""
+    hedged = str(text or "").strip()
+    for pattern, repl in _CAUSAL_HEDGE_RULES:
+        hedged = pattern.sub(repl, hedged)
+    return " ".join(hedged.split())
+
+
+def _qualify_grounded_statement(
+    text: str,
+    *,
+    error_label: str,
+    ctx_suffix: str,
+    qualification: str = "underlying causal trigger remains unconfirmed.",
+) -> str:
+    """Hedge causal phrasing while preserving grounded mechanism and error details."""
+    hedged = _hedge_causal_language(text).rstrip(". ")
+    err_head = error_label.split(" (", 1)[0].strip().lower()
+    if err_head and err_head not in hedged.lower():
+        hedged = f"Observed {error_label}{ctx_suffix}; {hedged}" if hedged else f"Observed {error_label}{ctx_suffix}"
+    elif "(" in error_label:
+        code_part = error_label.split("(", 1)[1].rstrip(")").strip()
+        if code_part and code_part.lower() not in hedged.lower():
+            hedged = f"{hedged} ({code_part})"
+    if "unconfirmed" not in hedged.lower():
+        hedged = f"{hedged}; {qualification}"
+    elif not hedged.endswith("."):
+        hedged = f"{hedged}."
+    return hedged
 
 
 def _evidence_text(retrieved_evidence: list[EvidenceRecord]) -> str:
@@ -501,7 +541,8 @@ _FALSE_UNAUTHORIZED_RE = re.compile(
     re.IGNORECASE,
 )
 _NOISY_FLOAT_RE = re.compile(r"(?<![.\d])(\d+\.\d{6,})(?![.\d])")
-_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b")
+_ISO_TS_RE = re.compile(r"\b(?:at\s+)?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.IGNORECASE)
+_TIME_OF_DAY_RE = re.compile(r"\b(?:at\s+)?\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b", re.IGNORECASE)
 
 
 def _correct_false_unauthorized_service_claims(
@@ -557,23 +598,167 @@ def _format_noisy_floats_in_text(text: str) -> str:
     return _NOISY_FLOAT_RE.sub(_repl, text)
 
 
+_UUID_KEY_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_HEX_KEY_RE = re.compile(r"\b[0-9a-f]{10,}\b", re.IGNORECASE)
+_NUM_KEY_RE = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|%)?\b", re.IGNORECASE)
+_SQLSTATE_RE = re.compile(r"\b(?:SQLSTATE\s*[:=]?\s*)?([0-9][0-9A-Z]{4})\b")
+
+
+_NON_SVC_PREFIXES = frozenset({"http", "https", "error", "warning", "critical", "metric", "trace", "code", "db", "schema"})
+_METRIC_BODY_START_RE = re.compile(r"^(?:peak|latest|min|max|avg|sum|count|value)\b", re.IGNORECASE)
+
+
+def _norm_dedup_parts(cleaned: str, *, ignore_ids_and_ts: bool) -> tuple[str, str]:
+    key = cleaned
+    if ignore_ids_and_ts:
+        key = re.sub(r"\[\s*(?:ev-[a-zA-Z0-9_-]+|E\d+)(?:\s*,\s*(?:ev-[a-zA-Z0-9_-]+|E\d+))*\s*\]", "", key)
+        key = _EVIDENCE_ID_TOKEN.sub("", key)
+        key = _ISO_TS_RE.sub("", key)
+        key = _TIME_OF_DAY_RE.sub("", key)
+        key = _UUID_KEY_RE.sub("<id>", key)
+        key = _HEX_KEY_RE.sub("<hex>", key)
+        key = _NUM_KEY_RE.sub("<n>", key)
+    key = " ".join(key.lower().split()).rstrip(".,;:")
+    if ignore_ids_and_ts:
+        m = re.match(r"^([a-z][a-z0-9_-]{1,31}):\s+(.+)$", key)
+        if m and m.group(1) not in _NON_SVC_PREFIXES and not _METRIC_BODY_START_RE.match(m.group(2)):
+            return m.group(1), m.group(2).strip()
+    return "", key
+
+
 def _deduplicate_report_items(items: Sequence[str], *, ignore_ids_and_ts: bool = False) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for item in items:
+    if not ignore_ids_and_ts:
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in items:
+            cleaned = str(item or "").strip()
+            if not cleaned:
+                continue
+            _, key = _norm_dedup_parts(cleaned, ignore_ids_and_ts=False)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            result.append(cleaned)
+        return result
+
+    parsed: list[tuple[int, str, str, str]] = []
+    for idx, item in enumerate(items):
         cleaned = str(item or "").strip()
         if not cleaned:
             continue
-        key = cleaned
-        if ignore_ids_and_ts:
-            key = _EVIDENCE_ID_TOKEN.sub("", key)
-            key = _ISO_TS_RE.sub("", key)
-        key = " ".join(key.lower().split())
-        if not key or key in seen:
+        svc, core = _norm_dedup_parts(cleaned, ignore_ids_and_ts=True)
+        if core:
+            parsed.append((idx, cleaned, svc, core))
+
+    # Prefer longer/more specific entries first when merging equivalent or subsumed lines,
+    # then restore original relative ordering.
+    ranked = sorted(
+        parsed,
+        key=lambda row: (len(row[3]), bool(row[2]), bool(_EVIDENCE_ID_TOKEN.search(row[1])), -row[0]),
+        reverse=True,
+    )
+    kept: list[tuple[int, str, str, str]] = []
+    for idx, cleaned, svc, core in ranked:
+        duplicate_or_subsumed = False
+        for _, _, k_svc, k_core in kept:
+            svc_compatible = svc == k_svc or not svc or not k_svc
+            if not svc_compatible:
+                continue
+            if core == k_core:
+                duplicate_or_subsumed = True
+                break
+            if (
+                len(core) >= 8
+                and len(core.split()) >= 2
+                and len(k_core) > len(core)
+                and (
+                    k_core.startswith(core + " ")
+                    or k_core.endswith(" " + core)
+                    or f" {core} " in k_core
+                )
+            ):
+                duplicate_or_subsumed = True
+                break
+        if not duplicate_or_subsumed:
+            kept.append((idx, cleaned, svc, core))
+
+    kept.sort(key=lambda row: row[0])
+    return [row[1] for row in kept]
+
+
+def _extract_observed_mechanism_context(
+    retrieved_evidence: Sequence[EvidenceRecord],
+    incident_source: str | None,
+) -> tuple[str | None, str, str | None]:
+    """Return (error_label, ctx_suffix, metric_phrase) grounded in retrieved evidence."""
+    diagnostic_candidates = [
+        record
+        for record in retrieved_evidence
+        if (record.metadata or {}).get("error_type")
+        or (record.metadata or {}).get("error_code")
+        or _ERROR_CLASS_RE.search(record.content or "")
+    ]
+    diagnostic = max(
+        diagnostic_candidates,
+        key=lambda rec: (
+            bool((rec.metadata or {}).get("error_code") or _SQLSTATE_RE.search(rec.content or "")),
+            bool((rec.metadata or {}).get("error_type")),
+            bool((rec.metadata or {}).get("downstream")),
+        ),
+        default=None,
+    )
+    error_label: str | None = None
+    ctx_suffix = f" in {incident_source}" if incident_source else ""
+    if diagnostic is not None:
+        meta = diagnostic.metadata or {}
+        diag_blob = f"{diagnostic.summary or ''} {diagnostic.content or ''}"
+        error_match = _ERROR_CLASS_RE.search(diag_blob)
+        error_type = str(meta.get("error_type") or (error_match.group(0) if error_match else "an error"))
+        sqlstate_match = _SQLSTATE_RE.search(diag_blob)
+        error_code = str(meta.get("error_code") or (sqlstate_match.group(1) if sqlstate_match else "")).strip()
+        error_label = (
+            f"{error_type} ({error_code})"
+            if error_code and error_code.lower() not in error_type.lower()
+            else error_type
+        )
+        downstream_match = re.search(r"\b(?:downstream|dependency|peer)[\"'\s:=]+([a-z][a-z0-9_-]+)", diag_blob, re.IGNORECASE)
+        explicit_downstream = meta.get("downstream") or (downstream_match.group(1) if downstream_match else None)
+        src_label = str(diagnostic.source or "").strip()
+        if explicit_downstream:
+            ctx_suffix = f" involving {explicit_downstream}"
+        elif src_label:
+            ctx_suffix = f" in {src_label}"
+        else:
+            ctx_suffix = ""
+
+    metric_candidates: list[tuple[bool, float, str]] = []
+    for rec in retrieved_evidence:
+        if str(rec.source_type or "").lower() not in {"metric", "metrics", "get_metrics"}:
             continue
-        seen.add(key)
-        result.append(cleaned)
-    return result
+        meta = rec.metadata or {}
+        peak_raw = meta.get("series_peak")
+        val_raw = meta.get("value")
+        summary_s = str(rec.summary or "").strip()
+        if peak_raw is not None:
+            try:
+                peak_num = float(peak_raw)
+            except (TypeError, ValueError):
+                peak_num = 0.0
+        else:
+            peak_num = 0.0
+        if peak_num <= 0 and "peak " not in summary_s.lower():
+            continue
+        metric_name = str(meta.get("metric") or meta.get("metric_name") or "").lower()
+        is_err_metric = any(tok in metric_name or tok in summary_s.lower() for tok in ("error", "fail", "timeout", "5xx"))
+        if summary_s and ("peak " in summary_s.lower() or peak_num > 0):
+            metric_candidates.append((is_err_metric, peak_num, summary_s))
+        elif val_raw is not None:
+            metric_candidates.append((is_err_metric, peak_num, f"{metric_name or 'metric'}: latest {val_raw}"))
+    metric_phrase: str | None = None
+    if metric_candidates:
+        metric_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        metric_phrase = metric_candidates[0][2]
+    return error_label, ctx_suffix, metric_phrase
 
 
 def validate_and_finalize_report(
@@ -739,6 +924,43 @@ def validate_and_finalize_report(
         if added_material_facts:
             guardrail_tags.append("material_runtime_evidence_citation_added")
 
+        # Also preserve concise non-log citations (metrics with peak, trace spans, code excerpts)
+        # when the model cited >=2 log facts and omitted other collected non-log signals.
+        cited_source_types = {
+            str(rec.source_type or "").lower()
+            for rec in retrieved_evidence
+            if rec.evidence_id in already_fact_cited
+        }
+        if len(model_cited_evidence_ids) >= 2 and cited_source_types.issubset({"log", "logs"}):
+            added_diverse_facts = 0
+            for target_type in ("metric", "trace", "code"):
+                if added_diverse_facts >= 2 or target_type in cited_source_types:
+                    continue
+                cand_rec = next(
+                    (
+                        rec
+                        for rec in retrieved_evidence
+                        if str(rec.source_type or "").lower() == target_type
+                        and rec.evidence_id not in already_fact_cited
+                        and rec.summary.strip()
+                        and (rec.metadata or {}).get("observation_kind") != "directory_listing"
+                        and (
+                            target_type != "metric"
+                            or (rec.metadata or {}).get("series_peak") not in (None, 0, 0.0)
+                            or (rec.metadata or {}).get("value") not in (None, 0, 0.0, "0")
+                        )
+                    ),
+                    None,
+                )
+                if cand_rec is None:
+                    continue
+                verified_facts.append(f"[{cand_rec.evidence_id}] {cand_rec.summary.strip()}")
+                if cand_rec.evidence_id not in verified_ids:
+                    verified_ids.append(cand_rec.evidence_id)
+                already_fact_cited.add(cand_rec.evidence_id)
+                cited_source_types.add(target_type)
+                added_diverse_facts += 1
+
         # 3. Verify diagnosis_status has grounded support
         diagnosis_status = candidate.diagnosis_status
         root_cause = candidate.root_cause.strip() if candidate.root_cause else None
@@ -857,10 +1079,23 @@ def validate_and_finalize_report(
                 investigation_id=investigation_id,
             ))
         hypotheses = [item for item in hypotheses if _diagnostic_claim_supported(item, corpus)]
+        error_label, ctx_suffix, metric_phrase = _extract_observed_mechanism_context(retrieved_evidence, incident.source)
+        metric_clause = f" ({metric_phrase})" if metric_phrase else ""
         if root_cause and not _diagnostic_claim_supported(root_cause, corpus):
             root_cause = None
             diagnosis_status = DiagnosisStatus.INCONCLUSIVE
-            summary_text = "The retrieved evidence does not establish the proposed cause of this incident."
+            if error_label:
+                summary_text = (
+                    f"Observed {error_label}{ctx_suffix}{metric_clause}; "
+                    "the proposed root cause was not supported by retrieved evidence and remains unconfirmed."
+                )
+            elif metric_phrase:
+                summary_text = (
+                    f"Observed {metric_phrase}{ctx_suffix}; "
+                    "the proposed root cause was not supported by retrieved evidence and remains unconfirmed."
+                )
+            else:
+                summary_text = "The retrieved evidence does not establish the proposed cause of this incident."
             ticket_body_text = summary_text
             uncertainties.append("The proposed root cause was not supported by the retrieved diagnostic evidence.")
             guardrail_tags.append("unsupported_root_cause_removed")
@@ -881,39 +1116,40 @@ def validate_and_finalize_report(
             and not _CAUSAL_ASSERTION_RE.search(corpus)
         ):
             unconfirmed_causal_claim = root_cause
-            diagnostic = next(
-                (
-                    record for record in retrieved_evidence
-                    if (record.metadata or {}).get("error_type") or _ERROR_CLASS_RE.search(record.content or "")
-                ),
-                None,
+            has_cited_code_mechanism = bool(
+                unconfirmed_causal_claim
+                and any(ev_id in github_evidence_ids for ev_id in root_cause_citations)
             )
-            if diagnostic is not None:
-                meta = diagnostic.metadata or {}
-                error_match = _ERROR_CLASS_RE.search(diagnostic.content or "")
-                error_type = str(meta.get("error_type") or (error_match.group(0) if error_match else "an error"))
-                downstream_match = re.search(r"\b(?:downstream|dependency|peer)[\"'\s:=]+([a-z][a-z0-9_-]+)", diagnostic.content or "", re.IGNORECASE)
-                downstream = str(meta.get("downstream") or (downstream_match.group(1) if downstream_match else "the downstream dependency"))
-                root_cause = (
-                    f"Observed {error_type} events involving {downstream}; "
-                    "whether they caused the reported impact is unconfirmed."
-                )
-            else:
-                error_type = "diagnostic errors"
-                downstream = "the affected service"
-                root_cause = (
-                    "A diagnostic failure was observed, but its relationship to the reported impact is unconfirmed."
-                )
-            if unconfirmed_causal_claim:
-                hypotheses.append(
-                    f"Unconfirmed hypothesis: {unconfirmed_causal_claim}"
-                )
-                summary_text = (
-                    f"Retrieved telemetry records {error_type} events involving {downstream}; "
-                    "the evidence does not establish that they caused the reported impact."
-                )
+            if error_label or has_cited_code_mechanism:
+                resolved_label = error_label or ""
+                if unconfirmed_causal_claim:
+                    root_cause = _qualify_grounded_statement(
+                        unconfirmed_causal_claim,
+                        error_label=resolved_label,
+                        ctx_suffix=ctx_suffix,
+                    )
+                    hypotheses.append(
+                        f"Unconfirmed hypothesis: {unconfirmed_causal_claim}"
+                    )
+                else:
+                    root_cause = (
+                        f"Observed {resolved_label}{ctx_suffix}; "
+                        "while this mechanism aligns with the reported impact, its underlying trigger remains unconfirmed."
+                    )
+                if summary_text and _diagnostic_claim_supported(summary_text, corpus):
+                    summary_text = _qualify_grounded_statement(
+                        summary_text,
+                        error_label=resolved_label,
+                        ctx_suffix=ctx_suffix,
+                    )
+                else:
+                    label_desc = resolved_label or "observed code and runtime signals"
+                    summary_text = (
+                        f"Observed {label_desc}{ctx_suffix} associated with the reported incident impact; "
+                        "the underlying causal trigger remains unconfirmed."
+                    )
                 ticket_body_text = summary_text
-                note = "The proposed causal link was qualified because the retrieved telemetry shows the error mechanism but does not establish that it caused the incident impact."
+                note = "The proposed causal link was qualified because retrieved telemetry confirms the error mechanism without establishing its root trigger."
                 uncertainties.append(note)
                 if diagnosis_status == DiagnosisStatus.SUPPORTED:
                     diagnosis_status = DiagnosisStatus.LIKELY
@@ -927,6 +1163,43 @@ def validate_and_finalize_report(
                     incident_id=incident.incident_id,
                     investigation_id=investigation_id,
                 ))
+            else:
+                ctx_suffix = f" in {incident.source}" if incident.source else ""
+                if unconfirmed_causal_claim:
+                    hypotheses.append(
+                        f"Unconfirmed hypothesis: {unconfirmed_causal_claim}"
+                    )
+                root_cause = None
+                diagnosis_status = DiagnosisStatus.INCONCLUSIVE
+                summary_text = (
+                    f"Observed diagnostic errors{ctx_suffix}; "
+                    "its relationship to the reported impact is unconfirmed."
+                )
+                ticket_body_text = summary_text
+                note = (
+                    "A diagnostic failure was observed, but its relationship to the reported impact is unconfirmed."
+                )
+                uncertainties.append(note)
+                guardrail_tags.append("causal_certainty_downgraded")
+                guardrail_tags.append("unjustified_causal_claim_qualified")
+                events.append(build_guardrail_event(
+                    event_type="unjustified_causal_claim_qualified",
+                    outcome="enforced",
+                    reason=note,
+                    project_id=resolved_project_id,
+                    incident_id=incident.incident_id,
+                    investigation_id=investigation_id,
+                ))
+        elif not retrieved_evidence and execution_status != ExecutionStatus.COMPLETED:
+            summary_text = (
+                "Investigation timed out before collecting diagnostic evidence."
+                if execution_status == ExecutionStatus.TIMED_OUT
+                else f"Investigation terminated early ({execution_status.value}) before collecting diagnostic evidence."
+            )
+            ticket_body_text = summary_text
+            if diagnosis_status != DiagnosisStatus.INCONCLUSIVE:
+                diagnosis_status = DiagnosisStatus.INCONCLUSIVE
+                root_cause = None
         elif not _diagnostic_claim_supported(summary_text, corpus) and not (
             allowed_services is not None and queried_services is not None and any(
                 str(service).strip().lower() not in {str(value).strip().lower() for value in queried_services}
@@ -934,7 +1207,11 @@ def validate_and_finalize_report(
                 for service in allowed_services
             )
         ):
-            summary_text = "Retrieved telemetry contains diagnostic signals, but does not establish the proposed explanation."
+            summary_text = (
+                "Retrieved telemetry contains diagnostic signals, but does not establish the proposed explanation."
+                if retrieved_evidence
+                else "No diagnostic telemetry evidence was retrieved to establish the proposed explanation."
+            )
             ticket_body_text = summary_text
             if diagnosis_status != DiagnosisStatus.INCONCLUSIVE:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
@@ -1229,7 +1506,7 @@ def validate_and_finalize_report(
             ignore_ids_and_ts=True,
         )
         uncertainties = _deduplicate_report_items(
-            [_format_noisy_floats_in_text(u) for u in uncertainties],
+            [re.sub(r"(?<!\.)\.\.$", ".", _format_noisy_floats_in_text(u).strip()) for u in uncertainties],
             ignore_ids_and_ts=False,
         )
         safe_remediation = _deduplicate_report_items(safe_remediation, ignore_ids_and_ts=False)
@@ -1268,6 +1545,16 @@ def validate_and_finalize_report(
             guardrail_tags.append("confidence_aligned_with_diagnosis")
             uncertainties = _deduplicate_report_items(
                 [*uncertainties, "Confidence was capped at 0.50 to reflect an inconclusive diagnosis."]
+            )
+        elif (
+            diagnosis_status == DiagnosisStatus.LIKELY
+            and ("unjustified_causal_claim_qualified" in guardrail_tags or "causal_certainty_downgraded" in guardrail_tags)
+            and effective_confidence > 0.65
+        ):
+            effective_confidence = 0.65
+            guardrail_tags.append("confidence_aligned_with_diagnosis")
+            uncertainties = _deduplicate_report_items(
+                [*uncertainties, "Confidence was capped at 0.65 because the underlying causal trigger remains unconfirmed."]
             )
         elif diagnosis_status == DiagnosisStatus.LIKELY and effective_confidence > 0.85:
             effective_confidence = 0.85

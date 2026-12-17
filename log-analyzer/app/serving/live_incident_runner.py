@@ -42,6 +42,7 @@ from app.shared.llm import (
     LLMSettings,
     configured_llm_settings,
     default_model_for_provider,
+    env_llm_timeout_seconds,
     extract_project_llm_providers,
     has_llm_credentials,
     normalize_llm_error,
@@ -485,11 +486,14 @@ def _resolve_project_llm_settings(db: Session, project: Project) -> tuple[bool, 
         model = str(entry.get("model") or default_model_for_provider(provider)).strip()
         api_key = str(entry.get("api_key") or "").strip()
         mode = str(cfg.get("access_mode") or ("custom" if api_key else "platform")).lower()
+        env_timeout = env_llm_timeout_seconds()
+        timeout_kwargs = {"timeout_seconds": env_timeout} if env_timeout is not None else {}
         if api_key:
             return True, LLMSettings(
                 provider=provider,
                 model=model,
                 api_key=api_key,
+                **timeout_kwargs,
             )
         env_key = provider_env_api_key(provider)
         if mode == "platform" and env_key:
@@ -497,8 +501,9 @@ def _resolve_project_llm_settings(db: Session, project: Project) -> tuple[bool, 
                 provider=provider,
                 model=model,
                 api_key=env_key,
+                **timeout_kwargs,
             )
-        return False, LLMSettings(provider=provider, model=model, api_key=None)
+        return False, LLMSettings(provider=provider, model=model, api_key=None, **timeout_kwargs)
     if has_llm_credentials():
         return True, configured_llm_settings()
     return False, None

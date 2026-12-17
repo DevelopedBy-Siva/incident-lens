@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import base64
@@ -15,7 +16,7 @@ from urllib.parse import quote
 from app.shared.schemas import EvidenceRecord
 
 MAX_GITHUB_RESULTS = 8
-MAX_GITHUB_LINES = 100
+MAX_GITHUB_LINES = 200
 MAX_GITHUB_CHARS = 6000
 MAX_GITHUB_DIFF_CHARS = 1800
 RESTRICTED_PATH_COMPONENTS = frozenset({
@@ -40,6 +41,90 @@ class GitHubBranchResolutionError(GitHubMCPMappingError):
     def __init__(self, message: str, *, details: Mapping[str, Any] | None = None):
         super().__init__(message)
         self.details = dict(details or {})
+
+
+_GENERIC_SYMBOL_RE = re.compile(
+    r"^\s*(?:(?P<dec>@[A-Za-z_][A-Za-z0-9_.]*\([^)]*\))|"
+    r"(?:export\s+)?(?:async\s+)?(?P<kind>def|class|function|func)\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)|"
+    r"(?:const|let|var)\s+(?P<cname>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s+)?\()"
+)
+
+
+def _extract_symbol_line_map(
+    lines: Sequence[str],
+    *,
+    lo: int,
+    hi: int,
+    max_items: int = 24,
+) -> list[str]:
+    """Return a compact line-numbered symbol/route map for lines outside [lo, hi]."""
+    if not lines:
+        return []
+    entries: list[tuple[int, str]] = []
+    source = "\n".join(lines)
+    try:
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            lineno = getattr(node, "lineno", None)
+            if not isinstance(lineno, int) or (lo <= lineno <= hi):
+                continue
+            # Restrict to module-level or class-level definitions (col_offset <= 4) to avoid noise.
+            if getattr(node, "col_offset", 0) > 4:
+                continue
+            kind = "class" if isinstance(node, ast.ClassDef) else ("async def" if isinstance(node, ast.AsyncFunctionDef) else "def")
+            dec_hint = ""
+            decs = getattr(node, "decorator_list", ()) or ()
+            if decs:
+                dec_src = (lines[decs[0].lineno - 1] or "").strip() if 1 <= getattr(decs[0], "lineno", 0) <= len(lines) else ""
+                if dec_src.startswith("@") and len(dec_src) <= 48:
+                    dec_hint = f"{dec_src} "
+            entries.append((lineno, f"L{lineno} {dec_hint}{kind} {node.name}".strip()))
+        entries.sort(key=lambda item: item[0])
+        return [label for _, label in entries[:max_items]]
+    except SyntaxError:
+        pass
+
+    for idx, raw_line in enumerate(lines, 1):
+        if lo <= idx <= hi:
+            continue
+        m = _GENERIC_SYMBOL_RE.match(raw_line)
+        if not m:
+            continue
+        if m.group("dec"):
+            entries.append((idx, f"L{idx} {m.group('dec')[:48]}"))
+        elif m.group("kind") and m.group("name"):
+            entries.append((idx, f"L{idx} {m.group('kind')} {m.group('name')}"))
+        elif m.group("cname"):
+            entries.append((idx, f"L{idx} {m.group('cname')}"))
+        if len(entries) >= max_items:
+            break
+    return [label for _, label in entries]
+
+
+def _format_excerpt_footer(
+    *,
+    line_start: int,
+    line_end: int,
+    total_lines: int,
+    remaining_range: str,
+    symbols: Sequence[str],
+    max_footer_chars: int = 850,
+) -> str:
+    """Build a bounded line-range and symbol-map footer within MAX_GITHUB_CHARS."""
+    parts = [
+        f"# Excerpt lines {line_start}-{line_end} of {total_lines}; "
+        f"pass start_line/end_line to inspect lines {remaining_range}."
+    ]
+    if symbols:
+        sym_text = ", ".join(symbols)
+        line = f"# Symbols outside excerpt: {sym_text}"
+        if len(parts[0]) + 1 + len(line) > max_footer_chars:
+            keep = max(40, max_footer_chars - len(parts[0]) - len("# Symbols outside excerpt: ...") - 2)
+            line = f"# Symbols outside excerpt: {sym_text[:keep].rstrip(', ')}..."
+        parts.append(line)
+    return "\n".join(parts)[:max_footer_chars]
 
 
 def select_github_remote_tool(capability: str, discovered_and_approved: set[str]) -> str | None:
@@ -150,6 +235,8 @@ def build_github_remote_arguments(capability: str, schema: Mapping[str, Any], re
             args.update({"path": path, ref_key: ref})
         if "fields" in props: args["fields"] = ["name", "path", "type", "size"]
         context.update({"path": path, "ref": ref, "start_line": max(1, int(request.get("start_line") or 1))})
+        if request.get("end_line") is not None:
+            context["end_line"] = max(context["start_line"], int(request["end_line"]))
         if resolved_sha is not None:
             context.update({"resolved_sha": str(resolved_sha), "require_immutable_resource": True})
     elif capability == "list_commits":
@@ -572,11 +659,24 @@ def normalize_github_response(capability: str, remote_name: str, response: Mappi
                         continue
                     raw = candidate
                     break
+            line_start: int | None = None
+            line_end: int | None = None
+            total_lines: int | None = None
+            remaining_line_range: str | None = None
+            symbol_line_map: list[str] = []
             if content is None:
                 if not isinstance(raw, str): continue
-                lines = raw.splitlines(); start = max(1, int(context.get("start_line") or 1))
-                if lines and start > len(lines): start = max(1, len(lines) - MAX_GITHUB_LINES + 1)
-                lo = max(1, start - 20); hi = min(len(lines), lo + MAX_GITHUB_LINES - 1)
+                lines = raw.splitlines(); total_lines = len(lines)
+                start = max(1, int(context.get("start_line") or 1))
+                req_end = context.get("end_line")
+                if lines and start > total_lines:
+                    start = max(1, total_lines - MAX_GITHUB_LINES + 1)
+                if req_end is not None:
+                    lo = min(start, total_lines) if total_lines else 1
+                    hi = min(total_lines, max(lo, int(req_end)), lo + MAX_GITHUB_LINES - 1)
+                else:
+                    lo = max(1, start - 20)
+                    hi = min(total_lines, lo + MAX_GITHUB_LINES - 1)
                 numbered: list[str] = []
                 for n, line in enumerate(lines[lo - 1:hi], lo):
                     item = f"{n}: {line}"
@@ -586,11 +686,47 @@ def normalize_github_response(capability: str, remote_name: str, response: Mappi
                             rejected_payloads["source_line_exceeds_excerpt_limit"] = 1
                         break
                     numbered.append(item)
-                content = "\n".join(numbered)
+                if numbered:
+                    line_start = lo
+                    line_end = lo + len(numbered) - 1
+                    if lo > 1 or line_end < total_lines:
+                        symbol_line_map = _extract_symbol_line_map(lines, lo=line_start, hi=line_end)
+                        while numbered:
+                            line_end = lo + len(numbered) - 1
+                            rem_parts: list[str] = []
+                            if lo > 1:
+                                rem_parts.append(f"1-{lo - 1}")
+                            if line_end < total_lines:
+                                rem_parts.append(f"{line_end + 1}-{total_lines}")
+                            remaining_line_range = ", ".join(rem_parts)
+                            footer = _format_excerpt_footer(
+                                line_start=line_start,
+                                line_end=line_end,
+                                total_lines=total_lines,
+                                remaining_range=remaining_line_range,
+                                symbols=_extract_symbol_line_map(lines, lo=line_start, hi=line_end),
+                            )
+                            body = "\n".join(numbered)
+                            combined = f"{body}\n{footer}" if footer else body
+                            if len(combined) <= MAX_GITHUB_CHARS or len(numbered) == 1:
+                                content = combined[:MAX_GITHUB_CHARS]
+                                symbol_line_map = _extract_symbol_line_map(lines, lo=line_start, hi=line_end)
+                                break
+                            numbered.pop()
+                    else:
+                        content = "\n".join(numbered)
+                else:
+                    content = ""
                 sha = row.get("sha") or context.get("resolved_sha")
-                included_lines = max(0, content.count("\n") + (1 if content else 0))
-                summary = f"Source excerpt from {repo}/{path} (lines {lo}-{lo + included_lines - 1} of {len(lines)})."
-                symbol_matches = list(re.finditer(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", content, re.MULTILINE))
+                if line_end is not None and line_start is not None and (line_start > 1 or line_end < total_lines):
+                    next_hint = f"; pass start_line={line_end + 1} to inspect lines {line_end + 1}-{total_lines}" if line_end < total_lines else ""
+                    summary = f"Source excerpt from {repo}/{path} (lines {line_start}-{line_end} of {total_lines}{next_hint})."
+                elif line_end is not None and line_start is not None:
+                    summary = f"Source excerpt from {repo}/{path} (lines {line_start}-{line_end} of {total_lines})."
+                else:
+                    summary = f"Source excerpt from {repo}/{path} (lines {lo}-{lo} of {total_lines})."
+                excerpt_text = "\n".join(numbered) if numbered else content
+                symbol_matches = list(re.finditer(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", excerpt_text, re.MULTILINE))
                 symbol_name = symbol_matches[-1].group(1) if symbol_matches else None
                 category = "code"
                 if not content:
@@ -638,7 +774,37 @@ def normalize_github_response(capability: str, remote_name: str, response: Mappi
         permalink = f"https://github.com/{quote(owner)}/{quote(name)}/blob/{quote(str(sha or context.get('ref') or 'HEAD'), safe='')}/{quote(str(path), safe='/')}" if path else f"https://github.com/{owner}/{name}/commit/{sha}"
         key = f"github:{repo}:{sha or context.get('ref')}:{path}:{category}:{hashlib.sha256(content.encode()).hexdigest()[:12]}"
         branch_resolution = context.get("branch_resolution") if isinstance(context.get("branch_resolution"), Mapping) else {}
-        records.append(EvidenceRecord(evidence_id="ev-" + hashlib.sha256(key.encode()).hexdigest()[:16], source_type=category, source="github_mcp", timestamp=timestamp, summary=summary, content=content, metadata={"provider":"github_mcp", "remote_tool":remote_name, "repository_owner":owner, "repository_name":name, "repository":repo, "path":path or None, "ref":context.get("ref"), "commit_sha":sha, "permalink":permalink, "symbol_name":symbol_name, "provenance":"official GitHub MCP Streamable HTTP", "branch_resolution_provenance":branch_resolution.get("provenance"), "branch_resolution_remote_tool":branch_resolution.get("remote_tool_name"), "branch_resolution_remote_call_count":branch_resolution.get("remote_call_count"), "branch_resolution_cache_hit":branch_resolution.get("cache_hit"), "content_untrusted":True, "line_numbers_included":capability == "get_file_contents" and bool(content) and bool(re.match(r"\s*\d+: ", content))}))
+        rec_meta: dict[str, Any] = {
+            "provider": "github_mcp",
+            "remote_tool": remote_name,
+            "repository_owner": owner,
+            "repository_name": name,
+            "repository": repo,
+            "path": path or None,
+            "ref": context.get("ref"),
+            "commit_sha": sha,
+            "permalink": permalink,
+            "symbol_name": symbol_name,
+            "provenance": "official GitHub MCP Streamable HTTP",
+            "branch_resolution_provenance": branch_resolution.get("provenance"),
+            "branch_resolution_remote_tool": branch_resolution.get("remote_tool_name"),
+            "branch_resolution_remote_call_count": branch_resolution.get("remote_call_count"),
+            "branch_resolution_cache_hit": branch_resolution.get("cache_hit"),
+            "content_untrusted": True,
+            "line_numbers_included": capability == "get_file_contents" and bool(content) and bool(re.match(r"\s*\d+: ", content)),
+        }
+        if capability == "get_file_contents" and category == "code":
+            if line_start is not None:
+                rec_meta["line_start"] = line_start
+            if line_end is not None:
+                rec_meta["line_end"] = line_end
+            if total_lines is not None:
+                rec_meta["total_lines"] = total_lines
+            if remaining_line_range:
+                rec_meta["remaining_line_range"] = remaining_line_range
+            if symbol_line_map:
+                rec_meta["symbol_line_map"] = symbol_line_map[:12]
+        records.append(EvidenceRecord(evidence_id="ev-" + hashlib.sha256(key.encode()).hexdigest()[:16], source_type=category, source="github_mcp", timestamp=timestamp, summary=summary, content=content, metadata=rec_meta))
     reason = None
     if not records:
         if rejected_payloads.get("source_line_exceeds_excerpt_limit"): reason = "source_line_exceeds_excerpt_limit"

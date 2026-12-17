@@ -83,24 +83,36 @@ def compute_fixtures_version(
     return f"sha256:{hasher.hexdigest()[:12]}"
 
 
-def load_held_out_cases(
+def load_eval_cases(
+    split: str = "all",
     *,
     scenarios_dir: Path = SCENARIOS_DIR,
     evaluations_dir: Path = EVALUATIONS_DIR,
 ) -> list[HeldOutEvalCase]:
-    """Load the 12 held-out cases with strict separation between inputs and reference outputs."""
+    """Load dev (18), held_out (12), or all (30) eval cases with input/reference isolation."""
+    if split not in {"all", "dev", "held_out"}:
+        raise ValueError(f"Unsupported split {split!r}; expected 'all', 'dev', or 'held_out'.")
+
     manifest = load_split_manifest(evaluations_dir)
-    held_out_ids = list(manifest.get("held_out") or [])
-    if not held_out_ids:
-        raise ValueError("split_manifest.json contains no held_out scenario IDs")
+    selected_pairs: list[tuple[str, str]] = []
+    if split in {"all", "dev"}:
+        dev_ids = list(manifest.get("dev") or [])
+        if not dev_ids:
+            raise ValueError("split_manifest.json contains no dev scenario IDs")
+        selected_pairs.extend((sid, "dev") for sid in dev_ids)
+    if split in {"all", "held_out"}:
+        held_out_ids = list(manifest.get("held_out") or [])
+        if not held_out_ids:
+            raise ValueError("split_manifest.json contains no held_out scenario IDs")
+        selected_pairs.extend((sid, "held_out") for sid in held_out_ids)
 
     cases: list[HeldOutEvalCase] = []
-    for scenario_id in held_out_ids:
+    for scenario_id, expected_split in selected_pairs:
         eval_path = evaluations_dir / f"{scenario_id}.json"
         ref = EvalCaseReference.model_validate_json(eval_path.read_text(encoding="utf-8"))
-        if ref.split != "held_out":
+        if ref.split != expected_split:
             raise ValueError(
-                f"Expected held_out split for {scenario_id}, got {ref.split!r}"
+                f"Expected {expected_split} split for {scenario_id}, got {ref.split!r}"
             )
         # Target inputs include ONLY scenario_id and symptom-only IncidentInput payload.
         env = load_scenario(scenario_id, scenarios_dir=scenarios_dir)
@@ -122,6 +134,19 @@ def load_held_out_cases(
             )
         )
     return cases
+
+
+def load_held_out_cases(
+    *,
+    scenarios_dir: Path = SCENARIOS_DIR,
+    evaluations_dir: Path = EVALUATIONS_DIR,
+) -> list[HeldOutEvalCase]:
+    """Load the 12 held-out cases with strict separation between inputs and reference outputs."""
+    return load_eval_cases(
+        "held_out",
+        scenarios_dir=scenarios_dir,
+        evaluations_dir=evaluations_dir,
+    )
 
 
 def sync_langsmith_dataset(

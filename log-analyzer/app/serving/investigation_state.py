@@ -231,6 +231,7 @@ def update_investigation_plan(
     has_db_record = False
     has_db_schema = False
     has_db_lock_check = False
+    has_db_logs = False
     has_code_excerpt = False
     has_code_listing = False
     has_alert_details = False
@@ -308,7 +309,10 @@ def update_investigation_plan(
         blob_lower = f"{rec.summary} {raw_c}".lower()
         if any(tok in blob_lower for tok in ("awaiting_reconciliation", "reconciliation", "order is locked", "55p03")):
             tx_clue = True
-        if any(tok in blob_lower for tok in ("55p03", "locked", "deadlock", "lock wait")):
+        if any(
+            tok in blob_lower
+            for tok in ("55p03", "locked", "deadlock", "lock wait", "operationalerror", "sqlstate", "could not obtain lock", "nowait", "lock timeout")
+        ):
             lock_clue = True
         if any(tok in blob_lower for tok in ("exception", "traceback", "httpstatuserror", "operationalerror", "declined", "reconciliation")):
             code_clue = True
@@ -317,7 +321,10 @@ def update_investigation_plan(
             has_trace_checked = True
             if tid:
                 checked_trace_ids.add(str(tid))
-        elif st in {"db_record", "db_log"}:
+        elif st == "db_record":
+            has_db_record = True
+        elif st == "db_log":
+            has_db_logs = True
             has_db_record = True
         elif st == "db_schema":
             has_db_schema = True
@@ -382,6 +389,8 @@ def update_investigation_plan(
             has_alert_details = True
         if t_name in {"get_lock_waits", "get_connection_stats", "get_slow_queries"}:
             has_db_lock_check = True
+        if t_name == "get_database_logs" and status in {"ok", "empty"}:
+            has_db_logs = True
         if t_name == "execute_readonly_sql" and status == "ok":
             has_db_record = True
         if t_name == "inspect_schema" and status == "ok":
@@ -467,12 +476,21 @@ def update_investigation_plan(
                 f"Downstream '{ds}' logs not correlated -> call search_logs(service='{ds}'{corr_hint})",
                 limit=4,
             )
-    if lock_clue and "get_lock_waits" in authorized_tool_names and not has_db_lock_check:
-        _append_unique(
-            unresolved,
-            "Current live DB lock/session state not checked -> optionally call get_lock_waits (query-time only)",
-            limit=4,
-        )
+    if lock_clue:
+        live_diag_tools = [t for t in ("get_lock_waits", "get_slow_queries", "get_connection_stats") if t in authorized_tool_names]
+        has_db_logs_tool = "get_database_logs" in authorized_tool_names
+        if live_diag_tools and not has_db_lock_check:
+            _append_unique(
+                unresolved,
+                f"Database lock/error signaled -> consider {'/'.join(live_diag_tools)} (query-time live view: useful for ongoing contention, inconclusive after recovery)",
+                limit=4,
+            )
+        if has_db_logs_tool and not has_db_logs:
+            _append_unique(
+                unresolved,
+                "Historical Postgres/API logs not checked -> call get_database_logs(log_source='postgres') to inspect incident-window DB errors",
+                limit=4,
+            )
 
     return {
         "symptoms": symptoms,

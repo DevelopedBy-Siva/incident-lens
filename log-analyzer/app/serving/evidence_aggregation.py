@@ -159,7 +159,13 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
         content_cap = 1600 if source_type in {"code", "change"} else 320
         if len(raw_content) > content_cap:
             if source_type in {"code", "change"}:
-                compact["content"] = raw_content[: content_cap - 18] + "\n...[truncated]"
+                footer_idx = raw_content.rfind("\n# Excerpt lines ")
+                if footer_idx != -1:
+                    footer = raw_content[footer_idx:]
+                    head_budget = max(240, content_cap - len(footer) - 18)
+                    compact["content"] = f"{raw_content[:head_budget].rstrip()}\n...[truncated]{footer}"[:content_cap]
+                else:
+                    compact["content"] = raw_content[: content_cap - 18] + "\n...[truncated]"
             else:
                 compact["content"] = f"{raw_content[:210]} ... {raw_content[-90:]}"
         else:
@@ -468,6 +474,8 @@ def aggregate_evidence_records(
             for key in ("series_sample_count", "series_first_value", "series_change", "series_direction"):
                 if meta0.get(key) is not None:
                     summary_obj[key] = meta0[key]
+            if first_rec.get("summary"):
+                summary_obj["sample_summary"] = str(first_rec.get("summary") or "")[:140]
 
         if environments:
             summary_obj["environments"] = environments[:3]
@@ -495,7 +503,28 @@ def aggregate_evidence_records(
         ))
 
     summaries.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
-    return [entry[4] for entry in summaries[:max_groups]]
+    if len(summaries) <= max_groups:
+        return [entry[4] for entry in summaries]
+
+    # Preserve cross-source diversity (metric, trace, code, db_*, alert, log) before filling remaining slots by priority.
+    selected: list[dict[str, Any]] = []
+    seen_group_indices: set[int] = set()
+    seen_source_types: set[str] = set()
+    for idx, entry in enumerate(summaries):
+        st = str(entry[4].get("source_type") or "").lower()
+        if st and st not in seen_source_types:
+            selected.append(entry[4])
+            seen_group_indices.add(idx)
+            seen_source_types.add(st)
+            if len(selected) >= max_groups:
+                return selected
+    for idx, entry in enumerate(summaries):
+        if idx in seen_group_indices:
+            continue
+        selected.append(entry[4])
+        if len(selected) >= max_groups:
+            break
+    return selected
 
 
 def select_diverse_records_for_llm(
@@ -593,11 +622,23 @@ def build_evidence_digest_for_llm(
         key=_signal_priority_score,
         reverse=True,
     )
-    valid_ids = [
-        str(rec.get("evidence_id") or "").strip()
-        for rec in sorted_records
-        if str(rec.get("evidence_id") or "").strip()
-    ]
+    group_rep_ids: list[str] = []
+    for g in groups:
+        for rep_id in g.get("representative_evidence_ids") or []:
+            if rep_id and rep_id not in group_rep_ids:
+                group_rep_ids.append(str(rep_id))
+    valid_ids = list(
+        dict.fromkeys(
+            [
+                *group_rep_ids,
+                *(
+                    str(rec.get("evidence_id") or "").strip()
+                    for rec in sorted_records
+                    if str(rec.get("evidence_id") or "").strip()
+                ),
+            ]
+        )
+    )
     digest: dict[str, Any] = {
         "total_collected": len(records),
         "services": sorted({str(_as_dict(rec).get("source") or "") for rec in records if _as_dict(rec).get("source")}),
@@ -607,5 +648,10 @@ def build_evidence_digest_for_llm(
         "valid_evidence_ids": valid_ids[:40],
     }
     while len(json.dumps(digest, separators=(",", ":"), default=str)) > max_chars and len(digest["groups"]) > 1:
-        digest["groups"] = digest["groups"][:-1]
+        # Prefer trimming duplicate log groups before dropping distinct non-log evidence (metric/trace/code/db).
+        drop_idx = next(
+            (i for i in range(len(digest["groups"]) - 1, -1, -1) if str(digest["groups"][i].get("source_type") or "").lower() == "log" and sum(1 for g in digest["groups"] if str(g.get("source_type") or "").lower() == "log") > 1),
+            len(digest["groups"]) - 1,
+        )
+        digest["groups"].pop(drop_idx)
     return digest

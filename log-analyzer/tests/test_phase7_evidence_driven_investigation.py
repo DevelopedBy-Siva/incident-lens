@@ -1509,3 +1509,932 @@ def test_github_directory_listing_and_single_call_schema_cache():
         tool_query_cache=cache_unfiltered,
     )
     assert hit2 is not None
+
+
+def test_unjustified_causal_claim_qualified_preserves_sqlstate_caps_confidence_and_aligns_status():
+    db_err_log = EvidenceRecord(
+        evidence_id="ev-55p03",
+        source_type="log",
+        source="checkout",
+        summary="inventory availability query failed",
+        content=json.dumps(
+            {
+                "level": "error",
+                "error_type": "OperationalError",
+                "error_code": "55P03",
+                "message": "OperationalError 55P03 lock not available on inventory query",
+            }
+        ),
+        metadata={"error_type": "OperationalError", "error_code": "55P03", "environment": "demo"},
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-7d-causal",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-7d-causal", source="checkout", environment="demo", priority="P1"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.LIKELY,
+            severity="high",
+            disposition="NEEDS_ONCALL",
+            confidence=0.75,
+            summary="Checkout failures were caused by OperationalError 55P03 during inventory checks.",
+            root_cause="OperationalError 55P03 lock timeout caused checkout failures.",
+            observed_facts=["[ev-55p03] OperationalError 55P03 observed on checkout inventory query."],
+            supporting_evidence_ids=["ev-55p03"],
+            recommended_remediation=["Inspect lock contention logs for OperationalError 55P03."],
+        ),
+        retrieved_evidence=[db_err_log],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=3, tool_calls=5),
+    )
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "unjustified_causal_claim_qualified" in report.guardrail_decision.tags
+    assert "confidence_aligned_with_diagnosis" in report.guardrail_decision.tags
+    assert report.confidence <= 0.65
+    assert "downstream dependency" not in report.summary.lower()
+    assert "downstream dependency" not in (report.root_cause or "").lower()
+    assert "OperationalError" in report.summary and "55P03" in report.summary
+    assert "OperationalError" in (report.root_cause or "") and "55P03" in (report.root_cause or "")
+    assert "underlying causal trigger remains unconfirmed" in report.summary.lower()
+
+
+def test_observed_facts_deduplicates_templated_logs_and_preserves_diverse_sources():
+    logs = [
+        EvidenceRecord(
+            evidence_id=f"ev-log-{i}",
+            source_type="log",
+            source="checkout",
+            summary=f"Order {i}1111111-1111-4111-8111-111111111111 checkout failed: inventory availability query failed",
+            content=json.dumps({"message": "inventory availability query failed", "order_id": f"{i}1111111-1111-4111-8111-111111111111"}),
+            metadata={"environment": "demo"},
+        )
+        for i in range(1, 5)
+    ]
+    metric_ev = EvidenceRecord(
+        evidence_id="ev-met-1",
+        source_type="metric",
+        source="checkout",
+        summary="error_rate: peak 0.142, latest 0",
+        content=json.dumps({"metric": "error_rate", "value": 0, "series_peak": 0.142}),
+        metadata={"metric_name": "error_rate", "value": 0, "series_peak": 0.142, "environment": "demo"},
+    )
+    trace_ev = EvidenceRecord(
+        evidence_id="ev-tr-1",
+        source_type="trace",
+        source="checkout",
+        summary="POST /checkout trace duration 5610ms",
+        content=json.dumps({"trace_id": "tr-xyz", "duration_ms": 5610}),
+        metadata={"trace_id": "tr-xyz", "environment": "demo"},
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-7d-dedup",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-7d-dedup", source="checkout", environment="demo"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+            severity="high",
+            disposition="NEEDS_ONCALL",
+            confidence=0.5,
+            summary="Checkout errors spiked and later recovered.",
+            observed_facts=[
+                "[ev-log-1] Order 11111111-1111-4111-8111-111111111111 checkout failed: inventory availability query failed",
+                "[ev-log-2] Order 21111111-1111-4111-8111-111111111111 checkout failed: inventory availability query failed",
+                "[ev-log-3] Order 31111111-1111-4111-8111-111111111111 checkout failed: inventory availability query failed",
+                "[ev-log-4] Order 41111111-1111-4111-8111-111111111111 checkout failed: inventory availability query failed",
+            ],
+            supporting_evidence_ids=["ev-log-1", "ev-log-2", "ev-log-3", "ev-log-4"],
+            recommended_remediation=["Inspect inventory lock timeouts."],
+        ),
+        retrieved_evidence=[*logs, metric_ev, trace_ev],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=3, tool_calls=4),
+    )
+    log_facts = [f for f in report.observed_facts if "inventory availability query failed" in f]
+    assert len(log_facts) == 1
+    assert any("ev-met-1" in f and "peak 0.142" in f for f in report.observed_facts)
+    assert any("ev-tr-1" in f for f in report.observed_facts)
+
+
+def test_metric_series_summary_surfaces_peak_and_latest_and_digest_keeps_non_log_diversity():
+    from app.serving.evidence_aggregation import build_evidence_digest_for_llm
+
+    records = normalize_grafana_response(
+        "get_metrics",
+        "query_prometheus",
+        {
+            "structured_content": [
+                {"metric": {}, "values": [[1797389100, "0.02"], [1797389310, "0.142"], [1797389910, "0"]]}
+            ],
+            "text_content": [],
+            "is_error": False,
+            "truncated": False,
+        },
+        datasource_uid="prometheus",
+        requested_service="checkout",
+        request_arguments={"metric": "error_rate"},
+    )
+    assert len(records) == 1
+    assert records[0].summary == "error_rate: peak 0.142, latest 0"
+
+    # Digest preserves non-log source diversity even when many distinct error log groups exist
+    many_logs = [
+        EvidenceRecord(
+            evidence_id=f"ev-err-{i}",
+            source_type="log",
+            source="checkout",
+            summary=f"Distinct error pattern {i}",
+            content=json.dumps({"level": "error", "event_name": f"evt_{i}", "message": f"pattern {i} failed"}),
+            metadata={"level": "error"},
+        )
+        for i in range(8)
+    ]
+    trace_rec = EvidenceRecord(
+        evidence_id="ev-trace-div",
+        source_type="trace",
+        source="checkout",
+        summary="slow span",
+        content=json.dumps({"trace_id": "tr-div-1", "duration_ms": 5100}),
+    )
+    schema_rec = EvidenceRecord(
+        evidence_id="ev-schema-div",
+        source_type="db_schema",
+        source="supabase_mcp",
+        summary="orders schema",
+        content=json.dumps({"observation_kind": "schema_metadata", "schema": "public", "table": "orders", "column_definitions": [{"name": "id", "type": "uuid"}]}),
+    )
+    digest = build_evidence_digest_for_llm([*many_logs, records[0], trace_rec, schema_rec], max_groups=4, max_chars=1800)
+    digest_types = {g["source_type"] for g in digest["groups"]}
+    assert "metric" in digest_types
+    assert "trace" in digest_types
+    assert "db_schema" in digest_types
+
+
+def test_github_directory_prefetch_eliminates_listing_turn_within_30k_token_cap(monkeypatch):
+    gh_row = ProjectIntegration(
+        id="int-gh-7d",
+        project_id="proj-7d",
+        integration_type="github_mcp",
+        enabled=True,
+        config_json={
+            "repository_owner": "acme",
+            "repository_name": "shop",
+            "server_url": "https://api.githubcopilot.com/mcp/x/repos/readonly",
+            "authorized_refs": ["main"],
+            "source_directories": ["app/checkout"],
+            "server_tool_names": ["get_file_contents", "list_commits"],
+            "authorized_mcp_tools": ["get_file_contents", "list_commits"],
+            "tools": [
+                {
+                    "name": "list_commits",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "owner": {"type": "string"},
+                            "repo": {"type": "string"},
+                            "sha": {"type": "string"},
+                            "page": {"type": "integer"},
+                            "perPage": {"type": "integer"},
+                        },
+                    },
+                },
+                {
+                    "name": "get_file_contents",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "owner": {"type": "string"},
+                            "repo": {"type": "string"},
+                            "path": {"type": "string"},
+                            "ref": {"type": "string"},
+                            "sha": {"type": "string"},
+                        },
+                    },
+                },
+            ],
+        },
+    )
+    auth_ctx = ToolAuthorizationContext.from_project_integrations(
+        project_id="proj-7d",
+        workflow="investigation",
+        integrations=[gh_row],
+        allowed_services=("checkout",),
+        strict_mcp_intersection=True,
+    )
+
+    gh_calls: list[str] = []
+
+    def fake_execute(_runtime, *, tool_name, capability_name, arguments, **_kw):
+        activity = {"result_status": "success", "remote_tool_name": tool_name, "transport": "MCP", "arguments": dict(arguments)}
+        if capability_name == "list_commits":
+            return {
+                "activity": activity,
+                "result": {"structured_content": [{"sha": "a" * 40, "commit": {"committer": {"date": "2026-12-16T00:00:00Z"}}}]},
+            }
+        if capability_name == "get_file_contents":
+            path = str(arguments.get("path") or "")
+            gh_calls.append(path)
+            if path == "app/checkout":
+                return {
+                    "activity": activity,
+                    "result": {
+                        "is_error": False,
+                        "structured_content": [
+                            {"type": "file", "name": "orders.py", "path": "app/checkout/orders.py", "sha": "b" * 40},
+                        ],
+                    },
+                }
+            if path == "app/checkout/orders.py":
+                return {
+                    "activity": activity,
+                    "result": {
+                        "is_error": False,
+                        "structured_content": {
+                            "type": "file",
+                            "path": "app/checkout/orders.py",
+                            "sha": "c" * 40,
+                            "content": "def reserve_inventory():\n    raise OperationalError('55P03')\n",
+                        },
+                    },
+                }
+        return {"activity": activity, "result": {"is_error": False, "structured_content": {}}}
+
+    investigation_tools._GITHUB_BRANCH_RESOLUTION_CACHE.clear()
+    monkeypatch.setattr(investigation_tools, "execute_authorized_integration_tool", fake_execute)
+
+    inc = IncidentInput(
+        incident_id="inc-7d-gh",
+        project_id="proj-7d",
+        source="checkout",
+        environment="demo",
+        signature="alert:checkout-errors",
+        count=1,
+        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
+        sample_lines=["OperationalError 55P03 in checkout"],
+    )
+
+    class _Provider:
+        scenario_id = "sc-7d-gh"
+        allowed_services = ("checkout",)
+
+        def is_source_unavailable(self, name):
+            return name != "logs"
+
+        def get_initial_incident(self):
+            return inc
+
+        def query_logs(self, **_kw):
+            rec = EvidenceRecord(
+                evidence_id="ev-log-55p03",
+                source_type="log",
+                source="checkout",
+                summary="OperationalError 55P03",
+                content=json.dumps({"error_type": "OperationalError", "error_code": "55P03", "message": "OperationalError 55P03"}),
+                metadata={"error_type": "OperationalError", "error_code": "55P03"},
+            )
+            return [rec], 1
+
+    # Because Turn 1 activates get_file_contents and prefetches app/checkout,
+    # Turn 2 sees listed_source_files in INVESTIGATION_STATE and reads orders.py directly!
+    seen_turn2_budget: list[str] = []
+    final_json = json.dumps({
+        "diagnosis_status": "likely",
+        "severity": "medium",
+        "disposition": "NEEDS_DEV",
+        "confidence": 0.65,
+        "summary": "Observed OperationalError (55P03) [ev-log-55p03]; app/checkout/orders.py path inspected.",
+        "root_cause": "Observed OperationalError (55P03) [ev-log-55p03]; underlying trigger remains unconfirmed.",
+        "observed_facts": ["[ev-log-55p03] OperationalError 55P03 occurred."],
+        "hypotheses": ["Check reserve_inventory lock behavior."],
+        "supporting_evidence_ids": ["ev-log-55p03"],
+        "recommended_remediation": ["Review reserve_inventory lock waits."],
+    })
+    scripted = [
+        AIMessage(content="", tool_calls=[{"id": "tc-logs", "name": "search_logs", "args": {"service": "checkout", "time_range": {"start": "2026-12-17T06:26:00Z", "end": "2026-12-17T06:33:00Z"}}}]),
+        AIMessage(content="", tool_calls=[{"id": "tc-code", "name": "get_file_contents", "args": {"path": "app/checkout/orders.py"}}]),
+        AIMessage(content=final_json),
+    ]
+    step = {"i": 0}
+
+    class _Model:
+        def bind_tools(self, _tools, **_kw):
+            return self
+
+        def invoke(self, msgs, **_kw):
+            i = step["i"]
+            step["i"] += 1
+            if i == 1:
+                seen_turn2_budget.extend(str(m.content) for m in msgs if isinstance(m, HumanMessage) and "BUDGET UPDATE:" in str(m.content))
+            return scripted[i]
+
+    report = run_agentic_investigation(
+        _Provider(),
+        investigation_id="inv-7d-prefetch",
+        settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-3.5-lightning-30b-a3b", api_key="test"),
+        chat_model=_Model(),
+        auth_context=auth_ctx,
+        mcp_runtime=object(),
+        mcp_integrations=[gh_row],
+        max_total_tokens=30000,
+    )
+
+    # Index 0: Turn-1 bounded directory prefetch; Index 1-2: Turn-2 regular-file parent check + file read
+    assert gh_calls == ["app/checkout", "app/checkout", "app/checkout/orders.py"]
+    assert seen_turn2_budget and "app/checkout/orders.py" in seen_turn2_budget[0]
+    assert report.metrics.model_calls == 3
+    assert report.metrics.total_tokens <= 30000
+
+
+def test_db_error_signals_expose_db_diagnostics_and_incident_window_logs():
+    inc = IncidentInput(
+        incident_id="inc-7d-db",
+        project_id="proj-1",
+        source="checkout",
+        environment="demo",
+        signature="alert:checkout-errors",
+        count=1,
+        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
+        sample_lines=["OperationalError 55P03"],
+    )
+    ev = EvidenceRecord(
+        evidence_id="ev-db-55p03",
+        source_type="log",
+        source="checkout",
+        summary="OperationalError 55P03 lock not available",
+        content=json.dumps({"error_type": "OperationalError", "error_code": "55P03", "message": "could not obtain lock (55P03)"}),
+        metadata={"error_type": "OperationalError", "error_code": "55P03"},
+    )
+    auth_db = {"search_logs", "get_lock_waits", "get_slow_queries", "get_connection_stats", "get_database_logs", "inspect_schema", "execute_readonly_sql"}
+    inferred, db_clues = _infer_relevant_capabilities_from_evidence(
+        [ev],
+        authorized_names=auth_db,
+        unavailable_names=set(),
+        current_active=["search_logs"],
+        incident=inc,
+    )
+    assert db_clues is True
+    for tool_name in ("get_lock_waits", "get_slow_queries", "get_connection_stats", "get_database_logs"):
+        assert tool_name in inferred
+
+    plan = update_investigation_plan(
+        incident=inc,
+        evidence=[ev],
+        tool_query_cache={},
+        authorized_tool_names=auth_db,
+        allowed_services=("checkout",),
+    )
+    joined_unresolved = " | ".join(plan["unresolved_questions"]).lower()
+    assert "query-time" in joined_unresolved
+    assert "get_lock_waits" in joined_unresolved
+    assert "get_database_logs" in joined_unresolved
+
+
+def test_github_excerpt_returns_line_metadata_symbol_map_and_end_line_navigation():
+    from app.serving.github_mcp_provider import (
+        MAX_GITHUB_CHARS,
+        build_github_remote_arguments,
+        normalize_github_response,
+    )
+
+    lines = ["# header comment" for _ in range(209)]
+    lines.append("@router.post('/submit')")
+    lines.append("def handle_submit(payload):")
+    lines.extend(["    pass" for _ in range(25)])
+    lines.append("def commit_step(order_id):")
+    lines.extend(["    return order_id" for _ in range(13)])
+    source_text = "\n".join(lines)  # 250 lines total
+    total_expected = len(source_text.splitlines())
+
+    cfg = {
+        "repository_owner": "acme",
+        "repository_name": "shop",
+        "authorized_refs": ["main"],
+        "source_directories": ["src/service"],
+    }
+    schema = {"properties": {"owner": {}, "repo": {}, "path": {}, "ref": {}}}
+    path = "src/service/handler.py"
+    uri = f"repo://acme/shop/refs/heads/main/contents/{path}"
+    resp = {"resource_content": [{"type": "resource", "resource": {"uri": uri, "mimeType": "text/plain", "text": source_text}}]}
+
+    # 1. Default initial read (start_line=1, no end_line): returns line metadata, remaining range & symbol map within 6000 chars
+    _, ctx1 = build_github_remote_arguments("get_file_contents", schema, {"path": path, "ref": "main"}, cfg)
+    ctx1["regular_file_confirmed"] = True
+    recs1, _ = normalize_github_response("get_file_contents", "get_file_contents", resp, config=cfg, context=ctx1)
+    assert len(recs1) == 1
+    r1 = recs1[0]
+    assert len(r1.content) <= MAX_GITHUB_CHARS
+    assert r1.metadata["line_start"] == 1
+    assert 1 < r1.metadata["line_end"] < total_expected
+    assert r1.metadata["total_lines"] == total_expected
+    assert r1.metadata["remaining_line_range"] == f"{r1.metadata['line_end'] + 1}-{total_expected}"
+    sym_joined = " | ".join(r1.metadata["symbol_line_map"])
+    assert "handle_submit" in sym_joined and "commit_step" in sym_joined
+    assert "# Symbols outside excerpt:" in r1.content
+
+    compact1 = compact_evidence_record_for_llm(r1)
+    assert len(compact1["content"]) <= 1600
+    assert "# Excerpt lines " in compact1["content"]
+    assert compact1["metadata"]["total_lines"] == total_expected
+
+    # 2. Explicit start_line + end_line jumps straight to target handler
+    _, ctx2 = build_github_remote_arguments(
+        "get_file_contents", schema, {"path": path, "ref": "main", "start_line": 210, "end_line": 250}, cfg
+    )
+    ctx2["regular_file_confirmed"] = True
+    recs2, _ = normalize_github_response("get_file_contents", "get_file_contents", resp, config=cfg, context=ctx2)
+    assert len(recs2) == 1
+    r2 = recs2[0]
+    assert r2.metadata["line_start"] == 210
+    assert r2.metadata["line_end"] == 250
+    assert "211: def handle_submit(payload):" in r2.content
+    assert "237: def commit_step(order_id):" in r2.content
+
+
+def test_unsupported_root_cause_removed_preserves_grounded_summary_and_escalation():
+    ev_log = EvidenceRecord(
+        evidence_id="ev-log-7e",
+        source_type="log",
+        source="checkout",
+        summary="checkout failed with OperationalError 55P03",
+        content=json.dumps({"error_type": "OperationalError", "error_code": "55P03", "message": "lock not available"}),
+        metadata={"error_type": "OperationalError", "error_code": "55P03"},
+    )
+    ev_metric = EvidenceRecord(
+        evidence_id="ev-metric-7e",
+        source_type="metric",
+        source="checkout",
+        summary="error_rate: peak 0.2053, latest 0.0485",
+        content="error_rate: peak 0.2053, latest 0.0485",
+        metadata={"metric": "error_rate", "series_peak": 0.2053, "value": 0.0485},
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-7e-unsupported-rc",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-7e-rc", source="checkout"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.LIKELY,
+            severity="high",
+            disposition="NEEDS_ONCALL",
+            confidence=0.80,
+            summary="Database connection pool exhaustion caused checkout failures.",
+            root_cause="Database connection pool exhaustion and missing database indexes.",
+            observed_facts=["[ev-log-7e] checkout: checkout failed with OperationalError 55P03"],
+            hypotheses=["Connection pool exhaustion or missing index caused slow queries."],
+            supporting_evidence_ids=["ev-log-7e", "ev-metric-7e"],
+            recommended_remediation=["Inspect database locks and retry behavior."],
+        ),
+        retrieved_evidence=[ev_log, ev_metric],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=4, tool_calls=5),
+    )
+    assert report.root_cause is None
+    assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert report.confidence == 0.50
+    assert report.severity == "high"
+    assert report.disposition == "NEEDS_ONCALL"
+    assert "unsupported_root_cause_removed" in report.guardrail_decision.tags
+    assert "does not establish the proposed cause" not in report.summary.lower()
+    assert "OperationalError" in report.summary and "55P03" in report.summary
+    assert "0.2053" in report.summary
+
+
+def test_deduplicate_report_items_collapses_inv060_prefixed_timestamped_lines_and_keeps_metrics():
+    from app.serving.report_validator import _deduplicate_report_items
+
+    raw_items = [
+        "[ev-gfm-d185ba2c55fb8dc5ba1b] checkout: checkout failed with OperationalError 55P03 at 06:29:12Z",
+        "[ev-gfm-b41d333ba53b0e9ca855] checkout: checkout failed with OperationalError 55P03 at 06:29:23Z",
+        "[ev-gfm-f6ee88ecbf64035dd385] checkout: checkout failed with OperationalError 55P03 at 06:29:33Z",
+        "[ev-gfm-885238459f593a579463] checkout: inventory availability query failed at 06:29:15Z",
+        "[ev-gfm-360a7007d66e98ba797f] checkout: inventory availability query failed at 06:29:28Z",
+        "[ev-gfm-bde03eb2a9db34180ac2] inventory availability query failed",
+        "[ev-gfm-5875988681c8d5785d53] checkout failed",
+        "[ev-gfm-metric-err] error_rate: peak 0.2053, latest 0.0485",
+        "[ev-gh-code-001] Source excerpt lines 195-235 def handle_submit",
+    ]
+    deduped = _deduplicate_report_items(raw_items, ignore_ids_and_ts=True)
+    assert len(deduped) == 4
+    joined = " | ".join(deduped)
+    assert "OperationalError 55P03" in joined
+    assert "inventory availability query failed" in joined
+    assert "error_rate: peak 0.2053, latest 0.0485" in joined
+    assert "handle_submit" in joined
+    assert deduped[0].endswith("06:29:12Z")
+    assert not any(line.endswith("checkout failed") for line in deduped)
+
+
+def test_investigation_call_timeout_respects_budget_and_env_override(monkeypatch):
+    from app.shared.llm import (
+        DEFAULT_INVESTIGATION_LLM_TIMEOUT_SECONDS,
+        compute_investigation_call_timeout,
+    )
+
+    monkeypatch.delenv("LLM_TIMEOUT_SECONDS", raising=False)
+    default_settings = LLMSettings(provider="nvidia", model="nvidia/nemotron-test", api_key="test-key")
+    # Default un-overridden timeout scales cleanly to 60s inside a 120s run budget
+    assert compute_investigation_call_timeout(default_settings, remaining_seconds=120.0) == DEFAULT_INVESTIGATION_LLM_TIMEOUT_SECONDS
+    # Clamped cleanly inside tight remaining wall-clock budget
+    assert compute_investigation_call_timeout(default_settings, remaining_seconds=22.0) == 20.5
+
+    # Explicit LLM_TIMEOUT_SECONDS env override takes precedence even if tighter than 60s
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "20")
+    assert compute_investigation_call_timeout(default_settings, remaining_seconds=120.0, finalize_without_tools=True) == 20.0
+    assert compute_investigation_call_timeout(default_settings, remaining_seconds=12.0) == 10.5
+
+
+def test_invoke_with_backoff_retries_once_on_transient_timeout_and_stops_when_exhausted(monkeypatch):
+    from time import perf_counter
+    import app.shared.llm as llm_mod
+    from app.shared.llm import invoke_with_backoff
+
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda _s: None)
+
+    # 1. Transient timeout with generous run budget retries once using rebuilt timeout
+    calls: list[float | None] = []
+    rebuilt_timeouts: list[float] = []
+
+    class _OnceTimeout:
+        def __init__(self, to: float | None = None):
+            self.to = to
+
+        def invoke(self, _msgs, config=None):
+            calls.append(self.to)
+            if len(calls) == 1:
+                raise TimeoutError("upstream read timed out")
+            return AIMessage(content="ok")
+
+    resp = invoke_with_backoff(
+        _OnceTimeout(60.0),
+        [],
+        config={},
+        timeout_seconds=120.0,
+        started_at_monotonic=perf_counter(),
+        rebuild_runnable=lambda next_to: (rebuilt_timeouts.append(next_to), _OnceTimeout(next_to))[1],
+    )
+    assert resp.content == "ok"
+    assert len(calls) == 2
+    assert len(rebuilt_timeouts) == 1 and rebuilt_timeouts[0] <= 120.0
+
+    # 2. Tight remaining budget (< 15s) fails immediately with zero retries
+    tight_calls = 0
+
+    class _AlwaysTimeout:
+        def invoke(self, _msgs, config=None):
+            nonlocal tight_calls
+            tight_calls += 1
+            raise TimeoutError("still timing out")
+
+    import pytest
+    with pytest.raises(TimeoutError):
+        invoke_with_backoff(
+            _AlwaysTimeout(),
+            [],
+            config={},
+            timeout_seconds=10.0,
+            started_at_monotonic=perf_counter(),
+        )
+    assert tight_calls == 1
+
+    # 3. Even with huge budget, a persistent timeout stops after 1 timeout retry (no runaway loop)
+    persistent_calls = 0
+
+    class _PersistentTimeout:
+        def invoke(self, _msgs, config=None):
+            nonlocal persistent_calls
+            persistent_calls += 1
+            raise TimeoutError("persistent timeout")
+
+    with pytest.raises(TimeoutError):
+        invoke_with_backoff(
+            _PersistentTimeout(),
+            [],
+            config={},
+            timeout_seconds=120.0,
+            started_at_monotonic=perf_counter(),
+        )
+    assert persistent_calls == 2
+
+
+def test_turn1_model_build_uses_single_layer_retries_and_60s_budget_cap(monkeypatch):
+    import app.serving.agentic_investigator as inv_mod
+    import app.shared.llm as llm_mod
+
+    monkeypatch.delenv("LLM_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda _s: None)
+    captured_kwargs: list[dict] = []
+
+    final_json = json.dumps({
+        "diagnosis_status": "inconclusive",
+        "severity": "medium",
+        "disposition": "NEEDS_DEV",
+        "confidence": 0.4,
+        "summary": "No diagnostic telemetry evidence was retrieved.",
+        "root_cause": None,
+        "observed_facts": [],
+        "hypotheses": [],
+        "supporting_evidence_ids": [],
+        "recommended_remediation": ["Check upstream telemetry."],
+    })
+
+    attempt = {"n": 0}
+
+    class _BoundDummy:
+        def invoke(self, _msgs, config=None):
+            attempt["n"] += 1
+            if attempt["n"] == 1:
+                raise TimeoutError("transient upstream read timeout")
+            return AIMessage(content=final_json)
+
+    class _DummyChat:
+        def bind_tools(self, _tools, **_kw):
+            return _BoundDummy()
+
+    def _fake_get_chat_model(_settings, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return _DummyChat()
+
+    monkeypatch.setattr(inv_mod, "get_chat_model", _fake_get_chat_model)
+
+    inc = IncidentInput(
+        incident_id="inc-7f-timeout-cap",
+        project_id="proj-7f",
+        source="checkout",
+        environment="demo",
+        signature="alert:checkout",
+        count=1,
+        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
+    )
+
+    class _Prov:
+        scenario_id = "sc-7f"
+        allowed_services = ("checkout",)
+        def is_source_unavailable(self, _): return True
+        def get_initial_incident(self): return inc
+
+    report = run_agentic_investigation(
+        _Prov(),
+        investigation_id="inv-7f-cap",
+        settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-test", api_key="test"),
+        timeout_seconds=120.0,
+    )
+    assert len(captured_kwargs) == 2
+    assert captured_kwargs[0]["max_retries"] == 0
+    assert 55.0 <= captured_kwargs[0]["timeout"] <= 60.0
+    assert captured_kwargs[1]["max_retries"] == 0
+    assert captured_kwargs[1]["timeout"] <= 60.0
+    assert report.execution_status == ExecutionStatus.COMPLETED
+
+
+def test_zero_evidence_timed_out_fallback_produces_consistent_summary_and_single_period(monkeypatch):
+    import app.shared.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda _s: None)
+    inc = IncidentInput(
+        incident_id="inc-061",
+        project_id="proj-061",
+        source="checkout",
+        environment="demo",
+        signature="alert:checkout",
+        count=1,
+        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
+    )
+
+    class _Prov:
+        scenario_id = "sc-061"
+        allowed_services = ("checkout",)
+        def is_source_unavailable(self, _): return True
+        def get_initial_incident(self): return inc
+
+    class _TimeoutModel:
+        def bind_tools(self, _tools, **_kw):
+            return self
+        def invoke(self, _msgs, **_kw):
+            raise TimeoutError("Request timed out.")
+
+    report = run_agentic_investigation(
+        _Prov(),
+        investigation_id="inv-061-repro",
+        settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-3.5-super", api_key="test"),
+        chat_model=_TimeoutModel(),
+        timeout_seconds=120.0,
+    )
+    assert report.execution_status == ExecutionStatus.TIMED_OUT
+    assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert report.root_cause is None
+    assert "before collecting diagnostic evidence" in report.summary
+    assert "Retrieved telemetry contains diagnostic signals" not in report.summary
+    assert "unsupported_summary_claim_corrected" not in report.guardrail_decision.tags
+    assert report.uncertainties
+    assert not any(".." in u and "..." not in u for u in report.uncertainties)
+
+
+def test_nvidia_json_only_calls_disable_thinking_and_raise_output_cap(monkeypatch):
+    import app.serving.agentic_investigator as ag_mod
+    import app.serving.single_call_investigator as sc_mod
+    from app.shared.llm import get_chat_model
+
+    nvidia_settings = LLMSettings(
+        provider="nvidia",
+        model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        max_tokens=1200,
+        api_key="test-key",
+    )
+
+    # Verify get_chat_model translates reasoning_budget=0 -> enable_thinking=False
+    real_chat = get_chat_model(nvidia_settings, max_tokens=2200, reasoning_budget=0)
+    assert getattr(real_chat, "extra_body", {}).get("chat_template_kwargs") == {"enable_thinking": False}
+    assert getattr(real_chat, "extra_body", {}).get("reasoning_budget") == 0
+
+    from app.data.scenarios import load_scenario
+
+    sc_env = load_scenario("ecom-inc-02")
+
+    valid_json = ModelInvestigationOutput(
+        diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+        severity="high",
+        disposition="NEEDS_ONCALL",
+        confidence=0.45,
+        summary="Telemetry unavailable; cannot isolate cause.",
+        root_cause=None,
+        uncertainties=["Telemetry unavailable."],
+        recommended_remediation=["Restore telemetry collection."],
+    ).model_dump_json()
+
+    # 1. single_call_llm: reasoning_budget=0 and max_tokens >= 2000
+    sc_captured: list[dict] = []
+
+    class _SingleDummy:
+        def invoke(self, _msgs, **_kw):
+            return AIMessage(content=valid_json, usage_metadata={"input_tokens": 50, "output_tokens": 40, "total_tokens": 90})
+
+    def _fake_sc_get_chat_model(_settings, **kwargs):
+        sc_captured.append(dict(kwargs))
+        return _SingleDummy()
+
+    monkeypatch.setattr(sc_mod, "get_chat_model", _fake_sc_get_chat_model)
+    sc_report = sc_mod.run_single_call_investigation(sc_env, settings=nvidia_settings)
+    assert sc_report.execution_status == ExecutionStatus.COMPLETED
+    assert len(sc_captured) == 1
+    assert sc_captured[0]["reasoning_budget"] == 0
+    assert sc_captured[0]["max_tokens"] >= 2000
+
+    # 2. agentic: tool-selection turn keeps thinking, finalization & repair use reasoning_budget=0 and max_tokens >= 2000
+    ag_captured: list[dict] = []
+    ag_messages: list[list] = []
+    call_idx = 0
+
+    class _BoundAg:
+        def invoke(self, msgs, **_kw):
+            nonlocal call_idx
+            call_idx += 1
+            ag_messages.append(list(msgs))
+            if call_idx in (1, 2):
+                return AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "id": f"tc-{call_idx}",
+                        "name": "search_logs",
+                        "args": {
+                            "service": "checkout-service",
+                            "query": f"nonexistent_token_{call_idx}",
+                            "time_range": {"start": "2026-11-16T10:50:00Z", "end": "2026-11-16T11:05:00Z"},
+                        },
+                    }],
+                    usage_metadata={"input_tokens": 100, "output_tokens": 30, "total_tokens": 130},
+                )
+            if call_idx == 3:
+                # Simulate missing required fields (ValidationError) on finalization -> triggers repair
+                return AIMessage(
+                    content='{"summary":"Incomplete JSON missing status"}',
+                    usage_metadata={"input_tokens": 120, "output_tokens": 20, "total_tokens": 140},
+                )
+            return AIMessage(
+                content=valid_json,
+                usage_metadata={"input_tokens": 150, "output_tokens": 45, "total_tokens": 195},
+            )
+
+    class _ChatAg:
+        def bind_tools(self, _tools, **_kw):
+            return _BoundAg()
+        def invoke(self, msgs, **kwargs):
+            return _BoundAg().invoke(msgs, **kwargs)
+
+    def _fake_ag_get_chat_model(_settings, **kwargs):
+        ag_captured.append(dict(kwargs))
+        return _ChatAg()
+
+    monkeypatch.setattr(ag_mod, "get_chat_model", _fake_ag_get_chat_model)
+    ag_report = run_agentic_investigation(
+        sc_env,
+        investigation_id="inv-nv-ag",
+        settings=nvidia_settings,
+        max_model_calls=5,
+        max_total_tokens=30_000,
+    )
+    assert ag_report.execution_status == ExecutionStatus.COMPLETED
+    assert len(ag_captured) == 4
+    assert "reasoning_budget" not in ag_captured[0]
+    assert "reasoning_budget" not in ag_captured[1]
+    assert ag_captured[2]["reasoning_budget"] == 0
+    assert ag_captured[2]["max_tokens"] >= 2000
+    assert ag_captured[3]["reasoning_budget"] == 0
+    assert ag_captured[3]["max_tokens"] >= 2000
+    # Finalization prompt explicitly reminds model of diagnosis_status and confidence
+    final_user_prompt = str(ag_messages[2][-1].content)
+    assert "diagnosis_status" in final_user_prompt and "confidence" in final_user_prompt
+
+
+def test_causal_qualification_preserves_grounded_details_and_downgrades_unconfirmed_without_error_label():
+    # 1. Grounded mechanism + concrete error class preserves mechanism/evidence nouns while hedging causal verb
+    pool_log = EvidenceRecord(
+        evidence_id="ev-pool-1",
+        source_type="log",
+        source="checkout-service",
+        summary="ConnectionAcquireTimeout on orders-primary",
+        content="ConnectionAcquireTimeout: pool=orders-primary timeout_ms=3000 active=50/50 queued=29",
+        metadata={"error_type": "ConnectionAcquireTimeout", "environment": "demo"},
+    )
+    rps_metric = EvidenceRecord(
+        evidence_id="ev-rps-1",
+        source_type="metric",
+        source="checkout-service",
+        summary="request_rate_rps: peak 310, latest 310",
+        content='{"metric": "request_rate_rps", "value": 310, "series_peak": 310}',
+        metadata={"metric_name": "request_rate_rps", "value": 310, "series_peak": 310, "environment": "demo"},
+    )
+    db_pool_metric = EvidenceRecord(
+        evidence_id="ev-dbp-1",
+        source_type="trace",
+        source="checkout-service",
+        summary="db.pool.acquire span 3000ms timeout",
+        content='{"span": "db.pool.acquire", "duration_ms": 3000, "db": "orders-primary"}',
+        metadata={"environment": "demo"},
+    )
+    grounded_report = validate_and_finalize_report(
+        investigation_id="inv-hedge-1",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-hedge-1", source="checkout-service", environment="demo"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.SUPPORTED,
+            severity="high",
+            disposition="NEEDS_ONCALL",
+            confidence=0.9,
+            summary="Elevated request demand saturated the checkout-service connection pool, causing ConnectionAcquireTimeout errors.",
+            root_cause="Increased request demand on checkout-service exhausted the database connection pool, causing ConnectionAcquireTimeout failures.",
+            observed_facts=["[ev-pool-1] ConnectionAcquireTimeout on orders-primary active=50/50.", "[ev-rps-1] request_rate_rps peaked at 310."],
+            supporting_evidence_ids=["ev-pool-1", "ev-rps-1", "ev-dbp-1"],
+            recommended_remediation=["Inspect connection pool sizing on checkout-service."],
+        ),
+        retrieved_evidence=[pool_log, rps_metric, db_pool_metric],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=2, tool_calls=3),
+    )
+    assert grounded_report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert grounded_report.confidence <= 0.65
+    assert "unjustified_causal_claim_qualified" in grounded_report.guardrail_decision.tags
+    assert "request demand" in (grounded_report.root_cause or "").lower()
+    assert "connection pool" in (grounded_report.root_cause or "").lower()
+    assert "connectionacquiretimeout" in (grounded_report.root_cause or "").lower()
+    assert "causing" not in (grounded_report.root_cause or "").lower()
+    assert "causing" not in grounded_report.summary.lower()
+
+    # 2. No error_label (generic diagnostic failure): unconfirmed relationship downgrades to inconclusive (root_cause=None, conf<=0.50)
+    generic_log = EvidenceRecord(
+        evidence_id="ev-gen-1",
+        source_type="log",
+        source="checkout-service",
+        summary="database operation failed",
+        content="POST /api/v1/checkout status=500 database operation failed",
+        metadata={"environment": "demo"},
+    )
+    unconfirmed_report = validate_and_finalize_report(
+        investigation_id="inv-hedge-2",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-hedge-2", source="checkout-service", environment="demo"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.LIKELY,
+            severity="high",
+            disposition="NEEDS_ONCALL",
+            confidence=0.75,
+            summary="Checkout failures were caused by database operation failure.",
+            root_cause="Checkout failures caused by database operation failure.",
+            observed_facts=["[ev-gen-1] database operation failed with status 500."],
+            supporting_evidence_ids=["ev-gen-1"],
+            recommended_remediation=["Inspect checkout-service logs."],
+        ),
+        retrieved_evidence=[generic_log],
+        unavailable_signals=["checkout-service traces"],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=2, tool_calls=3),
+    )
+    assert unconfirmed_report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert unconfirmed_report.root_cause is None
+    assert unconfirmed_report.confidence <= 0.50
+    assert "relationship to the reported impact is unconfirmed" in unconfirmed_report.summary.lower()
+    assert "unjustified_causal_claim_qualified" in unconfirmed_report.guardrail_decision.tags

@@ -215,7 +215,12 @@ class GitHubSearchCodeInput(BaseModel):
 class GitHubGetFileInput(BaseModel):
     path: str = Field(min_length=1, description="Repository-relative source path in an authorized directory.")
     ref: str | None = Field(default=None, description="Authorized branch or reference.")
-    start_line: int = Field(default=1, ge=1)
+    start_line: int = Field(default=1, ge=1, description="Optional 1-based starting line number.")
+    end_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional inclusive ending line number; excerpt remains bounded to 6000 chars and MAX_GITHUB_LINES.",
+    )
 
 
 class GitHubListCommitsInput(BaseModel):
@@ -1522,8 +1527,13 @@ def build_investigation_tools(
             args = {"query": query, "ref": ref, "limit": limit}
             return _run_tool(tool_name="search_code", validated_args=args, investigation_id=investigation_id, workflow_name=workflow_name, model_name=model_name, execute_fn=lambda: _execute_github("search_code", args), auth_context=auth_context, tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets, max_output_chars=max_output_chars)
 
-        def get_file_contents(path: str, ref: str | None = None, start_line: int = 1) -> dict[str, Any]:
-            args = {"path": path, "ref": ref, "start_line": start_line}
+        def get_file_contents(
+            path: str,
+            ref: str | None = None,
+            start_line: int = 1,
+            end_line: int | None = None,
+        ) -> dict[str, Any]:
+            args = {"path": path, "ref": ref, "start_line": start_line, "end_line": end_line}
             return _run_tool(tool_name="get_file_contents", validated_args=args, investigation_id=investigation_id, workflow_name=workflow_name, model_name=model_name, execute_fn=lambda: _execute_github("get_file_contents", args), auth_context=auth_context, tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets, max_output_chars=max_output_chars)
 
         def list_commits(ref: str | None = None, limit: int = 5) -> dict[str, Any]:
@@ -1536,7 +1546,7 @@ def build_investigation_tools(
 
         github_specs = [
             StructuredTool.from_function(func=search_code, name="search_code", description="Search code only within the authorized repository, refs, and source directories. Repository and path qualifiers are server constructed.", args_schema=GitHubSearchCodeInput),
-            StructuredTool.from_function(func=get_file_contents, name="get_file_contents", description="List an authorized source directory (returns filenames only; follow up on a specific file path to read source code) or read a bounded line-numbered excerpt from an authorized source file.", args_schema=GitHubGetFileInput),
+            StructuredTool.from_function(func=get_file_contents, name="get_file_contents", description="List an authorized source directory (returns filenames only; follow up on a specific file path to read source code) or read a bounded line-numbered excerpt from an authorized source file (use start_line/end_line to inspect specific handlers or lines when truncated).", args_schema=GitHubGetFileInput),
             StructuredTool.from_function(func=list_commits, name="list_commits", description="List bounded commit metadata for the authorized ref; commit messages are omitted and timestamps are not deployment timestamps.", args_schema=GitHubListCommitsInput),
         ]
         tools.extend(t for t in github_specs if select_github_remote_tool(t.name, gh_allowed))

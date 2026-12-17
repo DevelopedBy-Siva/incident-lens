@@ -493,7 +493,14 @@ def normalize_grafana_response(
             summary_value = f"Grafana {capability} result"
         if capability == "get_metrics" and latest_metric_value is not None:
             formatted_val = _format_metric_number(latest_metric_value)
-            summary_value = f"{metric_label or summary_value}: {formatted_val}"
+            if (
+                len(finite_metric_values) > 1
+                and round(max(finite_metric_values), 6) != round(float(latest_metric_value), 6)
+            ):
+                formatted_peak = _format_metric_number(max(finite_metric_values))
+                summary_value = f"{metric_label or summary_value}: peak {formatted_peak}, latest {formatted_val}"
+            else:
+                summary_value = f"{metric_label or summary_value}: {formatted_val}"
         elif capability == "get_metrics" and metric_points:
             summary_value = f"{metric_label or summary_value}: no finite datapoint"
         evidence_source_type = {

@@ -62,6 +62,7 @@ from app.shared.langsmith import (
 from app.shared.llm import (
     LLMSettings,
     bind_tools,
+    compute_investigation_call_timeout,
     configured_llm_settings,
     extract_token_usage,
     get_chat_model,
@@ -150,8 +151,8 @@ _COMPACT_TOOL_HINTS: dict[str, str] = {
     "get_file_contents": "bounded source excerpt",
     "list_commits": "authorized ref commit metadata",
 }
-FINAL_REPORT_RESERVED_OUTPUT_TOKENS = 1200
-REPAIR_RESERVED_TOKENS = 1200
+FINAL_REPORT_RESERVED_OUTPUT_TOKENS = 2200
+REPAIR_RESERVED_TOKENS = 2200
 MIN_STEP_OUTPUT_TOKENS = 256
 MIN_FINAL_OUTPUT_TOKENS = 192
 MAX_CONSECUTIVE_NO_PROGRESS_ROUNDS = 2
@@ -616,7 +617,10 @@ def _infer_relevant_capabilities_from_evidence(
         ):
             tx_clues = True
 
-        if any(tok in text for tok in ("locked", "55p03", "deadlock", "lock wait")):
+        if any(
+            tok in text
+            for tok in ("locked", "55p03", "deadlock", "lock wait", "operationalerror", "sqlstate", "could not obtain lock", "nowait", "lock timeout")
+        ):
             lock_clues = True
 
         if any(
@@ -647,17 +651,22 @@ def _infer_relevant_capabilities_from_evidence(
             newly_exposed.append("get_deployments")
 
     if code_clues:
-        for name in ("search_code", "get_file_contents"):
-            if name in authorized_names and name not in unavailable_names and name not in active_set:
-                newly_exposed.append(name)
+        if "get_file_contents" in authorized_names and "get_file_contents" not in unavailable_names:
+            if "get_file_contents" not in active_set:
+                newly_exposed.append("get_file_contents")
+        elif "search_code" in authorized_names and "search_code" not in unavailable_names:
+            if "search_code" not in active_set:
+                newly_exposed.append("search_code")
 
     db_targets: list[str] = []
     if tx_clues:
         db_targets.extend(("inspect_schema", "execute_readonly_sql"))
     if lock_clues:
-        db_targets.append("get_lock_waits")
+        for t_name in ("get_lock_waits", "get_slow_queries", "get_connection_stats", "get_database_logs"):
+            if t_name not in db_targets:
+                db_targets.append(t_name)
     if perf_clues:
-        for t_name in ("get_lock_waits", "get_connection_stats", "get_slow_queries", "inspect_schema"):
+        for t_name in ("get_lock_waits", "get_connection_stats", "get_slow_queries", "get_database_logs", "inspect_schema"):
             if t_name not in db_targets:
                 db_targets.append(t_name)
 
@@ -1240,6 +1249,27 @@ def _compact_messages_for_llm(
         msgs = [m for idx, m in enumerate(msgs) if idx not in drop_set]
 
     last_ai_idx = max((i for i, m in enumerate(msgs) if isinstance(m, AIMessage)), default=-1)
+    # On Turn 2+, trim static initial EXECUTION BUDGET / FINAL OUTPUT JSON SCHEMA boilerplate from [1] HumanMessage
+    # because BUDGET UPDATE supplies live limits and finalization re-attaches the schema.
+    if compact_prior_turns and budget_indices:
+        trimmed_init: list[Any] = []
+        for idx, m in enumerate(msgs):
+            if (
+                idx <= 2
+                and isinstance(m, HumanMessage)
+                and "INITIAL INCIDENT:" in str(getattr(m, "content", ""))
+                and "\n\nEXECUTION BUDGET:" in str(getattr(m, "content", ""))
+            ):
+                new_text = re.sub(
+                    r"\n\nEXECUTION BUDGET:.*\Z",
+                    "",
+                    str(m.content),
+                    flags=re.DOTALL,
+                )
+                trimmed_init.append(HumanMessage(content=new_text))
+            else:
+                trimmed_init.append(m)
+        msgs = trimmed_init
     # Eliminate Turn 2+ double-counting between older ToolMessages and INVESTIGATION_STATE.
     if compact_prior_turns and budget_indices and last_ai_idx >= 0:
         deduped: list[Any] = []
@@ -1428,13 +1458,12 @@ def _build_initial_messages(
             f"{SYSTEM_PROMPT}\n\n"
             f"{POLICY_TEXT}\n\n"
             "AGENTIC RULES:\n"
-            "- Use ONLY authorized tools for allowed_services; call activate_capabilities to bind catalog tools when a lead warrants them.\n"
-            "- Batch independent read-only tool calls in a single turn whenever possible (e.g., search_logs + get_metrics on Turn 1, or get_traces + inspect_schema() + get_file_contents together once leads appear), while keeping dependent steps ordered.\n"
-            "- Database & SQL rules: call inspect_schema() ONCE omitting table_filter to inspect all authorized tables in one call; EVERY non-aggregate execute_readonly_sql query MUST include an explicit LIMIT <= 50 (even with WHERE ... IN (...) or id = ...).\n"
-            "- search_logs: use incident-relative time_range; use severity=['warn','error'] for level filtering (omit severity with correlation_id/trace_id or empty retries); keep query literal (never regex).\n"
-            "- Follow highest-gain leads across sources: trace_id/timeouts -> get_traces; unresolved orders/tx/locks -> database tools (distinguish query-time state from incident-time); exceptions/errors -> get_file_contents (if you list a directory, ALWAYS follow up with get_file_contents on the relevant file path to read code); alert conditions -> get_alert_details or matching get_metrics (e.g. error_rate, p95).\n"
-            "- Empty authorized queries mean 0 matches, NOT unauthorized access. Never claim unqueried services were investigated. Prefer telemetry environment over stale metadata.\n"
-            "- Never repeat equivalent queries. Cite [evidence_id] in every observed_facts item. Reply ONLY with one ModelInvestigationOutput JSON when finished (never call tool 'json')."
+            "- Call only authorized tools for allowed_services; use activate_capabilities for extra catalog tools.\n"
+            "- Batch independent read-only tool calls in one turn (e.g., search_logs + get_metrics on Turn 1; get_traces + inspect_schema() + get_file_contents together once leads appear).\n"
+            "- DB/SQL: call inspect_schema() ONCE omitting table_filter to inspect all authorized tables together; EVERY non-aggregate execute_readonly_sql query MUST include LIMIT <= 50 (even with WHERE ... IN (...) or id = ...); on DB locks/errors consider get_lock_waits/get_slow_queries (query-time live view) and get_database_logs (incident window).\n"
+            "- search_logs: incident-relative time_range, literal query (never regex), severity=['warn','error'] initially (omit severity with IDs or empty retries).\n"
+            "- Source code: if listed_source_files or directory listing is shown, call get_file_contents(path='<file_path>') (pass start_line/end_line if a file excerpt truncates early). Empty authorized queries mean 0 matches, NOT unauthorized access.\n"
+            "- Never repeat equivalent queries. Cite [evidence_id] in every observed_facts item. Reply ONLY with one ModelInvestigationOutput JSON when done (never call tool 'json')."
         )
     )
     human_msg = HumanMessage(
@@ -1745,6 +1774,32 @@ def build_agentic_investigation_graph(
         active_tools = [available_by_name[name] for name in active_names if name in available_by_name]
         if not active_tools and available_tools:
             active_tools = list(available_tools)
+        # Trim redundant schema/code-search tool definitions once already satisfied so middle turns stay lean.
+        plan_now = state.get("investigation_plan") or {}
+        discovered_schemas_now = plan_now.get("discovered_schemas") or {}
+        sb_tables_cfg, _, _ = _extract_integration_hints(mcp_integrations)
+        t_cache = state.get("tool_query_cache") or {}
+        unfiltered_schema_done = any(
+            c.get("tool_name") == "inspect_schema"
+            and c.get("status") == ToolOutcomeStatus.OK.value
+            and not (c.get("norm_args") or {}).get("table_filter")
+            for c in t_cache.values()
+        )
+        all_sb_tables_discovered = bool(
+            sb_tables_cfg
+            and discovered_schemas_now
+            and all(
+                any(tbl.lower().split(".", 1)[-1] == wanted.lower().split(".", 1)[-1] for tbl in discovered_schemas_now)
+                for wanted in sb_tables_cfg
+            )
+        )
+        if len(active_tools) > 1 and (unfiltered_schema_done or all_sb_tables_discovered):
+            active_tools = [t for t in active_tools if t.name != "inspect_schema"]
+        if len(active_tools) > 1 and any(t.name == "get_file_contents" for t in active_tools) and (
+            plan_now.get("listed_source_files")
+            or any(str(getattr(r, "source_type", "")).lower() == "code" for r in state.get("retrieved_evidence", []))
+        ):
+            active_tools = [t for t in active_tools if t.name != "search_code"]
         active_set = {t.name for t in active_tools}
         remaining_catalog_tools = [t for t in available_tools if t.name not in active_set]
         bound_tools_for_step = (
@@ -1825,7 +1880,8 @@ def build_agentic_investigation_graph(
                     content=(
                         "FINALIZE NOW: Execution limits or no-progress threshold reached. "
                         "Do NOT call any tools. Reply ONLY with one compact valid ModelInvestigationOutput JSON object "
-                        "(concise summary<=2 sentences, <=5 observed_facts, <=3 hypotheses, <=3 recommended_remediation, short ticket_body) "
+                        "(required keys: diagnosis_status ('supported'|'likely'|'inconclusive'), severity, disposition, confidence (0.0-1.0), "
+                        "summary<=2 sentences, root_cause, observed_facts<=5, hypotheses<=3, uncertainties, supporting_evidence_ids, recommended_remediation<=3, ticket_title, short ticket_body) "
                         "citing retrieved evidence IDs and noting any unavailable telemetry."
                         f"{plan_block}{digest_block}"
                     )
@@ -1881,7 +1937,12 @@ def build_agentic_investigation_graph(
                 "pending_tool_calls": [],
             }
 
-        constrained_max_tokens = min(resolved_settings.max_tokens, available_output_tokens)
+        finalize_output_cap = (
+            max(resolved_settings.max_tokens, FINAL_REPORT_RESERVED_OUTPUT_TOKENS)
+            if finalize_without_tools
+            else resolved_settings.max_tokens
+        )
+        constrained_max_tokens = min(finalize_output_cap, available_output_tokens)
         call_messages = list(compacted_messages)
         if finalize_without_tools:
             last_content = str(getattr(call_messages[-1], "content", "") if call_messages else "")
@@ -1892,7 +1953,8 @@ def build_agentic_investigation_graph(
                     HumanMessage(
                         content=(
                             "FINALIZE NOW: Execution limits or no-progress threshold reached. "
-                            "Do NOT call any tools. Reply ONLY with one compact valid ModelInvestigationOutput JSON object."
+                            "Do NOT call any tools. Reply ONLY with one compact valid ModelInvestigationOutput JSON object "
+                            "with required keys diagnosis_status and confidence."
                         )
                     )
                 )
@@ -1905,7 +1967,7 @@ def build_agentic_investigation_graph(
                     else 0
                 )
                 constrained_max_tokens = min(
-                    resolved_settings.max_tokens,
+                    finalize_output_cap,
                     max(MIN_FINAL_OUTPUT_TOKENS, remaining_tokens - safe_est_input - repair_holdback),
                 )
 
@@ -1957,12 +2019,11 @@ def build_agentic_investigation_graph(
                     "pending_tool_calls": [],
                 }
             try:
-                call_timeout_cap = (
-                    max(resolved_settings.timeout_seconds, 45.0)
-                    if finalize_without_tools
-                    else resolved_settings.timeout_seconds
+                clamped_timeout = compute_investigation_call_timeout(
+                    resolved_settings,
+                    remaining_seconds=remaining_seconds,
+                    finalize_without_tools=finalize_without_tools,
                 )
-                clamped_timeout = max(0.1, min(call_timeout_cap, remaining_seconds))
                 model_kwargs: dict[str, Any] = {
                     "timeout": clamped_timeout,
                     "max_tokens": constrained_max_tokens,
@@ -1970,6 +2031,16 @@ def build_agentic_investigation_graph(
                 }
                 if finalize_without_tools and is_real_chat_model and resolved_settings.provider == "nvidia":
                     model_kwargs["reasoning_budget"] = 0
+
+                def _build_step_runnable(call_timeout: float) -> Any:
+                    step_kwargs = {**model_kwargs, "timeout": max(0.1, min(clamped_timeout, float(call_timeout)))}
+                    step_base = chat_model or get_chat_model(resolved_settings, **step_kwargs)
+                    return (
+                        step_base
+                        if (finalize_without_tools and is_real_chat_model)
+                        else bind_tools(step_base, bound_tools_for_step)
+                    )
+
                 base_model = chat_model or get_chat_model(
                     resolved_settings,
                     **model_kwargs,
@@ -1980,6 +2051,7 @@ def build_agentic_investigation_graph(
                     else bind_tools(base_model, bound_tools_for_step)
                 )
                 started_mono = float(state.get("started_at_monotonic") or model_started)
+                rebuild_cb = _build_step_runnable if chat_model is None else None
                 try:
                     response = invoke_with_backoff(
                         runnable_model,
@@ -1987,6 +2059,8 @@ def build_agentic_investigation_graph(
                         config=run_config,
                         timeout_seconds=timeout_seconds,
                         started_at_monotonic=started_mono,
+                        max_timeout_retries=1 if rebuild_cb is not None else 0,
+                        rebuild_runnable=rebuild_cb,
                     )
                 except Exception as invoke_exc:
                     err_lower = str(invoke_exc).lower()
@@ -2284,7 +2358,11 @@ def build_agentic_investigation_graph(
 
             if cur_calls < max_model_calls and remaining_seconds > 2.0 and rem_tok >= (MIN_FINAL_OUTPUT_TOKENS + 250):
                 try:
-                    clamped_timeout = max(0.1, min(resolved_settings.timeout_seconds, remaining_seconds))
+                    clamped_timeout = compute_investigation_call_timeout(
+                        resolved_settings,
+                        remaining_seconds=remaining_seconds,
+                        finalize_without_tools=True,
+                    )
                     retrieved_ev = list(state.get("retrieved_evidence", []))
                     digest_cap = 1100 if rem_tok < 1600 else 1500
                     digest = build_evidence_digest_for_llm(retrieved_ev, max_groups=8, max_chars=digest_cap)
@@ -2333,7 +2411,10 @@ def build_agentic_investigation_graph(
                     avail_repair_out = rem_tok - int(math.ceil(est_repair_in * (1.15 if max_total_tokens >= 12_000 else 1.0)))
                     if avail_repair_out < MIN_FINAL_OUTPUT_TOKENS:
                         raise ValueError("Insufficient remaining token budget for bounded repair")
-                    repair_max_tokens = min(resolved_settings.max_tokens, avail_repair_out)
+                    repair_max_tokens = min(
+                        max(resolved_settings.max_tokens, REPAIR_RESERVED_TOKENS),
+                        avail_repair_out,
+                    )
                     repair_kwargs: dict[str, Any] = {
                         "timeout": clamped_timeout,
                         "max_tokens": repair_max_tokens,
@@ -3232,9 +3313,61 @@ def build_agentic_investigation_graph(
                     }
                 )
 
-        all_evidence = [*state.get("retrieved_evidence", []), *new_evidence]
-        all_tool_history = [*state.get("tool_history", []), *new_tool_results]
         sb_tables, gh_dirs, _ = _extract_integration_hints(mcp_integrations)
+        # Bounded single-level authorized GitHub directory prefetch when code tools activate,
+        # eliminating a dedicated 6K-token directory-listing LLM turn while keeping full audit/SHA pinning.
+        all_evidence = [*state.get("retrieved_evidence", []), *new_evidence]
+        if (
+            not stop_reason
+            and gh_dirs
+            and "get_file_contents" in active_tool_names
+            and "get_file_contents" in tools_by_name
+            and "get_file_contents" in authorized_names
+            and attempted_count < max_tool_calls
+            and not any(c.get("tool_name") == "get_file_contents" for c in tool_query_cache.values())
+            and not any(str(getattr(r, "source_type", "")).lower() == "code" for r in all_evidence)
+        ):
+            prefetch_args = {"path": gh_dirs[0]}
+            prefetch_decision = authorize_tool_call(
+                tool_name="get_file_contents",
+                arguments=prefetch_args,
+                auth_context=auth_context,
+                workflow="investigation",
+            )
+            if prefetch_decision.allowed:
+                try:
+                    raw_pre = tools_by_name["get_file_contents"].invoke(prefetch_args)
+                    pre_res = ToolResult.model_validate(raw_pre)
+                    tool_latency_ms = round(tool_latency_ms + (pre_res.duration_ms or 0.0), 3)
+                    pre_sig = _canonical_tool_signature("get_file_contents", prefetch_args)
+                    executed_sigs[pre_sig] = pre_res.status.value
+                    out_pre = pre_res.output if isinstance(pre_res.output, dict) else {}
+                    tool_query_cache[pre_sig] = {
+                        "tool_name": "get_file_contents",
+                        "norm_args": _normalize_tool_args("get_file_contents", prefetch_args),
+                        "status": pre_res.status.value,
+                        "truncated": bool(out_pre.get("truncated", False)),
+                        "total_matches": out_pre.get("total_matches"),
+                        "matching_total": out_pre.get("matching_total", out_pre.get("total_matches")),
+                        "matches_retrieved": out_pre.get("matches_retrieved", out_pre.get("count", 0)),
+                        "result_limit": out_pre.get("result_limit"),
+                        "error": pre_res.error,
+                    }
+                    new_tool_results.append(pre_res)
+                    tool_event_pairs.append(
+                        ({"id": pre_res.call_id, "name": "get_file_contents", "args": prefetch_args}, pre_res)
+                    )
+                    if pre_res.success and isinstance(pre_res.output, dict):
+                        for rec_dict in pre_res.output.get("records", []):
+                            rec = EvidenceRecord.model_validate(rec_dict)
+                            if rec.evidence_id not in seen_evidence_ids:
+                                seen_evidence_ids.add(rec.evidence_id)
+                                new_evidence.append(rec)
+                        all_evidence = [*state.get("retrieved_evidence", []), *new_evidence]
+                except Exception as pre_exc:  # noqa: BLE001 - prefetch is best-effort
+                    _logger.debug("GitHub directory prefetch skipped: %s", pre_exc)
+
+        all_tool_history = [*state.get("tool_history", []), *new_tool_results]
         updated_plan = update_investigation_plan(
             incident=state["incident"],
             evidence=all_evidence,
@@ -3414,6 +3547,7 @@ def build_agentic_investigation_graph(
         if exec_status == ExecutionStatus.COMPLETED:
             exec_status = ExecutionStatus.INTERRUPTED
         reason = state.get("error_message") or state.get("stop_reason") or "Investigation did not complete"
+        reason_clean = str(reason).strip().rstrip(".")
 
         provisional_refs = [
             f"Provisional retrieved evidence [{rec.evidence_id}] ({rec.source_type}, {rec.source}): {rec.summary}"
@@ -3421,18 +3555,26 @@ def build_agentic_investigation_graph(
         ]
         provisional_ids = [rec.evidence_id for rec in retrieved[:8]]
         uncertainties = [
-            f"Investigation terminated early ({exec_status.value}): {reason}."
+            f"Investigation terminated early ({exec_status.value}): {reason_clean}."
         ]
+        if not retrieved:
+            fallback_summary = (
+                "Investigation timed out before collecting diagnostic evidence."
+                if exec_status == ExecutionStatus.TIMED_OUT
+                else f"Investigation terminated early ({exec_status.value}) before collecting diagnostic evidence."
+            )
+        else:
+            fallback_summary = (
+                f"{state['incident'].source}: investigation did not reach a completed diagnosis "
+                f"({exec_status.value}); deterministic baseline and collected evidence preserved."
+            )
         candidate = ModelInvestigationOutput(
             diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
             severity=baseline.severity,  # type: ignore[arg-type]
             disposition=baseline.disposition,  # type: ignore[arg-type]
             # Never present an unvalidated deterministic baseline confidence as a final diagnostic assessment.
             confidence=0.0,
-            summary=(
-                f"{state['incident'].source}: investigation did not reach a completed diagnosis "
-                f"({exec_status.value}); deterministic baseline and collected evidence preserved."
-            ),
+            summary=fallback_summary,
             root_cause=None,
             observed_facts=[],
             hypotheses=provisional_refs,

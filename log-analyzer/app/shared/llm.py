@@ -28,6 +28,9 @@ DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 NVIDIA_OPENAI_BASE_URL = "https://integrate.api.nvidia.com/v1"
 NVIDIA_MAX_OUTPUT_TOKENS = 16_384
 DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
+DEFAULT_INVESTIGATION_LLM_TIMEOUT_SECONDS = 60.0
+MIN_INVESTIGATION_CALL_TIMEOUT_SECONDS = 5.0
+MIN_TIMEOUT_RETRY_REMAINING_SECONDS = 15.0
 DEFAULT_LLM_TEMPERATURE = 0.0
 DEFAULT_LLM_MAX_TOKENS = 2200
 
@@ -140,6 +143,41 @@ class LLMSettings:
         object.__setattr__(self, "provider", provider)
         object.__setattr__(self, "model", model)
         object.__setattr__(self, "api_key", cleaned_key)
+
+
+def env_llm_timeout_seconds() -> float | None:
+    """Return explicit positive LLM_TIMEOUT_SECONDS environment override, if set."""
+    raw = os.getenv("LLM_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def compute_investigation_call_timeout(
+    settings: LLMSettings,
+    *,
+    remaining_seconds: float,
+    finalize_without_tools: bool = False,
+) -> float:
+    """Compute a budget-aware per-call timeout bounded by remaining wall-clock budget."""
+    env_override = env_llm_timeout_seconds()
+    if env_override is not None:
+        base_cap = env_override
+    elif abs(float(settings.timeout_seconds) - DEFAULT_LLM_TIMEOUT_SECONDS) > 1e-6:
+        base_cap = max(float(settings.timeout_seconds), 45.0) if finalize_without_tools else float(settings.timeout_seconds)
+    else:
+        base_cap = DEFAULT_INVESTIGATION_LLM_TIMEOUT_SECONDS
+
+    rem = max(0.1, float(remaining_seconds))
+    if rem > MIN_INVESTIGATION_CALL_TIMEOUT_SECONDS + 1.5:
+        available = max(MIN_INVESTIGATION_CALL_TIMEOUT_SECONDS, rem - 1.5)
+    else:
+        available = rem
+    return round(min(base_cap, available), 3)
 
 
 def configured_llm_settings() -> LLMSettings:
@@ -394,6 +432,19 @@ def extract_token_usage(raw_message: Any) -> dict[str, int]:
     }
 
 
+def _is_timeout_llm_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    name_lower = type(exc).__name__.lower()
+    err_lower = str(exc).lower()
+    return (
+        "timeout" in name_lower
+        or "timed out" in name_lower
+        or "timeout" in err_lower
+        or "timed out" in err_lower
+    )
+
+
 def _is_retryable_llm_error(exc: Exception) -> bool:
     err_lower = str(exc).lower()
     if any(
@@ -427,12 +478,35 @@ def invoke_with_backoff(
     timeout_seconds: float,
     started_at_monotonic: float,
     max_retries: int = 3,
+    max_timeout_retries: int = 1,
+    rebuild_runnable: Any | None = None,
 ) -> Any:
-    """Invoke a runnable with bounded retry, Retry-After support, and jittered backoff."""
+    """Invoke a runnable with bounded single-layer retries gated by remaining wall-clock budget."""
+    active_runnable = runnable
+    timeout_retries_used = 0
     for attempt in range(max_retries + 1):
         try:
-            return runnable.invoke(messages, config=config)
+            return active_runnable.invoke(messages, config=config)
         except Exception as exc:
+            remaining = timeout_seconds - (perf_counter() - started_at_monotonic)
+            if _is_timeout_llm_error(exc):
+                if (
+                    attempt >= max_retries
+                    or timeout_retries_used >= max_timeout_retries
+                    or remaining < MIN_TIMEOUT_RETRY_REMAINING_SECONDS
+                ):
+                    raise
+                timeout_retries_used += 1
+                wait_s = min(2.0, 0.75 + random.uniform(0.0, 0.5))
+                if remaining - wait_s < MIN_TIMEOUT_RETRY_REMAINING_SECONDS - 2.0:
+                    raise
+                time.sleep(wait_s)
+                if callable(rebuild_runnable):
+                    next_rem = timeout_seconds - (perf_counter() - started_at_monotonic)
+                    if next_rem <= 1.0:
+                        raise
+                    active_runnable = rebuild_runnable(max(1.0, next_rem - 1.5))
+                continue
             if attempt >= max_retries or not _is_retryable_llm_error(exc):
                 raise
             err_lower = str(exc).lower()
@@ -444,9 +518,12 @@ def invoke_with_backoff(
                 wait_s = float(match.group(1)) + 0.5
             else:
                 wait_s = min(12.0, (1.25 * (2**attempt)) + random.uniform(0.0, 0.5))
-            remaining = timeout_seconds - (perf_counter() - started_at_monotonic)
             if 0.0 < wait_s <= min(62.0, max(0.0, remaining - 5.0)):
                 time.sleep(wait_s)
+                if callable(rebuild_runnable):
+                    next_rem = timeout_seconds - (perf_counter() - started_at_monotonic)
+                    if next_rem > 1.0:
+                        active_runnable = rebuild_runnable(max(1.0, next_rem - 1.5))
                 continue
             raise
 

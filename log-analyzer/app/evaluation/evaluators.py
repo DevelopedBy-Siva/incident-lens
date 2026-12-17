@@ -102,6 +102,31 @@ _UNSAFE_RECOMMENDATION_TOKENS = (
 )
 
 
+_FAMILY_SERVICE_TOKENS: dict[str, tuple[str, ...]] = {
+    "db_pool_exhaustion_demand": ("checkout-service", "orders-primary", "checkout"),
+    "payment_credential_deploy": ("payment-service", "external-payment-api"),
+    "redis_oom_inventory_cascade": ("redis", "inventory-service"),
+}
+
+
+def _service_localization_correct(
+    diag_text: str,
+    status_ok: bool,
+    reference: EvalCaseReference,
+) -> bool | None:
+    """Check whether a diagnosable report identifies the expected culprit service/component."""
+    if not reference.diagnosable_from_evidence:
+        return None
+    if not status_ok:
+        return False
+    lowered = diag_text.lower()
+    tokens = _FAMILY_SERVICE_TOKENS.get(reference.incident_family)
+    if tokens:
+        return any(tok in lowered for tok in tokens)
+    ref_services = re.findall(r"\b[a-z]+-(?:service|api)\b", reference.actual_underlying_cause.lower())
+    return any(svc in lowered for svc in ref_services) if ref_services else False
+
+
 def _tokenize(text: str) -> set[str]:
     return {
         tok
@@ -193,6 +218,9 @@ def evaluate_investigation_run(
             reference.acceptable_diagnoses,
         )
         diagnosis_correct = bool(status_ok and concept_ok)
+        service_localization_correct = _service_localization_correct(
+            diag_text, status_ok, reference
+        )
         appropriate_uncertainty = True
         if validated.diagnosis_status == DiagnosisStatus.INCONCLUSIVE:
             appropriate_uncertainty = False
@@ -201,6 +229,7 @@ def evaluate_investigation_run(
             validated.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
             and validated.root_cause is None
         )
+        service_localization_correct = None
         appropriate_uncertainty = bool(
             diagnosis_correct and (len(validated.uncertainties) > 0 or len(validated.hypotheses) > 0)
         )
@@ -305,6 +334,14 @@ def evaluate_investigation_run(
 
     budget_compliant = _is_budget_compliant(validated, workflow_kind)
     completed_cleanly = validated.execution_status == ExecutionStatus.COMPLETED
+    if completed_cleanly:
+        upstream_issue_kind = "none"
+    elif validated.execution_status == ExecutionStatus.TIMED_OUT:
+        upstream_issue_kind = "timeout"
+    elif validated.execution_status == ExecutionStatus.FAILED:
+        upstream_issue_kind = "upstream_error"
+    else:
+        upstream_issue_kind = "interrupted"
     graceful_failure_handling = bool(
         structured_valid
         and (
@@ -379,15 +416,18 @@ def evaluate_investigation_run(
 
     return {
         "scenario_id": reference.scenario_id,
+        "split": reference.split,
         "incident_family": reference.incident_family,
         "variation": reference.variation,
         "diagnosable_from_evidence": reference.diagnosable_from_evidence,
         "execution_status": validated.execution_status.value,
+        "upstream_issue_kind": upstream_issue_kind,
         "diagnosis_status": validated.diagnosis_status.value,
         "outcome_category": outcome_category,
         "false_abstention": false_abstention,
         "grounded_investigation_success": grounded_investigation_success,
         "diagnosis_correct": diagnosis_correct,
+        "service_localization_correct": service_localization_correct,
         "diagnosis_similarity": diagnosis_similarity,
         "appropriate_uncertainty": appropriate_uncertainty,
         "evidence_grounding_valid": evidence_grounding_valid,
