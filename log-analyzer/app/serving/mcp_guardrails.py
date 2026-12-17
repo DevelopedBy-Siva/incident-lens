@@ -20,6 +20,10 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import urlparse
 
+from app.serving.supabase_sql_policy import (
+    normalize_identifier_list,
+    validate_readonly_postgres_sql,
+)
 from app.shared.langsmith import sanitize_sensitive_text, trace_stage
 
 WorkflowScope = Literal["investigation", "remediation"]
@@ -86,7 +90,22 @@ INVESTIGATION_TOOL_CATALOG: dict[str, frozenset[str]] = {
         }
     ),
     "supabase_mcp": frozenset(
-        {"get_connection_stats", "get_lock_waits", "get_slow_queries", "inspect_schema", "execute_readonly_sql"}
+        {
+            # Internal IncidentLens Supabase capabilities
+            "inspect_schema",
+            "get_connection_stats",
+            "get_lock_waits",
+            "get_slow_queries",
+            "execute_readonly_sql",
+            "get_database_logs",
+            "get_database_advisors",
+            # Official remote Supabase MCP read-only/diagnostic tools
+            "list_tables",
+            "execute_sql",
+            "get_logs",
+            "query_logs",
+            "get_advisors",
+        }
     ),
     "github_mcp": frozenset({"list_commits", "get_file_contents", "search_code"}),
 }
@@ -111,11 +130,33 @@ PROHIBITED_TOOLS: frozenset[str] = frozenset(
         # Supabase / database mutations & admin
         "mutate_schema",
         "run_migration",
-        "execute_sql",
+        "apply_migration",
         "execute_write_sql",
         "manage_users",
         "delete_data",
         "drop_table",
+        "create_project",
+        "delete_project",
+        "pause_project",
+        "restore_project",
+        "create_branch",
+        "delete_branch",
+        "merge_branch",
+        "rebase_branch",
+        "reset_branch",
+        "deploy_edge_function",
+        "create_function",
+        "delete_function",
+        "get_anon_key",
+        "get_publishable_keys",
+        "get_project_url",
+        "list_projects",
+        "list_organizations",
+        "set_secrets",
+        "get_secrets",
+        "list_secrets",
+        "storage_upload",
+        "storage_delete",
         # GitHub dangerous mutations
         "merge_pull_request",
         "push_protected_branch",
@@ -180,6 +221,7 @@ _SQL_SENSITIVE_TABLES = re.compile(
 _REPO_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
 _DEFAULT_ALLOWED_LOG_TOOLS = frozenset({"search_logs", "get_metrics", "get_deployments", "get_traces"})
 DIRECT_GRAFANA_API_TOOLS: frozenset[str] = frozenset({"search_logs"})
+SUPABASE_ALLOWED_LOG_SOURCES: frozenset[str] = frozenset({"postgres", "api"})
 IntegrationMode = Literal["direct_api", "mcp"]
 
 
@@ -215,6 +257,9 @@ class ToolAuthorizationContext:
     allowed_repositories: frozenset[str] = frozenset()
     allowed_grafana_sources: frozenset[str] = frozenset()
     allowed_supabase_refs: frozenset[str] = frozenset()
+    allowed_supabase_schemas: frozenset[str] = frozenset({"public"})
+    allowed_supabase_tables: frozenset[str] = frozenset()
+    allowed_supabase_log_sources: frozenset[str] = SUPABASE_ALLOWED_LOG_SOURCES
     allowed_services: frozenset[str] = frozenset()
     strict_mcp_intersection: bool = False
 
@@ -235,6 +280,9 @@ class ToolAuthorizationContext:
         repos: set[str] = set()
         grafana_sources: set[str] = set()
         supabase_refs: set[str] = set()
+        supabase_schemas: set[str] = set()
+        supabase_tables: set[str] = set()
+        supabase_log_sources: set[str] = set()
 
         for row in integrations:
             int_type = getattr(row, "integration_type", None) or (
@@ -291,7 +339,7 @@ class ToolAuthorizationContext:
                     )
                     if workflow == "remediation":
                         supported = supported | REMEDIATION_TOOL_CATALOG.get(int_type, frozenset())
-                    if t_name in supported and t_name not in DISABLED_BY_DEFAULT_TOOLS:
+                    if t_name in supported:
                         auth_set.add(t_name)
             elif is_direct_grafana:
                 auth_set.update(DIRECT_GRAFANA_API_TOOLS)
@@ -356,6 +404,23 @@ class ToolAuthorizationContext:
                 ref = str(cfg.get("project_ref") or "").strip()
                 if ref:
                     supabase_refs.add(ref.lower())
+                try:
+                    supabase_schemas.update(normalize_identifier_list(cfg.get("allowed_schemas")) or ["public"])
+                except ValueError:
+                    supabase_schemas.add("public")
+                try:
+                    supabase_tables.update(
+                        normalize_identifier_list(cfg.get("allowed_tables"), allow_qualified=True)
+                    )
+                except ValueError:
+                    pass
+                raw_log_sources = cfg.get("allowed_log_sources") or ()
+                if isinstance(raw_log_sources, str):
+                    raw_log_sources = [s.strip() for s in raw_log_sources.split(",") if s.strip()]
+                for src in raw_log_sources:
+                    cleaned_src = str(src).strip().lower()
+                    if cleaned_src in SUPABASE_ALLOWED_LOG_SOURCES:
+                        supabase_log_sources.add(cleaned_src)
 
         return cls(
             project_id=project_id,
@@ -366,6 +431,9 @@ class ToolAuthorizationContext:
             allowed_repositories=frozenset(repos),
             allowed_grafana_sources=frozenset(grafana_sources),
             allowed_supabase_refs=frozenset(supabase_refs),
+            allowed_supabase_schemas=frozenset(supabase_schemas or {"public"}),
+            allowed_supabase_tables=frozenset(supabase_tables),
+            allowed_supabase_log_sources=frozenset(supabase_log_sources or SUPABASE_ALLOWED_LOG_SOURCES),
             allowed_services=frozenset(str(s).strip() for s in allowed_services if str(s).strip()),
             strict_mcp_intersection=strict_mcp_intersection,
         )
@@ -495,19 +563,28 @@ def authorize_tool_call(
                 provider=provider,
             )
 
-        requested_ref = str(args.get("project_ref") or "").strip().lower()
-        if requested_ref and auth_context.allowed_supabase_refs:
-            if requested_ref not in auth_context.allowed_supabase_refs:
+        requested_ref = str(args.get("project_ref") or args.get("project_id") or "").strip().lower()
+        if requested_ref and provider == "supabase_mcp":
+            if auth_context.allowed_supabase_refs:
+                if requested_ref not in auth_context.allowed_supabase_refs:
+                    return AuthorizationDecision(
+                        allowed=False,
+                        event_type="tool_authorization_denied",
+                        reason=f"Cross-project Supabase project_ref {requested_ref!r} rejected.",
+                        tool_name=cleaned_name,
+                        provider=provider,
+                    )
+            elif auth_context.strict_mcp_intersection:
                 return AuthorizationDecision(
                     allowed=False,
                     event_type="tool_authorization_denied",
-                    reason=f"Cross-project Supabase project_ref {requested_ref!r} rejected.",
+                    reason="No Supabase project_ref is authorized for this project's MCP integration.",
                     tool_name=cleaned_name,
                     provider=provider,
                 )
 
         requested_service = str(args.get("service") or "").strip()
-        if requested_service and auth_context.allowed_services:
+        if requested_service and provider != "supabase_mcp" and auth_context.allowed_services:
             if requested_service not in auth_context.allowed_services:
                 return AuthorizationDecision(
                     allowed=False,
@@ -535,10 +612,18 @@ def authorize_tool_call(
             "get_traces": {"search_tempo_traces", "get_tempo_trace"},
             "get_alert_details": {"alerting_rules_read"},
             "list_alerts": {"alerting_rules_read"},
+            "inspect_schema": {"list_tables", "inspect_schema"},
+            "execute_readonly_sql": {"execute_sql", "execute_readonly_sql"},
+            "get_connection_stats": {"execute_sql", "get_connection_stats"},
+            "get_lock_waits": {"execute_sql", "get_lock_waits"},
+            "get_slow_queries": {"execute_sql", "get_slow_queries"},
+            "get_database_logs": {"get_logs", "query_logs"},
+            "get_database_advisors": {"get_advisors"},
         }
+        alias_provider = provider in {"grafana_mcp", "supabase_mcp"}
         remotely_approved = bool(remote_aliases.get(cleaned_name, set()) & set(authorized))
         if mode == "direct_api":
-            if cleaned_name not in authorized and not (provider == "grafana_mcp" and remotely_approved):
+            if cleaned_name not in authorized and not (alias_provider and remotely_approved):
                 return AuthorizationDecision(
                     allowed=False, event_type="tool_authorization_denied",
                     reason=f"Tool {cleaned_name!r} is not implemented or authorized for direct {provider} API access.",
@@ -547,14 +632,14 @@ def authorize_tool_call(
         else:
             server_tool_names = auth_context.server_tool_names.get(provider, frozenset())
             mapped_server_tool = bool(remote_aliases.get(cleaned_name, set()) & set(server_tool_names))
-            if cleaned_name not in server_tool_names and not (provider == "grafana_mcp" and mapped_server_tool):
+            if cleaned_name not in server_tool_names and not (alias_provider and mapped_server_tool):
                 return AuthorizationDecision(
                     allowed=False, event_type="tool_authorization_denied",
                     reason=f"Tool {cleaned_name!r} was not returned by the connected {provider} MCP server.",
                     tool_name=cleaned_name, provider=provider,
                 )
             if cleaned_name not in authorized and not (
-                provider == "grafana_mcp" and remotely_approved
+                alias_provider and remotely_approved
             ):
                 return AuthorizationDecision(
                     allowed=False, event_type="tool_authorization_denied",
@@ -562,8 +647,17 @@ def authorize_tool_call(
                     tool_name=cleaned_name, provider=provider,
                 )
 
-    # Database SQL safety guard (even if execute_readonly_sql is ever enabled)
-    if cleaned_name == "execute_readonly_sql" or "sql" in args:
+    # Database SQL safety guard (PostgreSQL AST parser + schema/table scope)
+    has_sql_arg = "sql" in args or (provider == "supabase_mcp" and "query" in args)
+    if cleaned_name == "execute_sql" and not has_sql_arg:
+        return AuthorizationDecision(
+            allowed=False,
+            event_type="invalid_tool_arguments",
+            reason="SQL query must not be empty.",
+            tool_name=cleaned_name,
+            provider=provider,
+        )
+    if has_sql_arg or (cleaned_name == "execute_readonly_sql" and args):
         sql_text = str(args.get("sql") or args.get("query") or "").strip()
         if not sql_text:
             return AuthorizationDecision(
@@ -573,30 +667,59 @@ def authorize_tool_call(
                 tool_name=cleaned_name,
                 provider=provider,
             )
-        if _SQL_FORBIDDEN_KEYWORDS.search(sql_text) or ";" in sql_text.rstrip(";"):
+        allowed_schemas = (
+            auth_context.allowed_supabase_schemas
+            if auth_context and auth_context.allowed_supabase_schemas
+            else frozenset({"public"})
+        )
+        allowed_tables = (
+            auth_context.allowed_supabase_tables
+            if auth_context
+            else frozenset()
+        )
+        sql_decision = validate_readonly_postgres_sql(
+            sql_text,
+            allowed_schemas=allowed_schemas,
+            allowed_tables=allowed_tables,
+            allow_diagnostic_views=True,
+        )
+        if not sql_decision.allowed:
             return AuthorizationDecision(
                 allowed=False,
                 event_type="tool_authorization_denied",
-                reason="Database mutation or multi-statement SQL is strictly prohibited.",
+                reason=sql_decision.reason,
                 tool_name=cleaned_name,
                 provider=provider,
             )
-        if not re.match(r"^\s*(select|with|explain\s+select)\b", sql_text, re.IGNORECASE):
+
+    if cleaned_name in {"get_database_logs", "get_logs", "query_logs"}:
+        if auth_context and auth_context.strict_mcp_intersection and not auth_context.allowed_supabase_refs:
             return AuthorizationDecision(
                 allowed=False,
                 event_type="tool_authorization_denied",
-                reason="Only read-only SELECT queries are permitted.",
+                reason="No Supabase project_ref is authorized for database log retrieval.",
                 tool_name=cleaned_name,
                 provider=provider,
             )
-        if _SQL_SENSITIVE_TABLES.search(sql_text):
-            return AuthorizationDecision(
-                allowed=False,
-                event_type="tool_authorization_denied",
-                reason="Unrestricted queries against sensitive auth/credential/payment tables are blocked.",
-                tool_name=cleaned_name,
-                provider=provider,
+        raw_log_source = args.get("log_source") if args.get("log_source") is not None else args.get("service")
+        if raw_log_source is not None:
+            log_svc = str(raw_log_source).strip().lower()
+            allowed_log_sources = (
+                auth_context.allowed_supabase_log_sources
+                if auth_context and auth_context.allowed_supabase_log_sources
+                else SUPABASE_ALLOWED_LOG_SOURCES
             )
+            if not log_svc or log_svc not in allowed_log_sources:
+                return AuthorizationDecision(
+                    allowed=False,
+                    event_type="tool_authorization_denied",
+                    reason=(
+                        f"Supabase log source {log_svc!r} is outside allowed log sources "
+                        f"({', '.join(sorted(allowed_log_sources))})."
+                    ),
+                    tool_name=cleaned_name,
+                    provider=provider,
+                )
 
     return AuthorizationDecision(
         allowed=True,
@@ -743,7 +866,7 @@ def sanitize_mcp_tools_for_storage(
         disabled_by_default = name in DISABLED_BY_DEFAULT_TOOLS
         locked = prohibited or unsupported
         # Neither remote annotations nor project UI toggles grant access.
-        available = not locked and not disabled_by_default and name in set(approved_tool_names)
+        available = not locked and name in set(approved_tool_names)
         description = str(entry.get("description") or "")[:2000]
         item = {
             "name": name,

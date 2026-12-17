@@ -17,6 +17,7 @@ import {
   formatDispositionLabel,
   formatDuration,
   formatStatusLabel,
+  resolveDiagnosisPresentation,
 } from "../../utils/investigationPresentation";
 
 function StepStatusIcon({ status }) {
@@ -41,8 +42,8 @@ function ActivityTimelineTab({ detail, evidenceIndex, safety: passedSafety, onSe
   const { timeline } = buildActivityTimeline(detail, evidenceIndex);
 
   const isFailedRun = ["failed", "timed_out", "interrupted"].includes(detail?.status);
-  const isSupported =
-    detail?.diagnosis_status === "supported" && Boolean(detail?.report?.root_cause);
+  const diagnosisDisplay = resolveDiagnosisPresentation(detail);
+  const isSupported = diagnosisDisplay.effectiveStatus === "supported";
   const modelCallsUsed = metrics.model_calls ?? 0;
   const toolCallsUsed =
     metrics.tool_calls != null

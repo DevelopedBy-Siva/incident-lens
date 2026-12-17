@@ -370,14 +370,16 @@ def normalize_grafana_response(
         seen.add(digest)
         metric_points = item.get("values") if isinstance(item.get("values"), list) else []
         latest_finite_metric_point = None
+        finite_metric_values: list[float] = []
         if capability == "get_metrics":
-            for point in reversed(metric_points):
+            for point in metric_points:
                 if not isinstance(point, (list, tuple)) or len(point) < 2:
                     continue
                 try:
-                    if math.isfinite(float(point[1])):
+                    num_val = float(point[1])
+                    if math.isfinite(num_val):
+                        finite_metric_values.append(num_val)
                         latest_finite_metric_point = point
-                        break
                 except (TypeError, ValueError):
                     continue
         stamp = find_value(item, {"timestamp", "time", "ts", "starttimeunixnano", "starttimems", "last_evaluation"})
@@ -415,6 +417,8 @@ def normalize_grafana_response(
                 except ValueError:
                     timestamp = None
         summary_value = find_value(item, {"message", "name", "metric", "operationname", "traceid", "trace_id", "uid", "title"})
+        if isinstance(summary_value, Mapping):
+            summary_value = summary_value.get("__name__") or summary_value.get("name") or None
         metric_label = (request_arguments or {}).get("metric") if capability == "get_metrics" else None
         latest_metric_value = latest_finite_metric_point[1] if latest_finite_metric_point else None
         if capability == "get_metrics" and summary_value in (None, {}, []):
@@ -429,6 +433,33 @@ def normalize_grafana_response(
             "search_logs": "log", "get_metrics": "metric", "get_traces": "trace",
             "get_alert_details": "alert",
         }.get(capability, capability)
+        raw_metric_obj = item.get("metric")
+        scalar_metric_from_item = None
+        if isinstance(raw_metric_obj, Mapping):
+            scalar_metric_from_item = raw_metric_obj.get("__name__") or raw_metric_obj.get("name")
+        elif isinstance(raw_metric_obj, str) and raw_metric_obj.strip():
+            scalar_metric_from_item = raw_metric_obj.strip()
+        resolved_metric_name = (
+            find_value(item, {"metricname", "__name__"})
+            or metric_label
+            or scalar_metric_from_item
+        )
+        if isinstance(resolved_metric_name, Mapping):
+            resolved_metric_name = resolved_metric_name.get("__name__") or resolved_metric_name.get("name")
+        if not isinstance(resolved_metric_name, str) or not resolved_metric_name.strip():
+            resolved_metric_name = None
+
+        resolved_unit = find_value(item, {"unit", "metricunit"})
+        if (
+            not resolved_unit
+            and capability == "get_metrics"
+            and (
+                (isinstance(metric_label, str) and re.fullmatch(r"(?:latency_)?p(?:50|90|95|99)", metric_label.strip(), re.IGNORECASE))
+                or (isinstance(resolved_metric_name, str) and resolved_metric_name.endswith("_seconds"))
+            )
+        ):
+            resolved_unit = "s"
+
         records.append(EvidenceRecord(
             evidence_id=f"ev-gfm-{digest}",
             source_type=evidence_source_type,
@@ -453,10 +484,13 @@ def normalize_grafana_response(
                 "request_id": find_value(item, {"requestid", "request_id"}),
                 "correlation_id": find_value(item, {"correlation_id", "correlationid"}),
                 "trace_id": find_value(item, {"traceid", "trace_id", "trace_id_hex"}),
-                "metric_name": find_value(item, {"metricname", "__name__"}) or metric_label or find_value(item, {"metric"}),
+                "metric_name": resolved_metric_name,
                 "value": latest_metric_value,
+                "series_peak": round(max(finite_metric_values), 4) if finite_metric_values else None,
+                "series_min": round(min(finite_metric_values), 4) if finite_metric_values else None,
+                "series_sample_count": len(finite_metric_values) if finite_metric_values else None,
                 "labels": find_value(item, {"labels", "stream"}),
-                "unit": find_value(item, {"unit", "metricunit"}),
+                "unit": resolved_unit,
                 "query": (request_arguments or {}).get("metric") or (request_arguments or {}).get("query"),
                 "observation_kind": "current_rule_state" if capability == "get_alert_details" else "telemetry_observation",
                 "alert_rule_uid": find_value(item, {"uid", "ruleuid", "rule_uid"}) if capability == "get_alert_details" else None,

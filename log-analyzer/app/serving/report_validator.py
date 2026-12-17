@@ -263,7 +263,7 @@ def _correct_false_negative_log_claim(
 
 
 _UNVERIFIED_PROD_RE = re.compile(
-    r"\b(?:in\s+(?:the\s+)?(?:prod|production)(?:\s+environment)?|(?:prod|production)(?:\s+(?:environment|traffic|load|volume|deployment|service|incident|context|latency|metrics|logs|data|behavior|behaviour))?)\b",
+    r"(?<![a-zA-Z0-9-])(?:in\s+(?:the\s+)?(?:production|prod)(?:\s+environment)?|(?:production|prod)(?:\s+(?:environment|traffic|load|volume|deployment|service|incident|context|latency|metrics|logs|data|behavior|behaviour))?)\b",
     re.IGNORECASE,
 )
 
@@ -279,12 +279,85 @@ def _replace_unverified_prod_phrases(text: str, observed_env: str | None) -> tup
             return f"in {target}"
         if raw.endswith(" environment"):
             return f"{target} environment"
-        suffix = raw.removeprefix("prod").removeprefix("production").strip()
+        # Strip 'production' before 'prod' so 'production' never degrades into 'uction'.
+        suffix = re.sub(r"^(?:production|prod)\b", "", raw).strip()
         if suffix:
             return f"observed{(' ' + suffix) if suffix != 'environment' else ''}"
         return target
 
     return _UNVERIFIED_PROD_RE.sub(_repl, text), True
+
+
+_AVG_AND_PERCENTILE_RE = re.compile(
+    r"\b(?:avg|average|mean)\b\s+((?:[^.!?\n,;]|(?<=\d)\.(?=\d)){0,40}?)\b(p(?:50|90|95|99))\b",
+    re.IGNORECASE,
+)
+_PERCENTILE_AND_AVG_RE = re.compile(
+    r"\b(p(?:50|90|95|99))\b\s+(?:avg|average|mean)\b",
+    re.IGNORECASE,
+)
+
+
+def _correct_avg_as_p95_claims(
+    text: str,
+    retrieved_evidence: Sequence[EvidenceRecord] = (),
+) -> tuple[str, bool]:
+    """Ensure sample averages of durations are never mislabeled as p95/percentile metrics."""
+    if not text:
+        return text, False
+    updated = text
+    changed = False
+    if _AVG_AND_PERCENTILE_RE.search(updated):
+        updated = _AVG_AND_PERCENTILE_RE.sub(
+            lambda m: f"sample avg {m.group(1).strip()} (not {m.group(2).lower()})",
+            updated,
+        )
+        changed = True
+    if _PERCENTILE_AND_AVG_RE.search(updated):
+        updated = _PERCENTILE_AND_AVG_RE.sub("sample avg", updated)
+        changed = True
+
+    # Also detect if a log sample duration average is cited as a p95 without metric support
+    if re.search(r"\bp(?:50|90|95|99)\b", updated, re.IGNORECASE) and retrieved_evidence:
+        import json as _json
+
+        log_durations: list[float] = []
+        metric_values_text: list[str] = []
+        for rec in retrieved_evidence:
+            if rec.source_type in {"metric", "metrics", "get_metrics"}:
+                metric_values_text.append(f"{rec.summary or ''} {rec.content or ''} {(rec.metadata or {}).get('value') or ''}")
+            elif rec.source_type in {"log", "logs", "search_logs"}:
+                raw_c = str(rec.content or "").strip()
+                if raw_c.startswith("{"):
+                    try:
+                        parsed_c = _json.loads(raw_c)
+                    except ValueError:
+                        parsed_c = None
+                    if isinstance(parsed_c, dict):
+                        for dk in ("elapsed_ms", "duration_ms", "latency_ms"):
+                            dv = parsed_c.get(dk)
+                            if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+                                log_durations.append(float(dv))
+        if log_durations:
+            sample_avg = round(sum(log_durations) / len(log_durations), 2)
+            avg_strs = {f"{sample_avg:.2f}", f"{sample_avg:.1f}", str(int(round(sample_avg)))}
+            metric_blob = " ".join(metric_values_text)
+            for avg_tok in avg_strs:
+                if avg_tok not in metric_blob and re.search(
+                    rf"(?:\bp(?:50|90|95|99)\b[^.!?\n]{{0,35}}\b{re.escape(avg_tok)}\b|\b{re.escape(avg_tok)}\b[^.!?\n]{{0,35}}\bp(?:50|90|95|99)\b)",
+                    updated,
+                    re.IGNORECASE,
+                ):
+                    updated = re.sub(
+                        r"\bp(50|90|95|99)\b",
+                        lambda m: f"sample duration (not p{m.group(1)})",
+                        updated,
+                        flags=re.IGNORECASE,
+                    )
+                    changed = True
+                    break
+
+    return updated, changed
 
 
 def _text_claims_service_investigated(text: str, service: str) -> bool:
@@ -683,6 +756,37 @@ def validate_and_finalize_report(
                 investigation_id=investigation_id,
             ))
 
+        avg_p95_changed = False
+        summary_text, s_p95_chg = _correct_avg_as_p95_claims(summary_text, retrieved_evidence)
+        avg_p95_changed = avg_p95_changed or s_p95_chg
+        if root_cause:
+            root_cause, r_p95_chg = _correct_avg_as_p95_claims(root_cause, retrieved_evidence)
+            avg_p95_changed = avg_p95_changed or r_p95_chg
+        ticket_body_text, t_p95_chg = _correct_avg_as_p95_claims(ticket_body_text, retrieved_evidence)
+        avg_p95_changed = avg_p95_changed or t_p95_chg
+        corrected_p95_groups: list[list[str]] = []
+        for group in (verified_facts, hypotheses):
+            c_grp: list[str] = []
+            for item in group:
+                c_item, item_chg = _correct_avg_as_p95_claims(item, retrieved_evidence)
+                c_grp.append(c_item)
+                avg_p95_changed = avg_p95_changed or item_chg
+            corrected_p95_groups.append(c_grp)
+        verified_facts, hypotheses = corrected_p95_groups
+        if avg_p95_changed:
+            guardrail_tags.append("metric_percentile_claim_corrected")
+            p95_note = "A sample average duration from retrieved logs was corrected so it is not presented as a p95 percentile measurement."
+            if p95_note not in uncertainties:
+                uncertainties.append(p95_note)
+            events.append(build_guardrail_event(
+                event_type="metric_percentile_claim_corrected",
+                outcome="enforced",
+                reason=p95_note,
+                project_id=resolved_project_id,
+                incident_id=incident.incident_id,
+                investigation_id=investigation_id,
+            ))
+
         if diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}:
             if not verified_ids:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
@@ -700,7 +804,7 @@ def validate_and_finalize_report(
                         investigation_id=investigation_id,
                     )
                 )
-            elif diagnosis_status == DiagnosisStatus.SUPPORTED and not root_cause:
+            elif not root_cause:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
                 guardrail_tags.append("downgraded_missing_root_cause")
                 msg = "Diagnosis downgraded to inconclusive because no root cause explanation was supplied."

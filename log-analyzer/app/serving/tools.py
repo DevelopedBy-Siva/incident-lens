@@ -34,6 +34,13 @@ from app.serving.grafana_mcp_provider import (
     normalize_grafana_response,
     select_remote_tool,
 )
+from app.serving.supabase_mcp_provider import (
+    MAX_DB_ROWS_PER_CALL,
+    SupabaseMCPMappingError,
+    build_supabase_remote_arguments,
+    normalize_supabase_response,
+    select_supabase_remote_tool,
+)
 from app.shared.incident_policy import POLICY_VERSION
 from app.shared.langsmith import sanitize_payload, sanitize_sensitive_text, trace_tool_call
 from app.shared.schemas import EvidenceRecord, ToolOutcomeStatus, ToolResult
@@ -48,33 +55,39 @@ MAX_QUERY_LENGTH = 200
 _METRIC_NAME_PATTERN = re.compile(r"^(?:[a-zA-Z0-9_.-]{1,80}|(?:latency_)?p(?:50|90|95|99))$", re.IGNORECASE)
 
 
-class TimeRange(BaseModel):
-    """Inclusive UTC time window for bounded evidence queries."""
+def _coerce_null_str(value: Any) -> Any:
+    if isinstance(value, str) and value.strip().lower() in {"none", "null"}:
+        return None
+    return value
 
-    start: datetime = Field(description="ISO-8601 UTC start timestamp (inclusive).")
-    end: datetime = Field(description="ISO-8601 UTC end timestamp (inclusive).")
+
+class TimeRange(BaseModel):
+    """Inclusive UTC time window."""
+
+    start: datetime = Field(description="ISO-8601 UTC start.")
+    end: datetime = Field(description="ISO-8601 UTC end.")
 
 
 class SearchLogsInput(BaseModel):
     """Arguments for search_logs."""
 
-    service: str = Field(description="In-scope service name to query logs for.")
-    time_range: TimeRange = Field(description="Bounded query time window.")
+    service: str = Field(description="In-scope service name.")
+    time_range: TimeRange = Field(description="Bounded query window.")
     query: str | None = Field(
         default=None,
-        description="Optional literal, case-sensitive substring to find in log messages; never a regex. Omit it for severity-only or ID-only searches.",
+        description="Optional literal substring (never regex); omit for level-only or ID-only searches.",
     )
     severity: str | list[str] | None = Field(
         default=None,
-        description="Optional one or more log levels to filter as structured JSON (debug, info, warn/warning, error, critical). Use this for levels; do not put WARN/ERROR in query. Null or omitted means no severity filter.",
+        description="Optional log levels (debug, info, warn, error, critical). Omit when searching by correlation_id/trace_id.",
     )
     correlation_id: str | None = Field(
         default=None,
-        description="Optional literal correlation ID. Use with the affected or authorized downstream service to find related logs.",
+        description="Optional literal correlation ID to follow events across services.",
     )
     trace_id: str | None = Field(
         default=None,
-        description="Optional literal trace ID. Use with the affected or authorized downstream service to find related logs.",
+        description="Optional literal trace ID to follow events across services.",
     )
 
     @field_validator("severity", mode="before")
@@ -84,35 +97,100 @@ class SearchLogsInput(BaseModel):
             return None
         return list(normalize_log_severity_filter(value))
 
+    @field_validator("correlation_id", "trace_id", mode="before")
+    @classmethod
+    def _clean_optional_ids(cls, value: Any) -> Any:
+        return _coerce_null_str(value)
+
 
 class GetMetricsInput(BaseModel):
     """Arguments for get_metrics."""
 
-    service: str = Field(description="In-scope service name to query metrics for.")
-    metric: str = Field(description="Metric name or latency percentile: p50, p90, p95, p99 (for example p95 for checkout/payment histogram latency).")
-    time_range: TimeRange = Field(description="Bounded query time window.")
+    service: str = Field(description="In-scope service name.")
+    metric: str = Field(description="Metric name or percentile (p50, p90, p95, p99).")
+    time_range: TimeRange = Field(description="Bounded query window.")
 
 
 class GetDeploymentsInput(BaseModel):
     """Arguments for get_deployments."""
 
-    service: str = Field(description="In-scope service name to query deployment history for.")
-    time_range: TimeRange = Field(description="Bounded query time window (up to 7 days).")
+    service: str = Field(description="In-scope service name.")
+    time_range: TimeRange = Field(description="Bounded window (up to 7 days).")
 
 
 class GetTracesInput(BaseModel):
     """Arguments for get_traces."""
 
-    service: str = Field(description="In-scope service name to query distributed traces for.")
-    time_range: TimeRange = Field(description="Bounded query time window.")
-    trace_id: str | None = Field(default=None, description="Optional trace ID to retrieve directly when the Grafana MCP server advertises trace-by-ID retrieval.")
+    service: str = Field(description="In-scope service name.")
+    time_range: TimeRange = Field(description="Bounded query window.")
+    trace_id: str | None = Field(default=None, description="Optional hex trace ID to inspect directly.")
+
+    @field_validator("trace_id", mode="before")
+    @classmethod
+    def _clean_trace_id(cls, value: Any) -> Any:
+        return _coerce_null_str(value)
 
 
 class GetAlertDetailsInput(BaseModel):
-    """Arguments for project and service scoped alert rule reads."""
+    """Arguments for get_alert_details."""
 
-    service: str = Field(description="Authorized service whose alert rule state is being inspected.")
-    rule_id: str | None = Field(default=None, description="Optional Grafana alert rule UID. Omit to list rules in the configured scoped folder.")
+    service: str = Field(description="Authorized service name.")
+    rule_id: str | None = Field(default=None, description="Optional Grafana alert rule UID.")
+
+    @field_validator("rule_id", mode="before")
+    @classmethod
+    def _clean_rule_id(cls, value: Any) -> Any:
+        return _coerce_null_str(value)
+
+
+class InspectSchemaInput(BaseModel):
+    """Arguments for inspect_schema."""
+
+    schemas: list[str] | None = Field(default=None, description="Optional authorized schemas subset.")
+    table_filter: str | None = Field(default=None, description="Optional table name substring filter.")
+
+    @field_validator("table_filter", mode="before")
+    @classmethod
+    def _clean_table_filter(cls, value: Any) -> Any:
+        return _coerce_null_str(value)
+
+
+class GetConnectionStatsInput(BaseModel):
+    """Arguments for get_connection_stats."""
+
+    purpose: str | None = Field(default=None, description="Brief diagnostic reason.")
+
+
+class GetLockWaitsInput(BaseModel):
+    """Arguments for get_lock_waits."""
+
+    purpose: str | None = Field(default=None, description="Brief diagnostic reason.")
+
+
+class GetSlowQueriesInput(BaseModel):
+    """Arguments for get_slow_queries."""
+
+    min_duration_ms: int = Field(default=500, ge=0, le=300_000, description="Minimum active query duration in ms.")
+
+
+class ExecuteReadonlySQLInput(BaseModel):
+    """Arguments for execute_readonly_sql."""
+
+    sql: str = Field(description="Single read-only PostgreSQL SELECT with LIMIT <= 50 against authorized tables.")
+    purpose: str | None = Field(default=None, description="Brief diagnostic purpose.")
+
+
+class GetDatabaseLogsInput(BaseModel):
+    """Arguments for get_database_logs."""
+
+    log_source: str = Field(default="postgres", description="Authorized log source ('postgres' or 'api').")
+    lookback_minutes: int = Field(default=60, ge=1, le=1440, description="Lookback minutes (1..1440).")
+
+
+class GetDatabaseAdvisorsInput(BaseModel):
+    """Arguments for get_database_advisors."""
+
+    advisor_type: str = Field(default="performance", description="'performance' or 'security'.")
 
 
 def _utc(dt: datetime) -> datetime:
@@ -853,43 +931,33 @@ def build_investigation_tools(
             func=search_logs,
             name="search_logs",
             description=(
-                "Search logs for one in-scope service in the bounded time window. Use severity=[\"warn\", \"error\"] "
-                "for structured log levels; severity accepts one or more of debug, info, warn/warning, error, critical. "
-                "Use query only for literal message text (never a regex), and use correlation_id or trace_id as literal "
-                "identifiers to follow events across authorized services. Omit query when searching by level or ID alone."
+                "Search logs for one in-scope service. Use severity=['warn','error'] for levels, "
+                "query only for literal text (never regex), or correlation_id/trace_id (omit severity) to trace across services."
             ),
             args_schema=SearchLogsInput,
         ),
         StructuredTool.from_function(
             func=get_metrics,
             name="get_metrics",
-            description=(
-                "Retrieve time-series metrics for an in-scope service and bounded time range. For latency symptoms, "
-                "request p95 (or p50/p90/p99) to compute a histogram percentile; use a concrete metric name for other signals. "
-                "Compare checkout and authorized downstream service metrics when the logs or alert suggest a cross-service issue."
-            ),
+            description="Query service metrics or latency percentiles (p50, p90, p95, p99) over a bounded window.",
             args_schema=GetMetricsInput,
         ),
         StructuredTool.from_function(
             func=get_deployments,
             name="get_deployments",
-            description="Retrieve deployment history records for an in-scope service within a bounded time range.",
+            description="Retrieve deployment history for an in-scope service.",
             args_schema=GetDeploymentsInput,
         ),
         StructuredTool.from_function(
             func=get_traces,
             name="get_traces",
-            description=(
-                "Find distributed traces and inspect span timings for an in-scope service. Follow a trace_id from a relevant "
-                "log when available, or search the incident time window when no trace ID is known; use errors and slow spans "
-                "to test whether the latency is local or in an authorized dependency."
-            ),
+            description="Inspect distributed traces and span timings for an in-scope service (optionally by trace_id).",
             args_schema=GetTracesInput,
         ),
         StructuredTool.from_function(
             func=get_alert_details,
             name="get_alert_details",
-            description="Read the current Grafana alert rule and state for an authorized service. This reports current rule metadata; it is not a historical alert observation.",
+            description="Read current Grafana alert rule state for an authorized service (not historical alert observations).",
             args_schema=GetAlertDetailsInput,
         ),
     ]
@@ -902,4 +970,291 @@ def build_investigation_tools(
             if select_remote_tool(capability, discovered & approved)
         }
         tools = [tool for tool in tools if tool.name in supported_capabilities]
+
+    supabase_mcp = next(
+        (
+            row for row in mcp_integrations
+            if getattr(row, "integration_type", None) == "supabase_mcp"
+            and bool(getattr(row, "enabled", False))
+            and str((getattr(row, "config_json", None) or {}).get("endpoint") or "").strip()
+        ),
+        None,
+    )
+    if supabase_mcp is not None and mcp_runtime is not None:
+        sb_config = dict(getattr(supabase_mcp, "config_json", None) or {})
+        sb_discovered = {str(name) for name in sb_config.get("server_tool_names") or []}
+        sb_approved = {str(name) for name in sb_config.get("authorized_mcp_tools") or []}
+        sb_allowed = sb_discovered & sb_approved
+        sb_project_ref = str(sb_config.get("project_ref") or "").strip().lower()
+
+        def _execute_supabase_mcp(capability: str, arguments: dict[str, Any]) -> ToolResult:
+            remote_name = select_supabase_remote_tool(capability, sb_allowed)
+            if not remote_name:
+                return ToolResult(
+                    call_id="pending",
+                    tool_name=capability,
+                    success=False,
+                    status=ToolOutcomeStatus.UNAVAILABLE,
+                    output=None,
+                    evidence_ids=[],
+                    message=f"No discovered and approved Supabase MCP tool supports {capability}.",
+                    error="Supabase MCP capability unavailable or not approved",
+                )
+            tool_manifest = next(
+                (item for item in sb_config.get("tools") or [] if isinstance(item, dict) and item.get("name") == remote_name),
+                {},
+            )
+            try:
+                remote_args, meta_ctx = build_supabase_remote_arguments(
+                    capability,
+                    remote_name,
+                    tool_manifest.get("inputSchema") or tool_manifest.get("input_schema") or {},
+                    arguments,
+                    sb_config,
+                )
+            except SupabaseMCPMappingError as exc:
+                return ToolResult(
+                    call_id="pending",
+                    tool_name=capability,
+                    success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY,
+                    output=None,
+                    evidence_ids=[],
+                    message=str(exc),
+                    error=str(exc),
+                )
+            auth_args: dict[str, Any] = {}
+            if sb_project_ref:
+                auth_args["project_ref"] = sb_project_ref
+            if capability == "execute_readonly_sql" and arguments.get("sql") is not None:
+                auth_args["sql"] = arguments.get("sql")
+            if capability == "get_database_logs":
+                log_src = arguments.get("log_source") if arguments.get("log_source") is not None else arguments.get("service")
+                if log_src is not None:
+                    auth_args["log_source"] = log_src
+
+            response = execute_authorized_integration_tool(
+                mcp_runtime,
+                integration=supabase_mcp,
+                project_id=str(getattr(auth_context, "project_id", "") or ""),
+                investigation_id=investigation_id,
+                tool_name=remote_name,
+                capability_name=capability,
+                arguments=remote_args,
+                authorization_arguments=auth_args,
+                auth_context=auth_context,
+                timeout=tool_timeout_seconds,
+                extra_secrets=tuple(extra_secrets),
+            )
+            activity = response["activity"]
+            raw = response.get("result")
+            status = activity.get("result_status")
+            if status in {"unauthorized_request", "invalid_arguments"}:
+                return ToolResult(
+                    call_id="pending",
+                    tool_name=capability,
+                    success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY,
+                    output=None,
+                    evidence_ids=[],
+                    message=activity.get("error"),
+                    error=activity.get("error"),
+                )
+            if status not in {"success", "empty_result"}:
+                return ToolResult(
+                    call_id="pending",
+                    tool_name=capability,
+                    success=False,
+                    status=ToolOutcomeStatus.EXECUTION_FAILURE,
+                    output=None,
+                    evidence_ids=[],
+                    message=activity.get("error") or "Supabase MCP execution failed.",
+                    error=activity.get("error") or "Supabase MCP execution failed.",
+                )
+
+            records, norm_meta = normalize_supabase_response(
+                capability,
+                remote_name,
+                raw or {},
+                project_id=str(getattr(auth_context, "project_id", "") or "") or None,
+                integration_id=str(getattr(supabase_mcp, "id", "") or "") or None,
+                integration_config=sb_config,
+                context=meta_ctx,
+                max_records=MAX_DB_ROWS_PER_CALL,
+                extra_secrets=extra_secrets,
+            )
+            activity["evidence_count"] = len(records)
+            evidence_output = _records_output(
+                records,
+                norm_meta["result_row_count"],
+                result_limit=MAX_DB_ROWS_PER_CALL,
+                exact_total=True,
+                extra_secrets=extra_secrets,
+            )
+            evidence_output["truncated"] = bool(norm_meta["truncated"])
+            evidence_output["activity"] = activity
+            result_status = ToolOutcomeStatus.EMPTY if not records else ToolOutcomeStatus.OK
+            return ToolResult(
+                call_id="pending",
+                tool_name=capability,
+                success=True,
+                status=result_status,
+                output=evidence_output,
+                evidence_ids=[record.evidence_id for record in records],
+                message=("Supabase MCP query returned no matching records." if not records else None),
+            )
+
+        def inspect_schema(schemas: list[str] | None = None, table_filter: str | None = None) -> dict[str, Any]:
+            args = {"schemas": schemas, "table_filter": table_filter}
+            return _run_tool(
+                tool_name="inspect_schema",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("inspect_schema", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        def get_connection_stats(purpose: str | None = None) -> dict[str, Any]:
+            args = {"purpose": purpose}
+            return _run_tool(
+                tool_name="get_connection_stats",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("get_connection_stats", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        def get_lock_waits(purpose: str | None = None) -> dict[str, Any]:
+            args = {"purpose": purpose}
+            return _run_tool(
+                tool_name="get_lock_waits",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("get_lock_waits", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        def get_slow_queries(min_duration_ms: int = 500) -> dict[str, Any]:
+            args = {"min_duration_ms": min_duration_ms}
+            return _run_tool(
+                tool_name="get_slow_queries",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("get_slow_queries", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        def execute_readonly_sql(sql: str, purpose: str | None = None) -> dict[str, Any]:
+            args = {"sql": sql, "purpose": purpose}
+            return _run_tool(
+                tool_name="execute_readonly_sql",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("execute_readonly_sql", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        def get_database_logs(log_source: str = "postgres", lookback_minutes: int = 60) -> dict[str, Any]:
+            args = {"log_source": log_source, "lookback_minutes": lookback_minutes}
+            return _run_tool(
+                tool_name="get_database_logs",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("get_database_logs", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        def get_database_advisors(advisor_type: str = "performance") -> dict[str, Any]:
+            args = {"advisor_type": advisor_type}
+            return _run_tool(
+                tool_name="get_database_advisors",
+                validated_args=args,
+                investigation_id=investigation_id,
+                workflow_name=workflow_name,
+                model_name=model_name,
+                execute_fn=lambda: _execute_supabase_mcp("get_database_advisors", args),
+                auth_context=auth_context,
+                tool_timeout_seconds=tool_timeout_seconds,
+                extra_secrets=extra_secrets,
+                max_output_chars=max_output_chars,
+            )
+
+        supabase_tool_specs = [
+            StructuredTool.from_function(
+                func=inspect_schema,
+                name="inspect_schema",
+                description="List authorized database tables and columns (schema metadata only).",
+                args_schema=InspectSchemaInput,
+            ),
+            StructuredTool.from_function(
+                func=get_connection_stats,
+                name="get_connection_stats",
+                description="Check current PostgreSQL session counts and wait states.",
+                args_schema=GetConnectionStatsInput,
+            ),
+            StructuredTool.from_function(
+                func=get_lock_waits,
+                name="get_lock_waits",
+                description="Check current PostgreSQL lock waits and blocking PIDs.",
+                args_schema=GetLockWaitsInput,
+            ),
+            StructuredTool.from_function(
+                func=get_slow_queries,
+                name="get_slow_queries",
+                description="List active PostgreSQL queries exceeding min_duration_ms.",
+                args_schema=GetSlowQueriesInput,
+            ),
+            StructuredTool.from_function(
+                func=execute_readonly_sql,
+                name="execute_readonly_sql",
+                description="Run a read-only PostgreSQL SELECT (LIMIT <= 50) on authorized tables (e.g. orders, payments, inventory).",
+                args_schema=ExecuteReadonlySQLInput,
+            ),
+            StructuredTool.from_function(
+                func=get_database_logs,
+                name="get_database_logs",
+                description="Retrieve recent Supabase postgres/api logs.",
+                args_schema=GetDatabaseLogsInput,
+            ),
+            StructuredTool.from_function(
+                func=get_database_advisors,
+                name="get_database_advisors",
+                description="Retrieve Supabase performance/security advisor findings.",
+                args_schema=GetDatabaseAdvisorsInput,
+            ),
+        ]
+        for sb_tool in supabase_tool_specs:
+            if select_supabase_remote_tool(sb_tool.name, sb_allowed):
+                tools.append(sb_tool)
+
     return tools

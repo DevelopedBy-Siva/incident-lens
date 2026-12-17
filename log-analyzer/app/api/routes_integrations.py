@@ -25,6 +25,7 @@ from app.serving.mcp_discovery import (
     discover_mcp_tools,
 )
 from app.serving.mcp_runtime import build_auth_headers
+from app.serving.supabase_sql_policy import validate_and_normalize_supabase_config
 from app.shared.database import SessionLocal, get_db
 
 router = APIRouter()
@@ -130,6 +131,17 @@ def _refresh_tool_catalog(row: ProjectIntegration) -> str | None:
         config["server_tool_names"] = []
         row.config_json = config
         return error
+
+    if row.integration_type == "supabase_mcp":
+        try:
+            config = validate_and_normalize_supabase_config(config, require_endpoint=True)
+            endpoint = str(config.get("endpoint") or "").strip()
+        except ValueError as exc:
+            error = str(exc)[:500]
+            config["tools_discovery_error"] = error
+            config["server_tool_names"] = []
+            row.config_json = config
+            return error
 
     try:
         if row.integration_type == "grafana_mcp":
@@ -338,10 +350,13 @@ def _build_view(
     elif key == "supabase_mcp":
         config.setdefault("project_ref", "")
         config.setdefault("endpoint", "")
+        config.setdefault("allowed_schemas", ["public"])
+        config.setdefault("allowed_tables", [])
         connected = bool(
             row
             and row.enabled
             and stored.get("endpoint")
+            and stored.get("project_ref")
             and stored.get("tools_source") == "mcp_discovery"
             and not stored.get("tools_discovery_error")
         )
@@ -530,6 +545,14 @@ def update_integration(
             str(existing_cfg.get("webhook_secret") or "").strip()
             or _generate_webhook_secret()
         )
+    elif integration_key == "supabase_mcp":
+        try:
+            merged = validate_and_normalize_supabase_config(
+                merged,
+                require_endpoint=body.enabled or bool(str(merged.get("endpoint") or "").strip()),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     elif integration_key == "langsmith":
         merged.pop("tracing_enabled", None)
         merged.pop("evaluations_enabled", None)
@@ -557,6 +580,8 @@ def update_integration(
         connection_changed = (
             str(existing_cfg.get(endpoint_field) or "").strip()
             != str(merged.get(endpoint_field) or "").strip()
+            or str(existing_cfg.get("project_ref") or "").strip()
+            != str(merged.get("project_ref") or "").strip()
             or str(existing_cfg.get("auth_token") or "")
             != str(merged.get("auth_token") or "")
             or dict(existing_cfg.get("auth_headers") or {})
@@ -681,13 +706,26 @@ def verify_integration(
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     if integration_key == "supabase_mcp":
-        endpoint = str(merged.get("endpoint") or "").strip()
-        if not endpoint.startswith(("http://", "https://")):
-            raise HTTPException(
-                status_code=422,
-                detail="Supabase MCP server endpoint must start with http:// or https://",
+        try:
+            validated = validate_and_normalize_supabase_config(merged, require_endpoint=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            discovered = discover_mcp_tools(
+                str(validated.get("endpoint") or ""),
+                str(validated.get("auth_token") or ""),
+                headers=build_auth_headers(validated, "supabase_mcp"),
             )
-        return {"valid": True, "message": "Endpoint format is valid. The tool catalog refreshes automatically."}
+        except MCPDiscoveryError as exc:
+            msg = str(exc)
+            lowered = msg.lower()
+            status_code = 400 if ("authentication" in lowered or "401" in lowered or "403" in lowered) else 502
+            raise HTTPException(status_code=status_code, detail=msg) from exc
+        return {
+            "valid": True,
+            "message": f"Connected to Supabase MCP ({validated['project_ref']}) and discovered {len(discovered)} tool(s).",
+            "discovered_tool_count": len(discovered),
+        }
 
     if integration_key == "github_mcp":
         repos = merged.get("repositories") or []

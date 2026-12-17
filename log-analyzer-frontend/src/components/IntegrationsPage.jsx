@@ -56,24 +56,68 @@ const GRAFANA_INVESTIGATION_CAPABILITIES = [
   },
 ];
 
-function grafanaCapabilityOptions(tools = []) {
+const SUPABASE_INVESTIGATION_CAPABILITIES = [
+  {
+    key: "schema",
+    label: "Schema & table inspection",
+    description: "Inspect authorized database tables and column definitions.",
+    tools: ["list_tables", "inspect_schema"],
+  },
+  {
+    key: "sql_diagnostics",
+    label: "Read-only SQL diagnostics",
+    description: "Run AST-validated read-only SELECT queries, connection stats, lock waits, and slow query checks.",
+    tools: ["execute_sql", "execute_readonly_sql", "get_connection_stats", "get_lock_waits", "get_slow_queries"],
+  },
+  {
+    key: "db_logs",
+    label: "Database & project logs",
+    description: "Retrieve read-only Supabase Postgres and API logs.",
+    tools: ["get_logs", "query_logs"],
+  },
+  {
+    key: "advisors",
+    label: "Performance & security advisors",
+    description: "Inspect Supabase performance and security advisory findings.",
+    tools: ["get_advisors"],
+  },
+];
+
+function capabilityOptionsFor(capabilities, tools = []) {
   const discovered = new Map(tools.map((tool) => [tool.name, tool]));
-  return GRAFANA_INVESTIGATION_CAPABILITIES.map((capability) => ({
+  return capabilities.map((capability) => ({
     ...capability,
     tools: capability.tools
       .map((name) => discovered.get(name))
-      .filter((tool) => tool && !tool.platform_locked && !tool.disabled_by_default),
+      .filter((tool) => tool && !tool.platform_locked),
   })).filter((capability) => capability.tools.length > 0);
 }
 
+function grafanaCapabilityOptions(tools = []) {
+  return capabilityOptionsFor(GRAFANA_INVESTIGATION_CAPABILITIES, tools);
+}
+
+function supabaseCapabilityOptions(tools = []) {
+  return capabilityOptionsFor(SUPABASE_INVESTIGATION_CAPABILITIES, tools);
+}
+
 function integrationSignalLabels(item) {
-  if (item?.key !== "grafana_mcp") return [];
-  const labels = new Map([
-    ["logs", "Logs"], ["metrics", "Metrics"],
-    ["trace_search", "Traces"], ["trace_details", "Traces"],
-    ["alerts", "Alerts"],
-  ]);
-  return [...new Set(grafanaCapabilityOptions(item.config?.tools || []).map(({ key }) => labels.get(key)))];
+  if (item?.key === "grafana_mcp") {
+    const labels = new Map([
+      ["logs", "Logs"], ["metrics", "Metrics"],
+      ["trace_search", "Traces"], ["trace_details", "Traces"],
+      ["alerts", "Alerts"],
+    ]);
+    return [...new Set(grafanaCapabilityOptions(item.config?.tools || []).map(({ key }) => labels.get(key)))];
+  }
+  if (item?.key === "supabase_mcp") {
+    const labels = new Map([
+      ["schema", "Schema"], ["sql_diagnostics", "SQL"],
+      ["db_logs", "DB Logs"], ["advisors", "Advisors"],
+    ]);
+    return [...new Set(supabaseCapabilityOptions(item.config?.tools || []).map(({ key }) => labels.get(key)))];
+  }
+  return [];
 }
 
 function integrationDescription(item) {
@@ -151,6 +195,14 @@ function buildDraftConfig(item) {
   if (item?.key === "github_mcp" && Array.isArray(cloned.repositories)) {
     cloned.repositories_text = cloned.repositories.join(", ");
   }
+  if (item?.key === "supabase_mcp") {
+    cloned.allowed_schemas_text = Array.isArray(cloned.allowed_schemas)
+      ? cloned.allowed_schemas.join(", ")
+      : (cloned.allowed_schemas || "public");
+    cloned.allowed_tables_text = Array.isArray(cloned.allowed_tables)
+      ? cloned.allowed_tables.join(", ")
+      : (cloned.allowed_tables || "");
+  }
   delete cloned.webhook_secret;
   delete cloned.auth_headers;
   return cloned;
@@ -164,6 +216,8 @@ function IntegrationsPage() {
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [refreshError, setRefreshError] = useState("");
   const [connecting, setConnecting] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [testConnectionMessage, setTestConnectionMessage] = useState("");
   const [connectionSuccess, setConnectionSuccess] = useState(false);
   const [webhookSecret, setWebhookSecret] = useState("");
   const [webhookSecretRevealed, setWebhookSecretRevealed] = useState(false);
@@ -203,6 +257,9 @@ function IntegrationsPage() {
   const activeGrafanaCapabilities = activeIntegration?.key === "grafana_mcp"
     ? grafanaCapabilityOptions(activeDiscoveredTools)
     : [];
+  const activeSupabaseCapabilities = activeIntegration?.key === "supabase_mcp"
+    ? supabaseCapabilityOptions(activeDiscoveredTools)
+    : [];
   const hasWebhookSecret = Boolean(activeIntegration?.config?.webhook_secret);
   const canManageWebhookSecret = Boolean(
     hasWebhookSecret &&
@@ -215,6 +272,8 @@ function IntegrationsPage() {
     setConnectionMessage("");
     setCopiedWebhook(false);
     setConnecting(false);
+    setTestingConnection(false);
+    setTestConnectionMessage("");
     setConnectionSuccess(false);
     setWebhookSecret("");
     setWebhookSecretRevealed(false);
@@ -222,9 +281,10 @@ function IntegrationsPage() {
   };
 
   const closeModal = () => {
-    if (connecting) return;
+    if (connecting || testingConnection) return;
     setActiveKey(null);
     setConnectionMessage("");
+    setTestConnectionMessage("");
     setConnectionSuccess(false);
     setWebhookSecret("");
     setWebhookSecretRevealed(false);
@@ -233,20 +293,57 @@ function IntegrationsPage() {
   const updateField = (field, value) => {
     setDraftConfig((prev) => ({ ...prev, [field]: value }));
     setConnectionMessage("");
+    setTestConnectionMessage("");
+    setConnectionSuccess(false);
   };
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    if (!activeIntegration || connecting || connectionSuccess) return;
+  const buildSubmissionConfig = (integrationKey) => {
     const finalConfig = { ...draftConfig };
     delete finalConfig.webhook_secret;
-    if (activeIntegration.key === "github_mcp") {
+    if (integrationKey === "github_mcp") {
       finalConfig.repositories = (finalConfig.repositories_text || "")
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
       delete finalConfig.repositories_text;
     }
+    if (integrationKey === "supabase_mcp") {
+      finalConfig.allowed_schemas = (finalConfig.allowed_schemas_text || "public")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      finalConfig.allowed_tables = (finalConfig.allowed_tables_text || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      delete finalConfig.allowed_schemas_text;
+      delete finalConfig.allowed_tables_text;
+    }
+    return finalConfig;
+  };
+
+  const handleTestSupabaseConnection = async () => {
+    if (!activeIntegration || testingConnection || connecting) return;
+    setTestingConnection(true);
+    setConnectionMessage("");
+    setTestConnectionMessage("");
+    try {
+      const response = await integrationsAPI.verify(activeIntegration.key, {
+        enabled: true,
+        config: buildSubmissionConfig(activeIntegration.key),
+      });
+      setTestConnectionMessage(response.data?.message || "Connection verified.");
+    } catch (requestError) {
+      setConnectionMessage(requestError.response?.data?.detail || "Connection test failed.");
+    } finally {
+      setTestingConnection(false);
+    }
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    if (!activeIntegration || connecting || connectionSuccess) return;
+    const finalConfig = buildSubmissionConfig(activeIntegration.key);
     setConnecting(true);
     setConnectionMessage("");
     try {
@@ -557,10 +654,11 @@ function IntegrationsPage() {
         <>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
+              <FieldLabel id="supabase-url">
                 Customer Supabase URL
-              </label>
+              </FieldLabel>
               <input
+                id="supabase-url"
                 type="text"
                 value={draftConfig.supabase_url || ""}
                 onChange={(e) => updateField("supabase_url", e.target.value)}
@@ -569,10 +667,11 @@ function IntegrationsPage() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
+              <FieldLabel id="supabase-project-ref" required>
                 Customer Project Ref
-              </label>
+              </FieldLabel>
               <input
+                id="supabase-project-ref"
                 type="text"
                 value={draftConfig.project_ref || ""}
                 onChange={(e) => updateField("project_ref", e.target.value)}
@@ -582,23 +681,57 @@ function IntegrationsPage() {
             </div>
           </div>
           <div>
-            <label className="block text-xs font-medium text-google-muted mb-1">
+            <FieldLabel id="supabase-mcp-endpoint" required>
               Supabase MCP Endpoint
-            </label>
+            </FieldLabel>
             <input
+              id="supabase-mcp-endpoint"
               type="text"
               value={draftConfig.endpoint || ""}
               onChange={(e) => updateField("endpoint", e.target.value)}
-              placeholder="https://mcp.company.internal/supabase"
+              placeholder="https://mcp.supabase.com/mcp?project_ref=PROJECT_REF&read_only=true&features=database,debugging"
               className={`${INPUT_CLASS} font-mono`}
             />
+            <p className="mt-1 text-xs text-google-muted">
+              Read-only mode and project scoping are enforced on the server.
+            </p>
           </div>
           <SecretField
-            label="Authentication Token"
+            id="supabase-auth-token"
+            label="Authentication Token (Scoped PAT)"
             value={draftConfig.auth_token}
             onChange={(val) => updateField("auth_token", val)}
             placeholder="sbp_..."
+            required
           />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <FieldLabel id="supabase-allowed-schemas">
+                Authorized schemas
+              </FieldLabel>
+              <input
+                id="supabase-allowed-schemas"
+                type="text"
+                value={draftConfig.allowed_schemas_text ?? "public"}
+                onChange={(e) => updateField("allowed_schemas_text", e.target.value)}
+                placeholder="public"
+                className={`${INPUT_CLASS} font-mono`}
+              />
+            </div>
+            <div>
+              <FieldLabel id="supabase-allowed-tables">
+                Authorized tables (optional)
+              </FieldLabel>
+              <input
+                id="supabase-allowed-tables"
+                type="text"
+                value={draftConfig.allowed_tables_text || ""}
+                onChange={(e) => updateField("allowed_tables_text", e.target.value)}
+                placeholder="orders, payments, inventory"
+                className={`${INPUT_CLASS} font-mono`}
+              />
+            </div>
+          </div>
         </>
       );
     }
@@ -762,6 +895,8 @@ function IntegrationsPage() {
             const signalLabels = integrationSignalLabels(item);
             const supportedCount = item.key === "grafana_mcp"
               ? grafanaCapabilityOptions(discoveredTools).length
+              : item.key === "supabase_mcp"
+              ? supabaseCapabilityOptions(discoveredTools).length
               : discoveredTools.filter((tool) => !tool.platform_locked && !tool.disabled_by_default).length;
             return (
               <button
@@ -789,7 +924,7 @@ function IntegrationsPage() {
                   </div>
                 </div>
 
-                {item.key === "grafana_mcp" && item.connected && (
+                {(item.key === "grafana_mcp" || item.key === "supabase_mcp") && item.connected && (
                   <div className="space-y-3">
                     <div className="flex flex-wrap gap-1.5">
                       {signalLabels.map((label) => (
@@ -867,12 +1002,12 @@ function IntegrationsPage() {
             >
               {renderFields(activeIntegration.key)}
 
-              {activeIntegration.key === "grafana_mcp" && activeDiscoveredTools.length > 0 && (
+              {(activeIntegration.key === "grafana_mcp" || activeIntegration.key === "supabase_mcp") && activeDiscoveredTools.length > 0 && (
                 <fieldset className="rounded-xl border border-google-border bg-google-subtle p-4 space-y-4">
                   <legend className="px-2 text-sm font-semibold text-google-text">Authorized investigation capabilities</legend>
                   <p className="text-xs text-google-muted">Select the capabilities the investigation agent may use. Unsupported and restricted tools stay blocked by platform policy.</p>
                   <div className="space-y-4">
-                    {activeGrafanaCapabilities.map((capability) => {
+                    {(activeIntegration.key === "grafana_mcp" ? activeGrafanaCapabilities : activeSupabaseCapabilities).map((capability) => {
                       const selected = Array.isArray(draftConfig.authorized_mcp_tools)
                         ? draftConfig.authorized_mcp_tools
                         : [];
@@ -912,7 +1047,7 @@ function IntegrationsPage() {
                     </summary>
                     <ul className="mt-3 max-h-56 space-y-2 overflow-y-auto">
                       {activeDiscoveredTools.map((tool) => {
-                        const locked = tool.platform_locked || tool.disabled_by_default;
+                        const locked = tool.platform_locked;
                         const authorized = (draftConfig.authorized_mcp_tools || []).includes(tool.name);
                         return (
                           <li key={tool.name} className="flex items-start justify-between gap-3 text-xs">
@@ -928,7 +1063,7 @@ function IntegrationsPage() {
                 </fieldset>
               )}
 
-              {activeIntegration.key !== "grafana_mcp" && activeDiscoveredTools.length > 0 && (
+              {activeIntegration.key !== "grafana_mcp" && activeIntegration.key !== "supabase_mcp" && activeDiscoveredTools.length > 0 && (
                 <details className="rounded-xl border border-google-border p-3">
                   <summary className="cursor-pointer text-sm font-semibold text-google-text">
                     Authorized investigation tools ({activeDiscoveredTools.length})
@@ -968,6 +1103,12 @@ function IntegrationsPage() {
                   <span>{connectionMessage}</span>
                 </div>
               )}
+              {testConnectionMessage && (
+                <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 size={14} />
+                  <span>{testConnectionMessage}</span>
+                </div>
+              )}
               {connectionSuccess && (
                 <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300 flex items-center gap-2">
                   <CheckCircle2 size={14} />
@@ -989,10 +1130,20 @@ function IntegrationsPage() {
                   )}
                 </div>
                 <div className="flex items-center gap-2">
+                  {activeIntegration.key === "supabase_mcp" && (
+                    <button
+                      type="button"
+                      onClick={handleTestSupabaseConnection}
+                      disabled={testingConnection || connecting}
+                      className="rounded-lg border border-google-border px-3 py-2 text-xs font-medium text-google-text hover:bg-google-hover disabled:opacity-50"
+                    >
+                      {testingConnection ? "Testing…" : "Test connection"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={closeModal}
-                    disabled={connecting}
+                    disabled={connecting || testingConnection}
                     className="rounded-lg border border-google-border px-3 py-2 text-xs font-medium text-google-muted hover:bg-google-hover hover:text-white"
                   >
                     {connectionSuccess ? "Close" : "Cancel"}

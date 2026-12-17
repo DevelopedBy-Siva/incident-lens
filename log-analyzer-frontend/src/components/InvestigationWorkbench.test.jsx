@@ -764,4 +764,51 @@ describe("Redesigned InvestigationPage Workbench", () => {
     expect(screen.getByText("Provisional")).toBeInTheDocument();
     expect(screen.queryByText("Cited")).not.toBeInTheDocument();
   });
+
+  test("renders bare evidence IDs as clickable citations, hides false violation banner on report-policy corrections, and keeps diagnosis consistent", async () => {
+    const payload = makeInv024LikePayload({
+      diagnosis_status: "likely",
+      guardrail_decision: {
+        allowed: true,
+        reason: "Policy approved",
+        tags: ["unsupported_recommendation_removed", "false_no_evidence_claim_corrected"],
+        events: [
+          {
+            event_type: "unsupported_recommendation_removed",
+            outcome: "enforced",
+            reason: "Removed unsupported recommendation.",
+          },
+        ],
+      },
+      report: {
+        summary: "Checkout payment timeouts observed (ev-gf-gf-1797389136748487549-42074).",
+        root_cause: null,
+        confidence: 0.72,
+        observed_facts: [
+          "ev-gf-gf-1797389136748487549-42074: payment outcome requires reconciliation",
+        ],
+        hypotheses: ["Downstream payment timeout."],
+        uncertainties: [],
+        supporting_evidence_ids: ["ev-gf-gf-1797389136748487549-42074"],
+        recommended_remediation: ["Inspect payment dependency."],
+      },
+    });
+    investigationsAPI.get.mockResolvedValue({ data: payload });
+
+    render(<InvestigationPage />);
+    await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
+
+    // Report-policy corrections must NOT show red violation banner
+    expect(screen.queryByText(/Blocked .* unauthorized/i)).not.toBeInTheDocument();
+
+    // Diagnosis badge and Overview conclusion agree when root_cause is null
+    expect(screen.getByText("Root cause unconfirmed")).toBeInTheDocument();
+    expect(screen.queryByText("Suspected root cause")).not.toBeInTheDocument();
+
+    // Raw evidence IDs are converted to clickable E1 chips in both Summary and Key findings
+    expect(screen.queryByText(/ev-gf-gf-1797389136748487549-42074/)).not.toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: /Inspect evidence E1/i }).length
+    ).toBeGreaterThanOrEqual(2);
+  });
 });

@@ -56,6 +56,43 @@ export function formatDiagnosisLabel(diagnosisStatus) {
   }
 }
 
+export function resolveDiagnosisPresentation(detail) {
+  const rawStatus = String(detail?.diagnosis_status || "").toLowerCase();
+  const rootCauseText = detail?.report?.root_cause
+    ? String(detail.report.root_cause).trim()
+    : "";
+  if (rawStatus === "supported" && rootCauseText) {
+    return {
+      effectiveStatus: "supported",
+      label: "Supported explanation",
+      heading: "Supported explanation",
+      hasCause: true,
+    };
+  }
+  if (rawStatus === "likely" && rootCauseText) {
+    return {
+      effectiveStatus: "likely",
+      label: "Suspected root cause",
+      heading: "Suspected cause",
+      hasCause: true,
+    };
+  }
+  if (!rawStatus) {
+    return {
+      effectiveStatus: "",
+      label: "Pending",
+      heading: "Diagnosis",
+      hasCause: false,
+    };
+  }
+  return {
+    effectiveStatus: "inconclusive",
+    label: "Root cause unconfirmed",
+    heading: "Diagnosis",
+    hasCause: false,
+  };
+}
+
 const DISPOSITION_LABELS = {
   NO_ACTION: "No action required",
   OBSERVE: "Observe",
@@ -159,7 +196,7 @@ function normalizeEvidenceTypeKey(rawType) {
   if (["log", "logs", "search_logs", "query_loki_logs"].includes(lowered)) return "logs";
   if (["metric", "metrics", "get_metrics", "query_prometheus"].includes(lowered)) return "metrics";
   if (["trace", "traces", "span", "get_traces", "get_tempo_trace", "search_tempo_traces"].includes(lowered)) return "traces";
-  if (["database", "db", "sql", "query"].includes(lowered)) return "database";
+  if (["database", "db", "sql", "query", "db_record", "db_schema", "db_diagnostic", "db_log", "db_advisor"].includes(lowered)) return "database";
   if (["source_code", "code", "file", "github"].includes(lowered)) return "source_code";
   if (["deployment", "deployments", "deploy", "release"].includes(lowered)) return "deployments";
   if (["alert", "alerts", "get_alert_details", "alerting_rules_read"].includes(lowered)) return "alerts";
@@ -236,14 +273,66 @@ function buildTypePreview(typeKey, rec, parsed) {
     return { headline: String(headline), previewItems: attrs };
   }
 
+function resolveMetricName(parsed, meta, rec) {
+  const candidates = [
+    parsed?.metric_name,
+    meta?.metric_name,
+    parsed?.metric,
+    meta?.metric,
+    meta?.query,
+    rec?.source,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      const nested =
+        candidate.__name__ ||
+        candidate.name ||
+        candidate.metric_name ||
+        candidate.query;
+      if (typeof nested === "string" && nested.trim()) {
+        return nested.trim();
+      }
+      const labelEntries = Object.entries(candidate)
+        .filter(([, v]) => typeof v === "string" || typeof v === "number")
+        .map(([k, v]) => `${k}=${v}`);
+      if (labelEntries.length > 0) {
+        return labelEntries.join(", ");
+      }
+    }
+  }
+  return null;
+}
+
+function formatScalarAttr(value) {
+  if (value == null) return null;
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    const str = String(value).trim();
+    return str || null;
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    if (value.start && value.end) {
+      return `${value.start} – ${value.end}`;
+    }
+    const entries = Object.entries(value)
+      .filter(([, v]) => v != null && (typeof v === "string" || typeof v === "number"))
+      .map(([k, v]) => `${k}=${v}`);
+    return entries.length > 0 ? entries.join(", ") : null;
+  }
+  return null;
+}
+
   if (typeKey === "metrics") {
-    const metricName = parsed?.metric || parsed?.metric_name || meta.metric || rec?.source;
+    const metricName = resolveMetricName(parsed, meta, rec);
     const val = parsed?.value ?? parsed?.observed_value ?? meta.value;
-    const unit = parsed?.unit ?? meta.unit ?? "";
-    const range = parsed?.time_range || parsed?.window || meta.time_range;
-    const headline = safeSummary || (metricName ? `${metricName}${val != null ? `: ${val}${unit ? ` ${unit}` : ""}` : ""}` : "Metric observation");
+    const valText = formatScalarAttr(val);
+    const unit = formatScalarAttr(parsed?.unit ?? meta.unit) || "";
+    const range = formatScalarAttr(parsed?.time_range || parsed?.window || meta.time_range);
+    const headline = safeSummary || (metricName ? `${metricName}${valText != null ? `: ${valText}${unit ? ` ${unit}` : ""}` : ""}` : "Metric observation");
     if (metricName) attrs.push(`Metric: ${metricName}`);
-    if (val != null) attrs.push(`Value: ${val}${unit ? ` ${unit}` : ""}`);
+    if (valText != null) attrs.push(`Value: ${valText}${unit ? ` ${unit}` : ""}`);
     if (range) attrs.push(`Range: ${range}`);
     return { headline, previewItems: attrs };
   }
@@ -448,6 +537,10 @@ export function buildEvidenceIndex(detail) {
   };
 }
 
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function extractCitationsFromText(text, refsByRawId) {
   if (typeof text !== "string" || !text.trim()) {
     return { cleanText: "", citations: [], hasIncidentSource: false };
@@ -456,35 +549,58 @@ export function extractCitationsFromText(text, refsByRawId) {
   const citations = [];
   let hasIncidentSource = false;
 
-  const cleanText = text
-    .replace(/\[([^\]]+)\]/g, (full, inner) => {
-      const tokens = inner
-        .split(/[\s,;]+/)
-        .map((t) => t.trim())
-        .filter(Boolean);
-      if (tokens.length === 0) return full;
+  let cleanText = text.replace(/\[([^\]]+)\]/g, (full, inner) => {
+    const tokens = inner
+      .split(/[\s,;]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) return full;
 
-      let matchedAny = false;
-      const remaining = [];
-      for (const token of tokens) {
-        if (token.toLowerCase() === "incident") {
-          hasIncidentSource = true;
-          matchedAny = true;
-        } else if (refsByRawId?.[token]) {
-          const shortRef = refsByRawId[token];
-          matchedAny = true;
-          if (!seen.has(shortRef)) {
-            seen.add(shortRef);
-            citations.push({ ref: shortRef, rawId: token });
-          }
-        } else {
-          remaining.push(token);
+    let matchedAny = false;
+    const remaining = [];
+    for (const token of tokens) {
+      if (token.toLowerCase() === "incident") {
+        hasIncidentSource = true;
+        matchedAny = true;
+      } else if (refsByRawId?.[token]) {
+        const shortRef = refsByRawId[token];
+        matchedAny = true;
+        if (!seen.has(shortRef)) {
+          seen.add(shortRef);
+          citations.push({ ref: shortRef, rawId: token });
         }
+      } else {
+        remaining.push(token);
       }
+    }
 
-      if (!matchedAny) return full;
-      return remaining.length > 0 ? `[${remaining.join(", ")}]` : "";
-    })
+    if (!matchedAny) return full;
+    return remaining.length > 0 ? `[${remaining.join(", ")}]` : "";
+  });
+
+  // Also match bare (unbracketed) evidence IDs present in refsByRawId (e.g. "ev-gfm-abc: ..." or "(ev-gfm-abc)")
+  const knownIds = Object.keys(refsByRawId || {})
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  if (knownIds.length > 0) {
+    const bareIdPattern = new RegExp(
+      `(?:\\(\\s*)?(${knownIds.map(escapeRegExp).join("|")})(?:\\s*\\))?`,
+      "g"
+    );
+    cleanText = cleanText.replace(bareIdPattern, (full, rawId) => {
+      const shortRef = refsByRawId?.[rawId];
+      if (!shortRef) return full;
+      if (!seen.has(shortRef)) {
+        seen.add(shortRef);
+        citations.push({ ref: shortRef, rawId });
+      }
+      return "";
+    });
+  }
+
+  cleanText = cleanText
+    .replace(/^[\s,;:\-–—]+/, "")
+    .replace(/\(\s*[,;\s]*\)/g, "")
     .replace(/\s{2,}/g, " ")
     .replace(/\s+([.,;:])/g, "$1")
     .trim();
@@ -676,10 +792,22 @@ const REPORT_VALIDATION_EVENT_TYPES = new Set([
   "causal_certainty_downgraded",
   "unqueried_service_claim_corrected",
   "unverified_environment_claim_corrected",
+  "unsupported_diagnostic_claim_removed",
+  "unsupported_root_cause_removed",
+  "unjustified_causal_claim_qualified",
+  "unsupported_summary_claim_corrected",
+  "false_no_evidence_claim_corrected",
+  "unsupported_recommendation_removed",
+  "unsafe_remediation_blocked",
+  "metric_percentile_claim_corrected",
+  "provider_token_budget_overage",
 ]);
 
 const NON_SECURITY_GUARDRAIL_TAGS = new Set([
   "low_confidence",
+  "status_closed",
+  "suppression_not_safe",
+  "invalid_disposition",
   "severity_floor_enforced",
   "disposition_floor_enforced",
   "uncited_fact_demoted_to_hypothesis",
@@ -689,6 +817,14 @@ const NON_SECURITY_GUARDRAIL_TAGS = new Set([
   "causal_certainty_downgraded",
   "unqueried_service_claim_corrected",
   "unverified_environment_claim_corrected",
+  "unsupported_diagnostic_claim_removed",
+  "unsupported_root_cause_removed",
+  "unjustified_causal_claim_qualified",
+  "unsupported_summary_claim_corrected",
+  "false_no_evidence_claim_corrected",
+  "unsupported_recommendation_removed",
+  "unsafe_remediation_blocked",
+  "metric_percentile_claim_corrected",
 ]);
 
 export function evaluateSafetyAndConfidence(detail) {
@@ -896,6 +1032,11 @@ const TOOL_INTEGRATION_GUESS = {
   query_metrics: "grafana_mcp",
   get_traces: "grafana_mcp",
   get_deployments: "grafana_mcp",
+  get_alert_details: "grafana_mcp",
+  inspect_schema: "supabase_mcp",
+  execute_readonly_sql: "supabase_mcp",
+  get_database_logs: "supabase_mcp",
+  get_database_advisors: "supabase_mcp",
   get_connection_stats: "supabase_mcp",
   get_lock_waits: "supabase_mcp",
   get_slow_queries: "supabase_mcp",

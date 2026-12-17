@@ -1,12 +1,13 @@
 import React from "react";
 import { ExternalLink, GitPullRequest, ShieldAlert, Wrench } from "lucide-react";
-import { categorizeRemediation } from "../../utils/investigationPresentation";
+import { categorizeRemediation, resolveDiagnosisPresentation } from "../../utils/investigationPresentation";
 
 function RemediationTab({ detail, safety }) {
   const report = detail?.report || {};
   const linkedPr = detail?.linked_pr;
   const isFailedRun = ["failed", "timed_out", "interrupted"].includes(detail?.status);
-  const isInconclusive = detail?.diagnosis_status === "inconclusive";
+  const diagnosisDisplay = resolveDiagnosisPresentation(detail);
+  const isInconclusive = diagnosisDisplay.effectiveStatus === "inconclusive";
   const recommendations = categorizeRemediation(report);
 
   return (
@@ -45,7 +46,7 @@ function RemediationTab({ detail, safety }) {
       {/* Recommendations / diagnostic next steps */}
       <section className="space-y-2.5">
         <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
-          {detail?.diagnosis_status === "supported"
+          {diagnosisDisplay.effectiveStatus === "supported"
             ? "Recommended resolution"
             : "Additional diagnostic actions"}
         </h2>

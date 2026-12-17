@@ -107,17 +107,22 @@ def test_integrations_crud_and_mcp_tool_exposure():
         assert sb.json()["integration"]["connected"] is True
         assert sb.json()["integration"]["config"]["auth_token"] == "••••••"
 
-        # Verify Supabase MCP
-        v_sb = client.post(
-            "/api/integrations/supabase_mcp/verify",
-            json={
-                "enabled": True,
-                "config": {
-                    "endpoint": "https://mcp.shopeasy.internal/supabase",
-                    "tools": [{"name": "get_connection_stats", "exposed": True}],
+        # Verify Supabase MCP (with mocked remote discovery)
+        with patch(
+            "app.api.routes_integrations.discover_mcp_tools",
+            return_value=[{"name": "get_connection_stats", "inputSchema": {"type": "object"}}],
+        ):
+            v_sb = client.post(
+                "/api/integrations/supabase_mcp/verify",
+                json={
+                    "enabled": True,
+                    "config": {
+                        "project_ref": "shopeasy-testbed",
+                        "endpoint": "https://mcp.shopeasy.internal/supabase",
+                        "tools": [{"name": "get_connection_stats", "exposed": True}],
+                    },
                 },
-            },
-        )
+            )
         assert v_sb.status_code == 200
         assert v_sb.json()["valid"] is True
 

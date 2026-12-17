@@ -7,11 +7,11 @@ import {
   diagnosisStatusStyle,
   executionStatusStyle,
   formatCost,
-  formatDiagnosisLabel,
   formatDuration,
   formatStatusLabel,
   formatTokensCompact,
   formatWorkflowLabel,
+  resolveDiagnosisPresentation,
 } from "../../utils/investigationPresentation";
 
 function InvestigationHeader({
@@ -34,6 +34,7 @@ function InvestigationHeader({
 
   const title = deriveIncidentTitle(detail);
   const timestamp = detail?.started_at || detail?.created_at;
+  const diagnosisDisplay = resolveDiagnosisPresentation(detail);
 
   return (
     <header className="space-y-4">
@@ -63,12 +64,12 @@ function InvestigationHeader({
           {detail?.diagnosis_status && (
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${diagnosisStatusStyle(
-                detail.diagnosis_status
+                diagnosisDisplay.effectiveStatus
               )}`}
               title="Diagnostic conclusion status"
             >
               <span className="text-[10px] uppercase tracking-wide opacity-75">Diagnosis:</span>
-              <span>{formatDiagnosisLabel(detail.diagnosis_status)}</span>
+              <span>{diagnosisDisplay.label}</span>
             </span>
           )}
         </div>

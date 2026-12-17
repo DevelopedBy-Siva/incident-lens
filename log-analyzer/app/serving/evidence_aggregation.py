@@ -21,6 +21,13 @@ _NUMERIC_DIAGNOSTIC_KEYS = (
     "db_duration_ms",
     "latency_ms",
     "value",
+    "total",
+    "amount",
+    "available",
+    "quantity",
+    "session_count",
+    "wait_seconds",
+    "elapsed_seconds",
 )
 _NOISY_COMPACT_KEYS = frozenset({"span_id", "service_version"})
 _UUID_OR_HEX_RE = re.compile(
@@ -103,7 +110,9 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
 
     if parsed_json is not None:
         filtered: dict[str, Any] = {}
-        for k, v in parsed_json.items():
+        row_payload = parsed_json.get("row") if isinstance(parsed_json.get("row"), dict) else None
+        source_map = {**{k: v for k, v in parsed_json.items() if k != "row"}, **(row_payload or {})}
+        for k, v in source_map.items():
             if v is None or v == "":
                 continue
             if k in _NOISY_COMPACT_KEYS:
@@ -121,7 +130,7 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
         if not filtered:
             filtered = {
                 k: (v[:197] + "..." if isinstance(v, str) and len(v) > 200 else v)
-                for k, v in list(parsed_json.items())[:8]
+                for k, v in list(source_map.items())[:8]
                 if v not in (None, "")
             }
         compact["data"] = filtered
@@ -136,13 +145,23 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
         if source_type in {"metric", "metrics", "get_metrics"}:
             metric_name = meta.get("metric_name") or meta.get("query")
             metric_value = meta.get("value")
-            if metric_name not in (None, ""):
+            if isinstance(metric_name, dict):
+                metric_name = metric_name.get("__name__") or metric_name.get("name")
+            if isinstance(metric_name, str) and metric_name.strip():
                 compact.setdefault("data", {})["metric"] = metric_name
+            elif isinstance(compact.get("data"), dict) and isinstance(compact["data"].get("metric"), dict):
+                compact["data"].pop("metric", None)
             if metric_value not in (None, ""):
                 try:
                     compact.setdefault("data", {})["value"] = float(metric_value)
                 except (TypeError, ValueError):
                     compact.setdefault("data", {})["value"] = metric_value
+            if meta.get("unit"):
+                compact.setdefault("data", {})["unit"] = meta["unit"]
+            if meta.get("series_peak") is not None:
+                compact.setdefault("data", {})["series_peak"] = meta["series_peak"]
+            if meta.get("series_min") is not None:
+                compact.setdefault("data", {})["series_min"] = meta["series_min"]
         useful_meta = {
             k: v
             for k, v in meta.items()
@@ -162,6 +181,15 @@ def record_pattern_key(rec: EvidenceRecord | Mapping[str, Any]) -> str:
     source = str(rec_dict.get("source") or "")
     meta = rec_dict.get("metadata") if isinstance(rec_dict.get("metadata"), dict) else {}
     parsed = _parse_json_content(rec_dict)
+    if source_type in {"db_record", "db_schema", "db_diagnostic", "db_log", "db_advisor"}:
+        schema_name = str((parsed or {}).get("schema") or meta.get("schema_name") or "").strip()
+        table_name = str((parsed or {}).get("table") or meta.get("table_name") or "").strip()
+        obs_kind = str((parsed or {}).get("observation_kind") or meta.get("observation_kind") or "").strip()
+        status = str(meta.get("status") or ((parsed or {}).get("row") or {}).get("status") or "").strip()
+        if source_type == "db_log":
+            msg = str(((parsed or {}).get("row") or {}).get("event_message") or rec_dict.get("summary") or "")
+            return f"db_log|{source}|{_normalize_message_skeleton(msg)}".lower()
+        return "|".join([source_type, source, schema_name, table_name, obs_kind, status]).lower()
     if parsed is not None:
         level = _normalized_level(parsed, meta)
         event_or_msg = str(
@@ -197,9 +225,11 @@ def find_cross_service_correlation_ids(
             continue
         meta = rec_dict.get("metadata") if isinstance(rec_dict.get("metadata"), dict) else {}
         parsed = _parse_json_content(rec_dict) or {}
+        row = parsed.get("row") if isinstance(parsed.get("row"), dict) else {}
         corr = str(
             parsed.get("correlation_id")
             or parsed.get("correlationId")
+            or row.get("correlation_id")
             or meta.get("correlation_id")
             or meta.get("correlationId")
             or ""
@@ -334,11 +364,16 @@ def aggregate_evidence_records(
         if level:
             summary_obj["severity"] = level
         if parsed0 is not None:
-            for attr in ("event_name", "error_type", "error_code", "downstream", "payment_status", "status_code", "route"):
-                val = parsed0.get(attr)
+            row0 = parsed0.get("row") if isinstance(parsed0.get("row"), dict) else {}
+            merged0 = {**parsed0, **row0}
+            for attr in (
+                "event_name", "error_type", "error_code", "downstream", "payment_status", "status_code", "route",
+                "observation_kind", "schema", "table", "status", "transaction_created_at", "current_observed_status",
+            ):
+                val = merged0.get(attr)
                 if val not in (None, ""):
                     summary_obj[attr] = val
-            msg = str(parsed0.get("message") or parsed0.get("msg") or "").strip()
+            msg = str(merged0.get("message") or merged0.get("msg") or merged0.get("event_message") or merged0.get("title") or "").strip()
             if msg:
                 summary_obj["message"] = msg[:140]
         else:
@@ -348,13 +383,21 @@ def aggregate_evidence_records(
 
         if str(first_rec.get("source_type") or "") in {"metric", "metrics", "get_metrics"}:
             metric_name = meta0.get("metric_name") or meta0.get("query")
-            if metric_name not in (None, ""):
+            if isinstance(metric_name, dict):
+                metric_name = metric_name.get("__name__") or metric_name.get("name")
+            if isinstance(metric_name, str) and metric_name.strip():
                 summary_obj["metric"] = metric_name
             if meta0.get("value") not in (None, ""):
                 try:
                     summary_obj["latest_value"] = float(meta0["value"])
                 except (TypeError, ValueError):
                     summary_obj["latest_value"] = meta0["value"]
+            if meta0.get("unit"):
+                summary_obj["unit"] = meta0["unit"]
+            if meta0.get("series_peak") is not None:
+                summary_obj["series_peak"] = meta0["series_peak"]
+            if meta0.get("series_min") is not None:
+                summary_obj["series_min"] = meta0["series_min"]
 
         if environments:
             summary_obj["environments"] = environments[:3]
@@ -363,6 +406,10 @@ def aggregate_evidence_records(
             summary_obj["last_seen"] = timestamps_sorted[-1]
         if numeric_stats:
             summary_obj["numeric_stats"] = numeric_stats
+            if str(first_rec.get("source_type") or "") not in {"metric", "metrics", "get_metrics"} and any(
+                k in numeric_stats for k in ("elapsed_ms", "duration_ms", "latency_ms", "db_duration_ms")
+            ):
+                summary_obj["numeric_stats_note"] = "retrieved_sample_only_not_percentile"
         if corr_ids:
             summary_obj["correlation_ids"] = corr_ids[:4]
         if trace_ids:

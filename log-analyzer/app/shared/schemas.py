@@ -227,6 +227,37 @@ class ModelInvestigationOutput(BaseModel):
     def _check_disposition(cls, value: str) -> DispositionLevel:
         return _normalize_disposition(value)
 
+    @field_validator("observed_facts", mode="before")
+    @classmethod
+    def _normalize_observed_facts(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
+        if not isinstance(value, list):
+            return value
+        normalized: list[Any] = []
+        for item in value:
+            if isinstance(item, dict):
+                ev_id = str(item.get("id") or item.get("evidence_id") or "").strip()
+                text = str(
+                    item.get("fact")
+                    or item.get("statement")
+                    or item.get("text")
+                    or item.get("summary")
+                    or item.get("description")
+                    or item.get("observation")
+                    or ""
+                ).strip()
+                if ev_id and text:
+                    normalized.append(f"[{ev_id}] {text}" if ev_id not in text else text)
+                elif text:
+                    normalized.append(text)
+                elif ev_id:
+                    normalized.append(f"[{ev_id}]")
+            else:
+                normalized.append(item)
+        return normalized
+
     @field_validator("recommended_remediation", mode="before")
     @classmethod
     def _normalize_recommended_remediation(cls, value: Any) -> Any:

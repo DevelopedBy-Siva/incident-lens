@@ -127,6 +127,13 @@ def endpoint_for_integration(integration: Any) -> str:
     field = _ALLOWED_ENDPOINT_FIELDS.get(str(integration_type))
     if not field:
         raise MCPRuntimeError("Unsupported MCP integration type.")
+    if str(integration_type) == "supabase_mcp":
+        from app.serving.supabase_sql_policy import validate_and_normalize_supabase_config
+
+        try:
+            config = validate_and_normalize_supabase_config(config, require_endpoint=True)
+        except ValueError as exc:
+            raise MCPRuntimeError(str(exc)) from exc
     endpoint = str(config.get(field) or "").strip()
     if not endpoint:
         raise MCPRuntimeError("MCP endpoint is not configured for this integration.")

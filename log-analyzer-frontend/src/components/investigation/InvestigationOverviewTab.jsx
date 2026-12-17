@@ -2,9 +2,11 @@ import React, { useState } from "react";
 import { ChevronDown, ChevronRight, GitPullRequest, ShieldAlert } from "lucide-react";
 import {
   categorizeRemediation,
+  extractCitationsFromText,
   extractPrimaryFindings,
   formatEmbeddedTimestamps,
   groupUncertainties,
+  resolveDiagnosisPresentation,
 } from "../../utils/investigationPresentation";
 
 const MAX_INLINE_CITATIONS = 4;
@@ -77,14 +79,19 @@ function InvestigationOverviewTab({
   const { refsByRawId, recordsByRef } = evidenceIndex;
   const keyFindings = extractPrimaryFindings(report, refsByRawId);
 
-  const summaryText = report.summary
+  const rawSummaryText = report.summary
     ? formatEmbeddedTimestamps(String(report.summary).trim())
     : "";
-  const rootCauseText = report.root_cause
+  const rawRootCauseText = report.root_cause
     ? formatEmbeddedTimestamps(String(report.root_cause).trim())
     : "";
-  const isSupported = detail?.diagnosis_status === "supported" && Boolean(rootCauseText);
-  const isSuspected = detail?.diagnosis_status === "likely" && Boolean(rootCauseText);
+  const summaryParsed = extractCitationsFromText(rawSummaryText, refsByRawId);
+  const rootCauseParsed = extractCitationsFromText(rawRootCauseText, refsByRawId);
+  const summaryText = summaryParsed.cleanText || rawSummaryText;
+  const rootCauseText = rootCauseParsed.cleanText || rawRootCauseText;
+  const diagnosisDisplay = resolveDiagnosisPresentation(detail);
+  const isSupported = diagnosisDisplay.effectiveStatus === "supported";
+  const isSuspected = diagnosisDisplay.effectiveStatus === "likely";
 
   const { capabilityGroups, generalItems } = groupUncertainties(
     report.uncertainties,
@@ -135,25 +142,39 @@ function InvestigationOverviewTab({
           Summary
         </h2>
         <p className="text-[14px] text-neutral-100 leading-6 break-words [overflow-wrap:anywhere]">
-          {displaySummary}
+          <span>{displaySummary}</span>
+          {displaySummary === summaryText && summaryParsed.citations.length > 0 && (
+            <InlineCitationGroup
+              citations={summaryParsed.citations}
+              recordsByRef={recordsByRef}
+              onSelectEvidenceRef={onSelectEvidenceRef}
+              className="ml-1.5"
+            />
+          )}
         </p>
       </section>
 
       {/* 2. Root cause or suspected cause */}
       <section className="space-y-1.5 border-b border-google-border pb-4">
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-          {isSuspected
-            ? "Suspected cause"
-            : isSupported
-            ? "Supported explanation"
-            : "Diagnosis"}
+          {diagnosisDisplay.heading}
         </h2>
         <p className="text-[15px] font-semibold text-white leading-snug break-words [overflow-wrap:anywhere]">
-          {isSupported || isSuspected
-            ? rootCauseText
-            : isFailedRun
-            ? "Investigation did not complete before establishing a root cause."
-            : "Available evidence is insufficient to establish the root cause."}
+          <span>
+            {isSupported || isSuspected
+              ? rootCauseText
+              : isFailedRun
+              ? "Investigation did not complete before establishing a root cause."
+              : "Available evidence is insufficient to establish the root cause."}
+          </span>
+          {(isSupported || isSuspected) && rootCauseParsed.citations.length > 0 && (
+            <InlineCitationGroup
+              citations={rootCauseParsed.citations}
+              recordsByRef={recordsByRef}
+              onSelectEvidenceRef={onSelectEvidenceRef}
+              className="ml-1.5"
+            />
+          )}
         </p>
       </section>
 

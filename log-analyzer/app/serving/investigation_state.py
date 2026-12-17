@@ -50,6 +50,7 @@ class InvestigationState(TypedDict, total=False):
     severity_fallback_rounds: int
     force_final_report: bool
     pending_tool_calls: list[dict[str, Any]]
+    active_tool_names: list[str]
     candidate_output: Optional[ModelInvestigationOutput]
     unavailable_signals: list[str]
     failed_tool_retries: dict[str, int]
@@ -96,6 +97,7 @@ def create_initial_state(
         severity_fallback_rounds=0,
         force_final_report=False,
         pending_tool_calls=[],
+        active_tool_names=[],
         candidate_output=None,
         unavailable_signals=[],
         failed_tool_retries={},

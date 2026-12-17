@@ -208,9 +208,11 @@ def test_agentic_workflow_normal_completion_on_sufficient_evidence():
         chat_model=model,
     )
 
-    # Only the 4 registered read-only tools are bound
+    # Dynamic tool exposure binds only authorized read-only tools (plus optional activate_capabilities)
     bound_tools = model.bind_tools.call_args[0][0]
-    assert tuple(t.name for t in bound_tools) == REGISTERED_TOOL_NAMES
+    assert set(t.name for t in bound_tools).issubset(set(REGISTERED_TOOL_NAMES) | {"activate_capabilities"})
+    first_bound = model.bind_tools.call_args_list[0][0][0]
+    assert len(first_bound) <= len(REGISTERED_TOOL_NAMES)
     assert bound.invoke.call_count == 3
 
     assert isinstance(report, InvestigationReport)
