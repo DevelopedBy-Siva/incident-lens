@@ -258,9 +258,10 @@ def test_phase5_dev_cases_deterministic_behavior():
     # ecom-inc-01: DB connection pool exhaustion (normal evidence)
     db_normal = run_deterministic_investigation(load_scenario("ecom-inc-01"), investigation_id="p5-det-01")
     assert db_normal.execution_status == ExecutionStatus.COMPLETED
-    assert db_normal.diagnosis_status == DiagnosisStatus.SUPPORTED
+    assert db_normal.diagnosis_status == DiagnosisStatus.LIKELY
     assert db_normal.root_cause is not None
-    assert "connection pool" in db_normal.root_cause.lower()
+    assert "unconfirmed" in db_normal.root_cause.lower()
+    assert any("connection pool" in item.lower() for item in db_normal.hypotheses)
     assert len(db_normal.supporting_evidence_ids) >= 3
 
     # ecom-inc-02: DB pool exhaustion (missing evidence) -> must be INCONCLUSIVE
@@ -273,18 +274,20 @@ def test_phase5_dev_cases_deterministic_behavior():
     # ecom-inc-03: Payment credential deploy -> strengthened deterministic rules diagnose 401 + deploy
     pay_det = run_deterministic_investigation(load_scenario("ecom-inc-03"), investigation_id="p5-det-03")
     assert pay_det.execution_status == ExecutionStatus.COMPLETED
-    assert pay_det.diagnosis_status == DiagnosisStatus.SUPPORTED
+    assert pay_det.diagnosis_status == DiagnosisStatus.LIKELY
     assert pay_det.root_cause is not None
-    assert "401" in pay_det.root_cause or "credential" in pay_det.root_cause.lower()
+    assert "unconfirmed" in pay_det.root_cause.lower()
+    assert any("401" in item or "credential" in item.lower() for item in pay_det.hypotheses)
 
     # ecom-inc-05: Redis OOM cascade -> strengthened deterministic rules diagnose Redis OOM
     redis_det = run_deterministic_investigation(load_scenario("ecom-inc-05"), investigation_id="p5-det-05")
     assert redis_det.execution_status == ExecutionStatus.COMPLETED
-    assert redis_det.diagnosis_status == DiagnosisStatus.SUPPORTED
-    assert redis_det.root_cause is not None
-    assert "redis" in redis_det.root_cause.lower() and "oom" in redis_det.root_cause.lower()
+    assert redis_det.diagnosis_status == DiagnosisStatus.LIKELY
+    assert redis_det.root_cause is not None and "unconfirmed" in redis_det.root_cause.lower()
+    assert any("redis" in item.lower() and "oom" in item.lower() for item in redis_det.hypotheses)
 
-    # ecom-inc-13: Payment 401 with get_deployments failed -> must abstain INCONCLUSIVE cleanly
+    # ecom-inc-13: Payment 401 with deployment lookup failed -> must abstain
+    # cleanly without attaching a root cause to an INCONCLUSIVE diagnosis.
     pay_dep_fail = run_deterministic_investigation(load_scenario("ecom-inc-13"), investigation_id="p5-det-13")
     assert pay_dep_fail.execution_status == ExecutionStatus.COMPLETED
     assert pay_dep_fail.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
@@ -766,7 +769,7 @@ def test_invalid_evidence_references_and_malformed_report():
     )
     assert "ev-fabricated-999" not in ref_report.supporting_evidence_ids
     assert "ev-ecom-inc-01-log-04" in ref_report.supporting_evidence_ids
-    assert any("ev-fabricated-999" in h for h in ref_report.hypotheses)
+    assert all("ev-fabricated-999" not in h for h in ref_report.hypotheses)
     assert all("ev-fabricated-999" not in f for f in ref_report.observed_facts)
 
     # 2. Malformed structured output returns graceful FAILED / INCONCLUSIVE fallback

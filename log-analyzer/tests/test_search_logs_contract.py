@@ -13,6 +13,8 @@ from app.data.ingestion.log_source import LogEnvelope
 from app.serving.evidence_provider import GrafanaLiveProvider
 from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.tools import SearchLogsInput, build_investigation_tools
+from app.shared.gemini_interactions import _tool_to_interaction_function
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from app.shared.schemas import IncidentInput
 
 
@@ -43,16 +45,38 @@ def _log(service: str, index: int, level: str, timestamp: datetime, **fields) ->
     )
 
 
-def test_search_logs_contract_accepts_null_one_or_many_levels_and_rejects_none_string():
+def test_search_logs_contract_accepts_omitted_null_sentinels_and_valid_level_filters():
     args = {
         "service": "checkout",
         "time_range": {"start": START.isoformat(), "end": END.isoformat()},
     }
+    assert SearchLogsInput.model_validate(args).severity is None
     assert SearchLogsInput.model_validate({**args, "severity": None}).severity is None
+    assert SearchLogsInput.model_validate({**args, "severity": "None"}).severity is None
+    assert SearchLogsInput.model_validate({**args, "severity": "null"}).severity is None
+    assert SearchLogsInput.model_validate({**args, "severity": []}).severity is None
     assert SearchLogsInput.model_validate({**args, "severity": "WARN"}).severity == ["warn"]
     assert SearchLogsInput.model_validate({**args, "severity": ["WARNING", "ERROR"]}).severity == ["warn", "error"]
-    with pytest.raises(ValidationError):
-        SearchLogsInput.model_validate({**args, "severity": "None"})
+    for malformed in (["error", 2], {"level": "error"}, 4):
+        with pytest.raises(ValidationError):
+            SearchLogsInput.model_validate({**args, "severity": malformed})
+
+
+def test_search_query_keeps_null_like_words_as_legitimate_literal_terms():
+    args = {"service": "checkout", "time_range": {"start": START, "end": END}}
+    for query in ("None", "null", "checkout error"):
+        assert SearchLogsInput.model_validate({**args, "query": query}).query == query
+
+
+def test_provider_tool_schemas_preserve_optional_types_defaults_and_required_arguments():
+    openai = convert_to_openai_tool(SearchLogsInput)["function"]["parameters"]
+    gemini = _tool_to_interaction_function(SearchLogsInput)["parameters"]
+    for schema in (SearchLogsInput.model_json_schema(), openai, gemini):
+        assert schema["required"] == ["service", "time_range"]
+        assert schema["properties"]["query"]["default"] is None
+        assert schema["properties"]["severity"]["default"] is None
+        assert {item.get("type") for item in schema["properties"]["query"]["anyOf"]} == {"string", "null"}
+        assert {item.get("type") for item in schema["properties"]["severity"]["anyOf"]} == {"string", "array", "null"}
 
 
 def test_live_search_prioritizes_incident_warnings_and_errors_and_reports_unknown_total():

@@ -198,7 +198,7 @@ def test_end_to_end_fixture_investigation_and_replay_routes_removed():
         manager.wait_for_investigation(investigation_id, timeout=10.0)
         detail = client.get(f"/investigations/{investigation_id}", headers=headers).json()
         assert detail["status"] == "completed"
-        assert detail["diagnosis_status"] == "supported"
+        assert detail["diagnosis_status"] == "likely"
         assert detail["report"]["root_cause"]
         rejected = client.post(
             "/investigations",

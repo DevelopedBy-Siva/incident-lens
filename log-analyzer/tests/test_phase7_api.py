@@ -167,7 +167,7 @@ def test_create_investigation_poll_progress_session_isolation_and_trace_auth():
         assert detail_res.status_code == 200
         detail = detail_res.json()
         assert detail["status"] == "completed"
-        assert detail["diagnosis_status"] == "supported"
+        assert detail["diagnosis_status"] == "likely"
         assert detail["report"]["root_cause"] is not None
         assert len(detail["tool_events"]) == 28
         assert len(detail["evidence"]) > 0
@@ -258,7 +258,7 @@ def test_interrupted_task_recovery_and_explicit_retry():
         manager.wait_for_investigation(new_id, timeout=10.0)
         completed = client.get(f"/investigations/{new_id}", headers=owner_headers).json()
         assert completed["status"] == "completed"
-        assert completed["diagnosis_status"] == "supported"
+        assert completed["diagnosis_status"] == "likely"
 
         # Completed investigations cannot be retried
         assert client.post(f"/investigations/{new_id}/retry", headers=owner_headers).status_code == 409

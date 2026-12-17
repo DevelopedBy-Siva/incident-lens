@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from app.shared.incident_policy import POLICY_VERSION
 
 try:
+    from langsmith import Client as _LangSmithClient
     from langsmith import trace as _langsmith_trace
+    from langsmith import tracing_context as _langsmith_tracing_context
 except ImportError:  # Keep unit tests importable if langsmith is absent.
+    _LangSmithClient = None
     _langsmith_trace = None
+    _langsmith_tracing_context = None
+
+_ORIG_LANGSMITH_TRACE = _langsmith_trace
 
 
 DEFAULT_LANGSMITH_ENDPOINT = "https://api.smith.langchain.com"
@@ -102,8 +112,14 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _CORRELATION_FIELD_PATTERN = re.compile(
-    r"(?i)(\b(?:request|correlation|trace|span)[_-]?id[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)(\b(?:request|correlation|trace|span|order|payment)[_-]?id[\"']?\s*[:=]\s*[\"']?)"
     r"([A-Za-z0-9_.:-]{4,128})"
+)
+_OPAQUE_ID_PATTERN = re.compile(
+    r"\b(?:ev|call)-[A-Za-z0-9_-]{6,}\b"
+    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+    r"|\b(?=[0-9a-f]*[a-f])[0-9a-f]{16,64}\b",
+    re.IGNORECASE,
 )
 
 
@@ -114,14 +130,19 @@ def sanitize_sensitive_text(
 ) -> str:
     """Scrub credentials, DSNs, bearer tokens, API keys, payment IDs, and PII from strings."""
     # Preserve opaque observability identifiers before the generic PAN scrubber
-    # sees digit-heavy request IDs as payment card numbers.
+    # sees digit-heavy request IDs, UUIDs, or evidence/call IDs as card numbers.
     protected_ids: list[str] = []
 
     def _protect_identifier(match: re.Match[str]) -> str:
         protected_ids.append(match.group(2))
         return f"{match.group(1)}__IL_CORRELATION_ID_{len(protected_ids) - 1}__"
 
+    def _protect_opaque(match: re.Match[str]) -> str:
+        protected_ids.append(match.group(0))
+        return f"__IL_CORRELATION_ID_{len(protected_ids) - 1}__"
+
     cleaned = _CORRELATION_FIELD_PATTERN.sub(_protect_identifier, text)
+    cleaned = _OPAQUE_ID_PATTERN.sub(_protect_opaque, cleaned)
     for secret in extra_secrets:
         token = str(secret or "").strip()
         if len(token) >= 6 and token in cleaned:
@@ -207,8 +228,66 @@ class LangSmithSettings:
     api_key: str | None = field(default=None, repr=False)
 
 
+_LANGSMITH_SETTINGS_CTX: ContextVar[LangSmithSettings | None] = ContextVar(
+    "incidentlens_langsmith_settings",
+    default=None,
+)
+
+
+def resolve_project_langsmith_settings(integrations: Sequence[Any]) -> LangSmithSettings | None:
+    """Build LangSmithSettings from an enabled project LangSmith integration, if configured."""
+    for row in integrations or ():
+        if getattr(row, "integration_type", None) != "langsmith":
+            continue
+        if not bool(getattr(row, "enabled", False)):
+            return None
+        cfg = getattr(row, "config_json", None) or {}
+        if not isinstance(cfg, Mapping):
+            return None
+        api_key = str(cfg.get("api_key") or "").strip() or (
+            os.getenv("LANGSMITH_API_KEY") or os.getenv("LANGCHAIN_API_KEY") or ""
+        ).strip()
+        if not api_key:
+            return None
+        project = (
+            str(cfg.get("project") or "").strip()
+            or os.getenv("LANGSMITH_PROJECT")
+            or os.getenv("LANGCHAIN_PROJECT")
+            or DEFAULT_LANGSMITH_PROJECT
+        ).strip() or DEFAULT_LANGSMITH_PROJECT
+        endpoint = (
+            str(cfg.get("endpoint") or "").strip()
+            or os.getenv("LANGSMITH_ENDPOINT")
+            or os.getenv("LANGCHAIN_ENDPOINT")
+            or DEFAULT_LANGSMITH_ENDPOINT
+        ).strip() or DEFAULT_LANGSMITH_ENDPOINT
+        return LangSmithSettings(
+            enabled=True,
+            project=project,
+            endpoint=endpoint,
+            api_key=api_key,
+        )
+    return None
+
+
+@contextmanager
+def langsmith_tracing_scope(settings: LangSmithSettings | None) -> Iterator[None]:
+    """Bind per-investigation LangSmith settings on the current execution context."""
+    if settings is None:
+        yield
+        return
+    token = _LANGSMITH_SETTINGS_CTX.set(settings)
+    try:
+        yield
+    finally:
+        _LANGSMITH_SETTINGS_CTX.reset(token)
+
+
 def configured_langsmith_settings() -> LangSmithSettings:
-    """Load LangSmith settings from environment variables."""
+    """Load LangSmith settings from active investigation context or environment variables."""
+    scoped = _LANGSMITH_SETTINGS_CTX.get()
+    if scoped is not None:
+        return scoped
     enabled = _enabled(os.getenv("LANGSMITH_TRACING")) or _enabled(
         os.getenv("LANGCHAIN_TRACING_V2")
     )
@@ -231,6 +310,67 @@ def configured_langsmith_settings() -> LangSmithSettings:
         endpoint=endpoint,
         api_key=api_key,
     )
+
+
+@lru_cache(maxsize=8)
+def _cached_langsmith_client(endpoint: str, api_key: str) -> Any:
+    if _LangSmithClient is None:
+        return None
+    return _LangSmithClient(api_url=endpoint, api_key=api_key)
+
+
+def _client_for_settings(settings: LangSmithSettings) -> Any:
+    if not (settings.enabled and settings.api_key):
+        return None
+    if _langsmith_trace is not _ORIG_LANGSMITH_TRACE:
+        return None
+    try:
+        return _cached_langsmith_client(settings.endpoint, settings.api_key)
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=1)
+def resolve_code_revision() -> tuple[str, bool | None]:
+    """Return lightweight (code_revision, code_dirty) build metadata without secrets."""
+    env_sha = ""
+    for env_key in ("INCIDENTLENS_GIT_SHA", "CODE_REVISION", "GIT_SHA", "GITHUB_SHA"):
+        candidate = (os.getenv(env_key) or "").strip()
+        if candidate and candidate.lower() != "unknown":
+            env_sha = candidate
+            break
+    env_dirty_raw = os.getenv("INCIDENTLENS_GIT_DIRTY") or os.getenv("GIT_DIRTY")
+    env_dirty: bool | None = None
+    if env_dirty_raw is not None and env_dirty_raw.strip():
+        env_dirty = env_dirty_raw.strip().lower() in {"1", "true", "yes", "dirty"}
+    if env_sha:
+        return env_sha[:40], env_dirty
+
+    repo_root = Path(__file__).resolve().parents[3]
+    try:
+        rev_proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        sha = rev_proc.stdout.strip() if rev_proc.returncode == 0 else ""
+        if not sha:
+            return "unknown", None
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else None
+        return sha[:40], dirty
+    except Exception:
+        return "unknown", None
 
 
 def sanitize_trace_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -309,15 +449,28 @@ def trace_workflow(
         return
 
     sanitized_inputs = _sanitize_value(inputs) if inputs is not None else None
-    with _langsmith_trace(
-        name=workflow_name,
-        run_type=run_type,  # type: ignore[arg-type]
-        project_name=settings.project,
-        inputs=sanitized_inputs,
-        tags=config["tags"],
-        metadata=config["metadata"],
-    ) as run:
-        yield run
+    client = _client_for_settings(settings)
+    trace_kwargs: dict[str, Any] = {
+        "name": workflow_name,
+        "run_type": run_type,
+        "project_name": settings.project,
+        "inputs": sanitized_inputs,
+        "tags": config["tags"],
+        "metadata": config["metadata"],
+    }
+    if client is not None:
+        trace_kwargs["client"] = client
+    if _langsmith_tracing_context is not None and client is not None:
+        with _langsmith_tracing_context(
+            enabled=True,
+            client=client,
+            project_name=settings.project,
+        ):
+            with _langsmith_trace(**trace_kwargs) as run:
+                yield run
+    else:
+        with _langsmith_trace(**trace_kwargs) as run:
+            yield run
 
 
 @dataclass
@@ -386,14 +539,18 @@ def trace_tool_call(
         return
 
     sanitized_inputs = _sanitize_value(dict(arguments or {}))
-    with _langsmith_trace(
-        name=tool_name,
-        run_type="tool",
-        project_name=settings.project,
-        inputs=sanitized_inputs,
-        tags=[workflow_name, tool_name],
-        metadata=metadata,
-    ) as run:
+    client = _client_for_settings(settings)
+    trace_kwargs: dict[str, Any] = {
+        "name": tool_name,
+        "run_type": "tool",
+        "project_name": settings.project,
+        "inputs": sanitized_inputs,
+        "tags": [workflow_name, tool_name],
+        "metadata": metadata,
+    }
+    if client is not None:
+        trace_kwargs["client"] = client
+    with _langsmith_trace(**trace_kwargs) as run:
         yield ToolTraceHandle(run=run)
 
 
@@ -426,12 +583,16 @@ def trace_stage(
         return
 
     sanitized_inputs = _sanitize_value(dict(inputs or {})) if inputs is not None else None
-    with _langsmith_trace(
-        name=stage_name,
-        run_type=run_type,  # type: ignore[arg-type]
-        project_name=settings.project,
-        inputs=sanitized_inputs,
-        tags=[workflow_name, stage_name],
-        metadata=metadata,
-    ) as run:
+    client = _client_for_settings(settings)
+    trace_kwargs: dict[str, Any] = {
+        "name": stage_name,
+        "run_type": run_type,
+        "project_name": settings.project,
+        "inputs": sanitized_inputs,
+        "tags": [workflow_name, stage_name],
+        "metadata": metadata,
+    }
+    if client is not None:
+        trace_kwargs["client"] = client
+    with _langsmith_trace(**trace_kwargs) as run:
         yield run

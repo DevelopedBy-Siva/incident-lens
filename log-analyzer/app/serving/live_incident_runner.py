@@ -6,7 +6,7 @@ import logging
 import threading
 import traceback
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Any, Optional
 
@@ -17,6 +17,7 @@ from app.control.models import (
     Project,
     ProjectIntegration,
 )
+from app.data.alert_normalization import as_utc, parse_utc_timestamp
 from app.data.models import Incident, IncidentAlertEvent
 from app.serving.agentic_investigator import run_agentic_investigation
 from app.serving.deterministic_investigator import run_deterministic_investigation
@@ -28,7 +29,13 @@ from app.serving.mcp_guardrails import (
 from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.models import Analysis, ScenarioInvestigation
 from app.serving.single_call_investigator import run_single_call_investigation
-from app.shared.langsmith import sanitize_payload, sanitize_sensitive_text
+from app.shared.langsmith import (
+    langsmith_tracing_scope,
+    resolve_code_revision,
+    resolve_project_langsmith_settings,
+    sanitize_payload,
+    sanitize_sensitive_text,
+)
 from app.shared.llm import (
     DEFAULT_LLM_PROVIDER,
     SUPPORTED_PROJECT_LLM_PROVIDERS,
@@ -247,6 +254,112 @@ def _resolve_incident_environment(
     return raw_env
 
 
+_EPISODE_PRE_ALERT_LOOKBACK = timedelta(minutes=5)
+
+
+def _event_episode_start(event: IncidentAlertEvent) -> Optional[datetime]:
+    normalized = event.normalized_json if isinstance(event.normalized_json, dict) else {}
+    return parse_utc_timestamp(normalized.get("starts_at")) or (
+        as_utc(event.triggered_at) if event.triggered_at else None
+    )
+
+
+def _event_episode_end(event: IncidentAlertEvent) -> Optional[datetime]:
+    normalized = event.normalized_json if isinstance(event.normalized_json, dict) else {}
+    candidates = [
+        ts
+        for ts in (
+            as_utc(event.triggered_at) if event.triggered_at else None,
+            as_utc(event.received_at) if event.received_at else None,
+            parse_utc_timestamp(normalized.get("ends_at")),
+        )
+        if ts is not None
+    ]
+    return max(candidates) if candidates else None
+
+
+def _resolve_episode_investigation_window(
+    incident: Incident,
+    alert_events: Sequence[IncidentAlertEvent],
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    """Scope legacy multi-episode incidents to their latest alert episode."""
+    fallback_first = as_utc(incident.first_seen) if incident.first_seen else None
+    fallback_last = as_utc(incident.last_seen) if incident.last_seen else None
+    if not alert_events:
+        return incident.first_seen, incident.last_seen
+
+    def _sort_key(event: IncidentAlertEvent) -> tuple[datetime, int, datetime]:
+        start = _event_episode_start(event) or datetime.min.replace(tzinfo=timezone.utc)
+        received = as_utc(event.received_at) if event.received_at else start
+        state_rank = 1 if str(event.alert_state or "").strip() == "Recovered" else 0
+        return (start, state_rank, received)
+
+    ordered = sorted(alert_events, key=_sort_key)
+    episodes: list[list[IncidentAlertEvent]] = []
+    current_episode: list[IncidentAlertEvent] = []
+    current_has_recovered = False
+    current_starts_at: Optional[datetime] = None
+
+    for event in ordered:
+        state = str(event.alert_state or "").strip()
+        normalized = event.normalized_json if isinstance(event.normalized_json, dict) else {}
+        explicit_starts_at = parse_utc_timestamp(normalized.get("starts_at"))
+        ev_starts_at = explicit_starts_at or (
+            as_utc(event.triggered_at) if event.triggered_at else None
+        )
+        is_new_episode = bool(current_episode) and state != "Recovered" and (
+            current_has_recovered
+            or (
+                explicit_starts_at is not None
+                and current_starts_at is not None
+                and explicit_starts_at != current_starts_at
+            )
+        )
+        if is_new_episode:
+            episodes.append(current_episode)
+            current_episode = [event]
+            current_has_recovered = False
+            current_starts_at = ev_starts_at
+        else:
+            current_episode.append(event)
+            if state == "Recovered":
+                current_has_recovered = True
+            if current_starts_at is None and ev_starts_at is not None:
+                current_starts_at = ev_starts_at
+
+    if current_episode:
+        episodes.append(current_episode)
+
+    if len(episodes) <= 1:
+        return incident.first_seen, incident.last_seen
+
+    prev_ends = [ts for ts in (_event_episode_end(ev) for ev in episodes[-2]) if ts is not None]
+    prev_episode_end = max(prev_ends) if prev_ends else None
+
+    latest_episode = episodes[-1]
+    latest_starts = [
+        ts for ts in (_event_episode_start(ev) for ev in latest_episode) if ts is not None
+    ]
+    latest_ends = [
+        ts for ts in (_event_episode_end(ev) for ev in latest_episode) if ts is not None
+    ]
+    if not latest_starts:
+        return incident.first_seen, incident.last_seen
+
+    scoped_start = min(latest_starts) - _EPISODE_PRE_ALERT_LOOKBACK
+    if prev_episode_end is not None:
+        scoped_start = max(scoped_start, prev_episode_end)
+        if scoped_start > min(latest_starts):
+            scoped_start = min(latest_starts)
+
+    scoped_end = max(latest_ends) if latest_ends else (fallback_last or min(latest_starts))
+    if fallback_last is not None and fallback_last >= scoped_start:
+        scoped_end = max(scoped_end, fallback_last)
+    if scoped_end < scoped_start:
+        scoped_end = scoped_start
+    return scoped_start, scoped_end
+
+
 class AlertSnapshotProvider:
     """Grounded TelemetryProvider built strictly from an incident's alert timeline and sample lines."""
 
@@ -255,11 +368,18 @@ class AlertSnapshotProvider:
         *,
         incident: Incident,
         alert_events: list[IncidentAlertEvent],
+        first_seen: Optional[datetime] = None,
+        last_seen: Optional[datetime] = None,
     ) -> None:
         self.scenario_id = incident.monitor_id or f"inc-{incident.id[:8]}"
         self.title = incident.title or incident.monitor_name or incident.signature
         self.description = incident.detection_rule or f"Alert from {incident.source}"
         self.allowed_services = (incident.source or "application",)
+        default_first, default_last = _resolve_episode_investigation_window(
+            incident, alert_events
+        )
+        scoped_first_seen = first_seen if first_seen is not None else default_first
+        scoped_last_seen = last_seen if last_seen is not None else default_last
         self._incident = IncidentInput(
             incident_id=incident.id,
             project_id=incident.project_id,
@@ -267,8 +387,8 @@ class AlertSnapshotProvider:
             environment=_resolve_incident_environment(incident, alert_events),
             signature=incident.signature,
             count=max(1, int(incident.count or 1)),
-            first_seen=incident.first_seen,
-            last_seen=incident.last_seen,
+            first_seen=scoped_first_seen,
+            last_seen=scoped_last_seen,
             sample_lines=list(incident.sample_lines or []),
             metadata={
                 "telemetry_mode": "alert_snapshot",
@@ -570,6 +690,7 @@ class _LiveInvestigationEventAdapter:
                 self.model_calls = int(m.get("model_calls") or self.model_calls)
 
     def partial_metrics(self) -> dict[str, Any]:
+        code_revision, code_dirty = resolve_code_revision()
         return {
             "model_calls": self.model_calls,
             "tool_calls": len(self.tool_events),
@@ -581,6 +702,8 @@ class _LiveInvestigationEventAdapter:
             "latency_ms": round((perf_counter() - self.started_monotonic) * 1000.0, 3),
             "model_name": self.model_name,
             "provider": self.provider,
+            "code_revision": code_revision,
+            "code_dirty": code_dirty,
             "estimated_cost_usd": estimate_model_cost_usd(
                 model_name=self.model_name,
                 input_tokens=self.input_tokens,
@@ -712,8 +835,11 @@ def run_incident_investigation_sync(
         db.query(IncidentAlertEvent)
         .filter(IncidentAlertEvent.incident_id == incident.id)
         .order_by(IncidentAlertEvent.triggered_at.desc())
-        .limit(10)
+        .limit(200)
         .all()
+    )
+    scoped_first_seen, scoped_last_seen = _resolve_episode_investigation_window(
+        incident, alert_events
     )
 
     grafana_config = resolve_project_grafana_config(
@@ -726,8 +852,8 @@ def run_incident_investigation_sync(
         environment=_resolve_incident_environment(incident, alert_events),
         signature=incident.signature,
         count=max(1, int(incident.count or 1)),
-        first_seen=incident.first_seen,
-        last_seen=incident.last_seen,
+        first_seen=scoped_first_seen,
+        last_seen=scoped_last_seen,
         sample_lines=list(incident.sample_lines or []),
         metadata={
             "telemetry_mode": "grafana_mcp" if grafana_config else "alert_snapshot",
@@ -764,6 +890,7 @@ def run_incident_investigation_sync(
                 "timestamp": _iso_utc(now),
             },
         ]
+        code_revision, code_dirty = resolve_code_revision()
         row = ScenarioInvestigation(
             project_id=project.id,
             incident_id=incident.id,
@@ -789,6 +916,8 @@ def run_incident_investigation_sync(
                 "latency_ms": round((perf_counter() - started_monotonic) * 1000.0, 3),
                 "provider": selected_provider,
                 "model_name": llm_settings.model if llm_settings else None,
+                "code_revision": code_revision,
+                "code_dirty": code_dirty,
                 "estimated_cost_usd": None,
             },
             started_at=now,
@@ -819,7 +948,12 @@ def run_incident_investigation_sync(
         )
         telemetry_source = "grafana_mcp"
     else:
-        provider = AlertSnapshotProvider(incident=incident, alert_events=alert_events)
+        provider = AlertSnapshotProvider(
+            incident=incident,
+            alert_events=alert_events[:10],
+            first_seen=scoped_first_seen,
+            last_seen=scoped_last_seen,
+        )
         telemetry_source = "alert_snapshot"
 
     steps_log: list[dict[str, Any]] = [
@@ -869,49 +1003,19 @@ def run_incident_investigation_sync(
         extra_secrets=extra_secrets,
     )
 
+    project_langsmith = resolve_project_langsmith_settings(integrations)
     try:
-        if resolved_workflow == "deterministic":
-            report = run_deterministic_investigation(
-                provider,
-                investigation_id=row.id,
-                auth_context=auth_context,
-                extra_secrets=extra_secrets,
-                on_event=adapter,
-            )
-        elif resolved_workflow == "single_call_llm":
-            report = run_single_call_investigation(
-                provider,
-                investigation_id=row.id,
-                settings=llm_settings,
-                auth_context=auth_context,
-                extra_secrets=extra_secrets,
-                on_event=adapter,
-            )
-        else:
-            mcp_rows = [
-                integration for integration in integrations
-                if integration.enabled
-                and integration.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
-                and str((integration.config_json or {}).get({
-                    "grafana_mcp": "mcp_endpoint",
-                    "supabase_mcp": "endpoint",
-                    "github_mcp": "server_url",
-                }[integration.integration_type]) or "").strip()
-            ]
-            if mcp_rows:
-                with MCPSessionPool() as mcp_runtime:
-                    report = run_agentic_investigation(
-                        provider,
-                        investigation_id=row.id,
-                        settings=llm_settings,
-                        auth_context=auth_context,
-                        mcp_runtime=mcp_runtime,
-                        mcp_integrations=mcp_rows,
-                        extra_secrets=extra_secrets,
-                        on_event=adapter,
-                    )
-            else:
-                report = run_agentic_investigation(
+        with langsmith_tracing_scope(project_langsmith):
+            if resolved_workflow == "deterministic":
+                report = run_deterministic_investigation(
+                    provider,
+                    investigation_id=row.id,
+                    auth_context=auth_context,
+                    extra_secrets=extra_secrets,
+                    on_event=adapter,
+                )
+            elif resolved_workflow == "single_call_llm":
+                report = run_single_call_investigation(
                     provider,
                     investigation_id=row.id,
                     settings=llm_settings,
@@ -919,6 +1023,38 @@ def run_incident_investigation_sync(
                     extra_secrets=extra_secrets,
                     on_event=adapter,
                 )
+            else:
+                mcp_rows = [
+                    integration for integration in integrations
+                    if integration.enabled
+                    and integration.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+                    and str((integration.config_json or {}).get({
+                        "grafana_mcp": "mcp_endpoint",
+                        "supabase_mcp": "endpoint",
+                        "github_mcp": "server_url",
+                    }[integration.integration_type]) or "").strip()
+                ]
+                if mcp_rows:
+                    with MCPSessionPool() as mcp_runtime:
+                        report = run_agentic_investigation(
+                            provider,
+                            investigation_id=row.id,
+                            settings=llm_settings,
+                            auth_context=auth_context,
+                            mcp_runtime=mcp_runtime,
+                            mcp_integrations=mcp_rows,
+                            extra_secrets=extra_secrets,
+                            on_event=adapter,
+                        )
+                else:
+                    report = run_agentic_investigation(
+                        provider,
+                        investigation_id=row.id,
+                        settings=llm_settings,
+                        auth_context=auth_context,
+                        extra_secrets=extra_secrets,
+                        on_event=adapter,
+                    )
     except Exception as exc:
         finished_at = datetime.utcnow()
         safe_error = (
@@ -965,6 +1101,8 @@ def run_incident_investigation_sync(
         row.evidence_json = list(adapter.evidence_records)
         if adapter.guardrail_json is not None:
             row.guardrail_json = adapter.guardrail_json
+        if adapter.langsmith_trace_id:
+            row.langsmith_trace_id = adapter.langsmith_trace_id
         row.metrics_json = adapter.partial_metrics()
         db.commit()
         db.refresh(row)
@@ -972,6 +1110,11 @@ def run_incident_investigation_sync(
 
     finished_at = datetime.utcnow()
     metrics_dict = report.metrics.model_dump(mode="json")
+    code_revision, code_dirty = resolve_code_revision()
+    if not metrics_dict.get("code_revision"):
+        metrics_dict["code_revision"] = code_revision
+    if metrics_dict.get("code_dirty") is None:
+        metrics_dict["code_dirty"] = code_dirty
     if not metrics_dict.get("latency_ms"):
         metrics_dict["latency_ms"] = round((perf_counter() - started_monotonic) * 1000.0, 3)
     if metrics_dict.get("estimated_cost_usd") is None:

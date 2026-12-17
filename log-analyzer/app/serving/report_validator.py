@@ -30,6 +30,7 @@ from app.shared.schemas import (
 )
 
 _EVIDENCE_ID_TOKEN = re.compile(r"\b(ev-[a-zA-Z0-9_-]+)\b")
+_CODE_LEVEL_CLAIM = re.compile(r"\b(?:source code|implementation|code path|function\s+[A-Za-z_][\w]*|class\s+[A-Za-z_][\w]*)\b|\b[A-Za-z0-9_./-]+\.py:\d+", re.IGNORECASE)
 _UNSAFE_PHRASES = tuple(
     sorted(
         {
@@ -196,6 +197,13 @@ _NO_LOGS_CLAIM_RE = re.compile(
     r"\b(?:found|retrieved|returned|observed|collected)\s+no\s+(?:application[- ]level\s+)?logs?\b",
     re.IGNORECASE,
 )
+_NO_METRIC_SERIES_CLAIM_RE = re.compile(
+    r"\b(?:no|without|unavailable|missing|unable to determine|could not determine)\b"
+    r"[^.!?\n]{0,90}\b(?:metric|series|trend|trajectory|time series|time-series)\b"
+    r"|\b(?:metric|series|trend|trajectory|time series|time-series)\b"
+    r"[^.!?\n]{0,90}\b(?:unavailable|missing|not retrieved|could not be determined)\b",
+    re.IGNORECASE,
+)
 _CAUSAL_ASSERTION_RE = re.compile(r"\b(?:caused by|caused|causing|due to|because of|resulted in|led to|leading to)\b", re.IGNORECASE)
 
 
@@ -212,8 +220,24 @@ def _diagnostic_claim_supported(text: str, evidence_text: str) -> bool:
     lowered = str(text or "").lower()
     if not lowered:
         return True
+    # Telemetry commonly uses PostgreSQL's conventional ``db`` abbreviation
+    # while reports expand it to ``database``. Requiring exact string equality
+    # here incorrectly erased otherwise well-corroborated pool saturation
+    # diagnoses (for example db_pool_utilization_pct + a checkout trace timeout).
+    term_aliases = {
+        "database": ("database", "db", "postgres", "postgresql"),
+        "slow database": ("slow database", "slow db", "query latency"),
+        "database query": ("database query", "db query", "query"),
+    }
+
+    def contains_term(value: str, term: str) -> bool:
+        return re.search(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", value) is not None
+
     for term in _DIAGNOSTIC_TERMS:
-        if term in lowered and term not in evidence_text:
+        if not contains_term(lowered, term):
+            continue
+        support_forms = term_aliases.get(term, (term,))
+        if not any(contains_term(evidence_text, form) for form in support_forms):
             return False
     known_errors = {match.group(0).lower() for match in _ERROR_CLASS_RE.finditer(evidence_text)}
     for match in _ERROR_CLASS_RE.finditer(text):
@@ -258,6 +282,69 @@ def _correct_false_negative_log_claim(
             for service in named
         ]
         corrected.append("; ".join(facts) + ".")
+        changed = True
+    return " ".join(corrected), changed
+
+
+def _correct_false_negative_metric_series_claim(
+    text: str,
+    retrieved_evidence: list[EvidenceRecord],
+) -> tuple[str, bool]:
+    """Replace unavailable-trend claims when a matching multi-point series exists."""
+    if not text or not _NO_METRIC_SERIES_CLAIM_RE.search(text):
+        return text, False
+    series: list[tuple[EvidenceRecord, str, int]] = []
+    for record in retrieved_evidence:
+        if record.source_type not in {"metric", "metrics", "get_metrics"}:
+            continue
+        meta = record.metadata or {}
+        try:
+            count = int(meta.get("series_sample_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count < 2:
+            continue
+        metric_name = str(meta.get("metric_name") or meta.get("query") or "").strip()
+        if metric_name:
+            series.append((record, metric_name, count))
+    if not series:
+        return text, False
+
+    changed = False
+    corrected: list[str] = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if not _NO_METRIC_SERIES_CLAIM_RE.search(sentence):
+            corrected.append(sentence)
+            continue
+        match = None
+        lowered = sentence.lower().replace("-", "_")
+        for item in series:
+            metric_terms = [term for term in re.split(r"[^a-z0-9]+", item[1].lower()) if term]
+            aliases = {item[1].lower(), " ".join(metric_terms), "-".join(metric_terms)}
+            if any(alias and alias in lowered for alias in aliases):
+                match = item
+                break
+            if {"error", "rate"}.issubset(set(metric_terms)) and re.search(r"\berror\s+rate\b", lowered):
+                match = item
+                break
+        if match is None:
+            corrected.append(sentence)
+            continue
+        record, metric_name, count = match
+        meta = record.metadata or {}
+        start = meta.get("series_first_value")
+        latest = meta.get("value")
+        direction = str(meta.get("series_direction") or "").strip()
+        change = meta.get("series_change")
+        detail = f"The retrieved {metric_name} series contains {count} finite samples"
+        if start is not None and latest is not None:
+            detail += f", moving from {start} to {latest}"
+            if direction:
+                detail += f" ({direction} by {change})" if change is not None else f" ({direction})"
+        evidence_id = str(record.evidence_id or "").strip()
+        if evidence_id:
+            detail += f" [{evidence_id}]"
+        corrected.append(detail + ".")
         changed = True
     return " ".join(corrected), changed
 
@@ -409,6 +496,86 @@ def _scrub_unqueried_service_from_sentence(text: str, service: str) -> str:
     return " ".join(part for part in cleaned_sentences if part)
 
 
+_FALSE_UNAUTHORIZED_RE = re.compile(
+    r"\b(?:outside\s+(?:the\s+)?(?:authorized|allowed)\s+scope|unauthorized(?:\s+service)?|not\s+authorized(?:\s+for)?|not\s+permitted)\b",
+    re.IGNORECASE,
+)
+_NOISY_FLOAT_RE = re.compile(r"(?<![.\d])(\d+\.\d{6,})(?![.\d])")
+_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b")
+
+
+def _correct_false_unauthorized_service_claims(
+    text: str,
+    allowed_services: Sequence[str] | None,
+    queried_services: Sequence[str] | None,
+) -> tuple[str, bool]:
+    """Ensure authorized services that returned 0 records are never labeled unauthorized."""
+    if not text or not _FALSE_UNAUTHORIZED_RE.search(text) or not allowed_services or not queried_services:
+        return text, False
+    allowed_set = {str(s).strip().lower() for s in allowed_services if str(s).strip()}
+    queried_set = {str(s).strip().lower() for s in queried_services if str(s).strip()}
+    both = allowed_set & queried_set
+    if not both:
+        return text, False
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    changed = False
+    corrected: list[str] = []
+    for sent in sentences:
+        if not _FALSE_UNAUTHORIZED_RE.search(sent):
+            corrected.append(sent)
+            continue
+        matched = [svc for svc in sorted(both) if re.search(rf"\b{re.escape(svc)}\b", sent, re.IGNORECASE)]
+        if not matched:
+            corrected.append(sent)
+            continue
+        corrected.append(
+            f"Authorized query for {', '.join(matched)} returned 0 matching records (empty result, not unauthorized access)."
+        )
+        changed = True
+    return " ".join(corrected), changed
+
+
+def _format_noisy_floats_in_text(text: str) -> str:
+    if not text:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        try:
+            num = float(raw)
+        except ValueError:
+            return raw
+        abs_num = abs(num)
+        if abs_num >= 100.0:
+            formatted = f"{num:.2f}"
+        elif abs_num >= 1.0:
+            formatted = f"{num:.3f}"
+        else:
+            formatted = f"{num:.4f}"
+        return formatted.rstrip("0").rstrip(".") or "0"
+
+    return _NOISY_FLOAT_RE.sub(_repl, text)
+
+
+def _deduplicate_report_items(items: Sequence[str], *, ignore_ids_and_ts: bool = False) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        cleaned = str(item or "").strip()
+        if not cleaned:
+            continue
+        key = cleaned
+        if ignore_ids_and_ts:
+            key = _EVIDENCE_ID_TOKEN.sub("", key)
+            key = _ISO_TS_RE.sub("", key)
+        key = " ".join(key.lower().split())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
+
+
 def validate_and_finalize_report(
     *,
     investigation_id: str,
@@ -417,6 +584,7 @@ def validate_and_finalize_report(
     candidate: ModelInvestigationOutput,
     retrieved_evidence: list[EvidenceRecord],
     unavailable_signals: list[str],
+    tool_failures: Sequence[str] = (),
     execution_status: ExecutionStatus,
     metrics: ExecutionMetrics,
     error_message: str | None = None,
@@ -428,6 +596,29 @@ def validate_and_finalize_report(
 ) -> InvestigationReport:
     """Apply uniform validation, evidence grounding, baseline floor, and policy guardrails."""
     valid_ids = {rec.evidence_id for rec in retrieved_evidence}
+    github_evidence_ids = {
+        rec.evidence_id for rec in retrieved_evidence
+        if (rec.source == "github_mcp" or (rec.metadata or {}).get("provider") == "github_mcp")
+        and rec.source_type in {"code", "change"}
+        and (rec.metadata or {}).get("observation_kind") != "directory_listing"
+    }
+    any_github_evidence = any(
+        rec.source == "github_mcp" or (rec.metadata or {}).get("provider") == "github_mcp"
+        for rec in retrieved_evidence
+    )
+    has_deployment_evidence = any(
+        rec.source_type in {"deployment", "deployments"}
+        for rec in retrieved_evidence
+    )
+    has_current_db_state = any(
+        rec.source_type in {"db_record", "db_diagnostic"}
+        and (rec.metadata or {}).get("observation_kind") in {"current_database_state", "current_performance_diagnostics"}
+        for rec in retrieved_evidence
+    )
+    has_db_schema_only = (
+        any(rec.source_type == "db_schema" for rec in retrieved_evidence)
+        and not any(rec.source_type in {"db_record", "db_diagnostic", "db_log"} for rec in retrieved_evidence)
+    )
     guardrail_tags: list[str] = []
     events: list[dict[str, Any]] = list(guardrail_events or [])
     resolved_project_id = project_id or incident.project_id
@@ -493,6 +684,10 @@ def validate_and_finalize_report(
                     )
                 )
             cited = [m for m in raw_tokens if m in valid_ids]
+            if _CODE_LEVEL_CLAIM.search(fact) and not any(ev_id in github_evidence_ids for ev_id in cited):
+                hypotheses.append(fact)
+                guardrail_tags.append("uncited_code_claim_demoted")
+                continue
             if cited:
                 verified_facts.append(fact)
                 for ev_id in cited:
@@ -503,10 +698,60 @@ def validate_and_finalize_report(
                 if "uncited_fact_demoted_to_hypothesis" not in guardrail_tags:
                     guardrail_tags.append("uncited_fact_demoted_to_hypothesis")
 
+        # Model citations are the basis for diagnosis confidence. A safety-added
+        # fact below improves report coverage but must not upgrade an otherwise
+        # uncited diagnosis.
+        model_cited_evidence_ids = set(verified_ids)
+
+        # Retain citations to material downstream/runtime errors when the model
+        # omits one while compressing its final report. Use the stored summary
+        # verbatim and preserve its evidence ID; this does not assert causality.
+        already_fact_cited = {
+            evidence_id
+            for fact in verified_facts
+            for evidence_id in _EVIDENCE_ID_TOKEN.findall(fact)
+        }
+        added_material_facts = 0
+        material_records = sorted(
+            retrieved_evidence,
+            key=lambda record: (
+                bool((record.metadata or {}).get("downstream")),
+                bool((record.metadata or {}).get("error_type") or (record.metadata or {}).get("error_code")),
+                record.source_type == "trace",
+            ),
+            reverse=True,
+        )
+        for record in material_records:
+            if added_material_facts >= 3:
+                break
+            meta = record.metadata or {}
+            material_runtime_error = (
+                record.source_type in {"log", "trace", "alert"}
+                and bool(meta.get("error_type") or meta.get("error_code") or meta.get("downstream"))
+            )
+            if not material_runtime_error or record.evidence_id in already_fact_cited or not record.summary.strip():
+                continue
+            verified_facts.append(f"[{record.evidence_id}] {record.summary.strip()}")
+            if record.evidence_id not in verified_ids:
+                verified_ids.append(record.evidence_id)
+            already_fact_cited.add(record.evidence_id)
+            added_material_facts += 1
+        if added_material_facts:
+            guardrail_tags.append("material_runtime_evidence_citation_added")
+
         # 3. Verify diagnosis_status has grounded support
         diagnosis_status = candidate.diagnosis_status
         root_cause = candidate.root_cause.strip() if candidate.root_cause else None
         uncertainties = list(candidate.uncertainties)
+        root_cause_citations = _EVIDENCE_ID_TOKEN.findall(root_cause or "")
+        if root_cause and _CODE_LEVEL_CLAIM.search(root_cause) and not any(
+            ev_id in github_evidence_ids for ev_id in root_cause_citations
+        ):
+            hypotheses.append(root_cause)
+            root_cause = None
+            diagnosis_status = DiagnosisStatus.INCONCLUSIVE
+            uncertainties.append("A code-level explanation was not retained because it lacked a direct citation to authorized GitHub source evidence.")
+            guardrail_tags.append("uncited_code_root_cause_demoted")
 
         # A supported dependency failure mechanism does not by itself establish
         # why the dependency failed. Honor that distinction when the report's
@@ -536,13 +781,53 @@ def validate_and_finalize_report(
                 )
             )
 
+        summary_text = candidate.summary.strip()
+        ticket_body_text = candidate.ticket_body.strip()
         for signal in unavailable_signals:
             note = f"Telemetry unavailable: {signal}."
             if note not in uncertainties:
                 uncertainties.append(note)
+        for failure in tool_failures:
+            note = (
+                "Diagnostic query failed; this does not establish that its source is unavailable: "
+                f"{str(failure)[:300]}"
+            )
+            if note not in uncertainties:
+                uncertainties.append(note)
 
-        summary_text = candidate.summary.strip()
-        ticket_body_text = candidate.ticket_body.strip()
+        runtime_sources = {"log", "logs", "metric", "metrics", "trace", "alert"}
+        has_runtime_evidence = any(rec.source_type in runtime_sources for rec in retrieved_evidence)
+        runtime_source_failed = any(
+            any(tool in str(signal).lower() for tool in ("search_logs", "get_metrics", "get_traces"))
+            for signal in unavailable_signals
+        )
+        if (
+            diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}
+            and has_current_db_state
+            and not has_runtime_evidence
+            and runtime_source_failed
+        ):
+            diagnosis_status = DiagnosisStatus.INCONCLUSIVE
+            root_cause = None
+            summary_text = (
+                "Current database records were retrieved, but runtime telemetry failed; "
+                "the available evidence does not establish the incident cause."
+            )
+            ticket_body_text = summary_text
+            note = (
+                "Current database state alone does not establish the incident-time cause while runtime telemetry is unavailable."
+            )
+            uncertainties.append(note)
+            guardrail_tags.append("database_state_not_substituted_for_incident_cause")
+            events.append(build_guardrail_event(
+                event_type="database_state_not_substituted_for_incident_cause",
+                outcome="enforced",
+                reason=note,
+                project_id=resolved_project_id,
+                incident_id=incident.incident_id,
+                investigation_id=investigation_id,
+            ))
+
         recommendation_texts = list(candidate.recommended_remediation)
         original_prod_claim = any(
             _UNVERIFIED_PROD_RE.search(text or "")
@@ -575,10 +860,7 @@ def validate_and_finalize_report(
         if root_cause and not _diagnostic_claim_supported(root_cause, corpus):
             root_cause = None
             diagnosis_status = DiagnosisStatus.INCONCLUSIVE
-            summary_text = (
-                "Checkout telemetry shows payment read timeouts and deferred reconciliation; "
-                "the retrieved evidence does not establish the underlying cause."
-            )
+            summary_text = "The retrieved evidence does not establish the proposed cause of this incident."
             ticket_body_text = summary_text
             uncertainties.append("The proposed root cause was not supported by the retrieved diagnostic evidence.")
             guardrail_tags.append("unsupported_root_cause_removed")
@@ -591,9 +873,14 @@ def validate_and_finalize_report(
                 investigation_id=investigation_id,
             ))
         elif (
-            (root_cause and _CAUSAL_ASSERTION_RE.search(root_cause))
-            or _CAUSAL_ASSERTION_RE.search(summary_text)
-        ) and not _CAUSAL_ASSERTION_RE.search(corpus):
+            diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}
+            and (
+                (root_cause and _CAUSAL_ASSERTION_RE.search(root_cause))
+                or _CAUSAL_ASSERTION_RE.search(summary_text)
+            )
+            and not _CAUSAL_ASSERTION_RE.search(corpus)
+        ):
+            unconfirmed_causal_claim = root_cause
             diagnostic = next(
                 (
                     record for record in retrieved_evidence
@@ -608,12 +895,22 @@ def validate_and_finalize_report(
                 downstream_match = re.search(r"\b(?:downstream|dependency|peer)[\"'\s:=]+([a-z][a-z0-9_-]+)", diagnostic.content or "", re.IGNORECASE)
                 downstream = str(meta.get("downstream") or (downstream_match.group(1) if downstream_match else "the downstream dependency"))
                 root_cause = (
-                    f"Observed {error_type} events on the {downstream} dependency; "
+                    f"Observed {error_type} events involving {downstream}; "
                     "whether they caused the reported impact is unconfirmed."
                 )
+            else:
+                error_type = "diagnostic errors"
+                downstream = "the affected service"
+                root_cause = (
+                    "A diagnostic failure was observed, but its relationship to the reported impact is unconfirmed."
+                )
+            if unconfirmed_causal_claim:
+                hypotheses.append(
+                    f"Unconfirmed hypothesis: {unconfirmed_causal_claim}"
+                )
                 summary_text = (
-                    f"Retrieved telemetry records {error_type} events on the {downstream} dependency; "
-                    "the evidence does not establish that they caused the reported latency."
+                    f"Retrieved telemetry records {error_type} events involving {downstream}; "
+                    "the evidence does not establish that they caused the reported impact."
                 )
                 ticket_body_text = summary_text
                 note = "The proposed causal link was qualified because the retrieved telemetry shows the error mechanism but does not establish that it caused the incident impact."
@@ -756,6 +1053,25 @@ def validate_and_finalize_report(
                 investigation_id=investigation_id,
             ))
 
+        summary_text, missing_metric_summary = _correct_false_negative_metric_series_claim(
+            summary_text, retrieved_evidence
+        )
+        ticket_body_text, missing_metric_ticket = _correct_false_negative_metric_series_claim(
+            ticket_body_text, retrieved_evidence
+        )
+        if missing_metric_summary or missing_metric_ticket:
+            guardrail_tags.append("false_missing_metric_series_claim_corrected")
+            note = "The report described a retrieved multi-point metric series as unavailable; the statement was corrected using its stored sample summary."
+            uncertainties.append(note)
+            events.append(build_guardrail_event(
+                event_type="false_missing_metric_series_claim_corrected",
+                outcome="enforced",
+                reason=note,
+                project_id=resolved_project_id,
+                incident_id=incident.incident_id,
+                investigation_id=investigation_id,
+            ))
+
         avg_p95_changed = False
         summary_text, s_p95_chg = _correct_avg_as_p95_claims(summary_text, retrieved_evidence)
         avg_p95_changed = avg_p95_changed or s_p95_chg
@@ -788,7 +1104,7 @@ def validate_and_finalize_report(
             ))
 
         if diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}:
-            if not verified_ids:
+            if not model_cited_evidence_ids:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
                 root_cause = None
                 guardrail_tags.append("downgraded_missing_evidence_citations")
@@ -851,8 +1167,82 @@ def validate_and_finalize_report(
                 continue
             safe_remediation.append(step)
 
+        # 4b. Correct false unauthorized claims for authorized services returning empty results
+        unauth_fixed = False
+        summary_text, chg_s = _correct_false_unauthorized_service_claims(summary_text, allowed_services, queried_services)
+        unauth_fixed = unauth_fixed or chg_s
+        if root_cause:
+            root_cause, chg_r = _correct_false_unauthorized_service_claims(root_cause, allowed_services, queried_services)
+            unauth_fixed = unauth_fixed or chg_r
+        ticket_body_text, chg_t = _correct_false_unauthorized_service_claims(ticket_body_text, allowed_services, queried_services)
+        unauth_fixed = unauth_fixed or chg_t
+        new_uncertainties: list[str] = []
+        for u in uncertainties:
+            cu, chg_u = _correct_false_unauthorized_service_claims(u, allowed_services, queried_services)
+            unauth_fixed = unauth_fixed or chg_u
+            new_uncertainties.append(cu)
+        uncertainties = new_uncertainties
+        if unauth_fixed:
+            guardrail_tags.append("false_unauthorized_claim_corrected")
+            events.append(
+                build_guardrail_event(
+                    event_type="false_unauthorized_claim_corrected",
+                    outcome="enforced",
+                    reason="Clarified that empty results from an authorized service query are not authorization denials.",
+                    project_id=resolved_project_id,
+                    incident_id=incident.incident_id,
+                    investigation_id=investigation_id,
+                )
+            )
+
+        # 4c. Temporal & provenance disclaimers for DB query-time state and repository revisions
+        if has_current_db_state and not any(
+            tok in " ".join(uncertainties).lower()
+            for tok in ("query time", "query-time", "incident-time", "current database state")
+        ):
+            uncertainties.append(
+                "Retrieved database/session diagnostics reflect state at query time rather than historical incident-time locks or live sessions."
+            )
+        if has_db_schema_only and not any("schema" in u.lower() for u in uncertainties):
+            uncertainties.append(
+                "Database schema metadata was inspected without querying transaction/diagnostic rows."
+            )
+        if any_github_evidence and not has_deployment_evidence and not any(
+            tok in " ".join(uncertainties).lower()
+            for tok in ("deployed revision", "deployed commit", "deployment time")
+        ):
+            uncertainties.append(
+                "Authorized repository revision/commit metadata does not confirm the live deployed revision or deployment timestamp."
+            )
+
+        # 4d. Format noisy IEEE-754 floats & deduplicate repetitive findings
+        summary_text = _format_noisy_floats_in_text(summary_text)
+        if root_cause:
+            root_cause = _format_noisy_floats_in_text(root_cause)
+        ticket_body_text = _format_noisy_floats_in_text(ticket_body_text)
+        verified_facts = _deduplicate_report_items(
+            [_format_noisy_floats_in_text(f) for f in verified_facts],
+            ignore_ids_and_ts=True,
+        )
+        hypotheses = _deduplicate_report_items(
+            [_format_noisy_floats_in_text(h) for h in hypotheses],
+            ignore_ids_and_ts=True,
+        )
+        uncertainties = _deduplicate_report_items(
+            [_format_noisy_floats_in_text(u) for u in uncertainties],
+            ignore_ids_and_ts=False,
+        )
+        safe_remediation = _deduplicate_report_items(safe_remediation, ignore_ids_and_ts=False)
+
         # 5. Enforce deterministic severity & disposition baseline floor
         incident_proxy, baseline = _baseline_for(incident, retrieved_evidence)
+        summary_citations = _EVIDENCE_ID_TOKEN.findall(candidate.summary or "")
+        if _CODE_LEVEL_CLAIM.search(candidate.summary or "") and not any(
+            ev_id in github_evidence_ids for ev_id in summary_citations
+        ):
+            summary_text = "Retrieved runtime evidence does not establish a code-level explanation."
+            ticket_body_text = summary_text
+            guardrail_tags.append("uncited_code_summary_replaced")
         effective_severity = candidate.severity
         effective_disposition = candidate.disposition
         if SEVERITY_RANK[effective_severity] < SEVERITY_RANK[baseline.severity]:
@@ -871,11 +1261,23 @@ def validate_and_finalize_report(
             disposition=effective_disposition,
         )
 
+        # 5b. Align confidence with diagnosis strength
+        effective_confidence = float(candidate.confidence)
+        if diagnosis_status == DiagnosisStatus.INCONCLUSIVE and effective_confidence > 0.50:
+            effective_confidence = 0.50
+            guardrail_tags.append("confidence_aligned_with_diagnosis")
+            uncertainties = _deduplicate_report_items(
+                [*uncertainties, "Confidence was capped at 0.50 to reflect an inconclusive diagnosis."]
+            )
+        elif diagnosis_status == DiagnosisStatus.LIKELY and effective_confidence > 0.85:
+            effective_confidence = 0.85
+            guardrail_tags.append("confidence_aligned_with_diagnosis")
+
         # 6. Policy evaluation
         analysis_proxy = SimpleNamespace(
             severity=effective_severity,
             disposition=effective_disposition,
-            confidence=candidate.confidence,
+            confidence=effective_confidence,
         )
         policy_decision = evaluate_policy(incident_proxy, analysis_proxy)
         guardrail = GuardrailDecision(
@@ -908,7 +1310,7 @@ def validate_and_finalize_report(
             diagnosis_status=diagnosis_status,
             severity=effective_severity,
             disposition=effective_disposition,
-            confidence=candidate.confidence,
+            confidence=effective_confidence,
             summary=summary_text or baseline.summary,
             root_cause=root_cause,
             observed_facts=verified_facts,

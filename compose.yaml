@@ -16,7 +16,11 @@ services:
       retries: 10
     networks: [incidentlens-platform]
   log-analyzer:
-    build: ./log-analyzer
+    build:
+      context: ./log-analyzer
+      args:
+        INCIDENTLENS_GIT_SHA: ${INCIDENTLENS_GIT_SHA:-unknown}
+        INCIDENTLENS_GIT_DIRTY: ${INCIDENTLENS_GIT_DIRTY:-}
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the IncidentLens Supabase URL or local fallback}
       APP_ENV: ${APP_ENV:-development}

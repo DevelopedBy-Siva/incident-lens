@@ -83,6 +83,12 @@ const SUPABASE_INVESTIGATION_CAPABILITIES = [
   },
 ];
 
+const GITHUB_INVESTIGATION_CAPABILITIES = [
+  { key: "code_search", label: "Search application source", description: "Search only approved code directories and refs.", tools: ["search_code"] },
+  { key: "code_read", label: "Read source excerpts", description: "Retrieve bounded excerpts from approved source files.", tools: ["get_file_contents"] },
+  { key: "commit_history", label: "Commit history", description: "Read commit metadata for approved refs; messages are omitted.", tools: ["list_commits"] },
+];
+
 function capabilityOptionsFor(capabilities, tools = []) {
   const discovered = new Map(tools.map((tool) => [tool.name, tool]));
   return capabilities.map((capability) => ({
@@ -101,6 +107,10 @@ function supabaseCapabilityOptions(tools = []) {
   return capabilityOptionsFor(SUPABASE_INVESTIGATION_CAPABILITIES, tools);
 }
 
+function githubCapabilityOptions(tools = []) {
+  return capabilityOptionsFor(GITHUB_INVESTIGATION_CAPABILITIES, tools);
+}
+
 function integrationSignalLabels(item) {
   if (item?.key === "grafana_mcp") {
     const labels = new Map([
@@ -116,6 +126,10 @@ function integrationSignalLabels(item) {
       ["db_logs", "DB Logs"], ["advisors", "Advisors"],
     ]);
     return [...new Set(supabaseCapabilityOptions(item.config?.tools || []).map(({ key }) => labels.get(key)))];
+  }
+  if (item?.key === "github_mcp") {
+    const labels = new Map([["code_search", "Code"], ["code_read", "Code"], ["commit_history", "History"]]);
+    return [...new Set(githubCapabilityOptions(item.config?.tools || []).map(({ key }) => labels.get(key)).filter(Boolean))];
   }
   return [];
 }
@@ -203,6 +217,10 @@ function buildDraftConfig(item) {
       ? cloned.allowed_tables.join(", ")
       : (cloned.allowed_tables || "");
   }
+  if (item?.key === "github_mcp") {
+    cloned.authorized_refs_text = Array.isArray(cloned.authorized_refs) ? cloned.authorized_refs.join(", ") : (cloned.authorized_refs || cloned.authorized_ref || "");
+    cloned.source_directories_text = Array.isArray(cloned.source_directories) ? cloned.source_directories.join(", ") : (cloned.source_directories || "");
+  }
   delete cloned.webhook_secret;
   delete cloned.auth_headers;
   return cloned;
@@ -260,6 +278,9 @@ function IntegrationsPage() {
   const activeSupabaseCapabilities = activeIntegration?.key === "supabase_mcp"
     ? supabaseCapabilityOptions(activeDiscoveredTools)
     : [];
+  const activeGithubCapabilities = activeIntegration?.key === "github_mcp"
+    ? githubCapabilityOptions(activeDiscoveredTools)
+    : [];
   const hasWebhookSecret = Boolean(activeIntegration?.config?.webhook_secret);
   const canManageWebhookSecret = Boolean(
     hasWebhookSecret &&
@@ -301,11 +322,13 @@ function IntegrationsPage() {
     const finalConfig = { ...draftConfig };
     delete finalConfig.webhook_secret;
     if (integrationKey === "github_mcp") {
-      finalConfig.repositories = (finalConfig.repositories_text || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      delete finalConfig.repositories_text;
+      finalConfig.authorized_refs = (finalConfig.authorized_refs_text || "").split(",").map((s) => s.trim()).filter(Boolean);
+      finalConfig.authorized_ref = finalConfig.authorized_refs[0] || "";
+      finalConfig.source_directories = (finalConfig.source_directories_text || "").split(",").map((s) => s.trim()).filter(Boolean);
+      finalConfig.repositories = [`${finalConfig.repository_owner || ""}/${finalConfig.repository_name || ""}`];
+      finalConfig.read_only = true;
+      delete finalConfig.authorized_refs_text;
+      delete finalConfig.source_directories_text;
     }
     if (integrationKey === "supabase_mcp") {
       finalConfig.allowed_schemas = (finalConfig.allowed_schemas_text || "public")
@@ -739,44 +762,45 @@ function IntegrationsPage() {
     if (key === "github_mcp") {
       return (
         <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <FieldLabel id="github-owner" required>Authorized repository owner</FieldLabel>
+              <input id="github-owner" type="text" value={draftConfig.repository_owner || ""} onChange={(e) => updateField("repository_owner", e.target.value)} placeholder="organization" className={`${INPUT_CLASS} font-mono`} />
+            </div>
+            <div>
+              <FieldLabel id="github-repo" required>Authorized repository name</FieldLabel>
+              <input id="github-repo" type="text" value={draftConfig.repository_name || ""} onChange={(e) => updateField("repository_name", e.target.value)} placeholder="application" className={`${INPUT_CLASS} font-mono`} />
+            </div>
+          </div>
           <div>
-            <label className="block text-xs font-medium text-google-muted mb-1">
-              Repositories (comma-separated owner/repo)
-            </label>
-            <input
-              type="text"
-              value={draftConfig.repositories_text || ""}
-              onChange={(e) => updateField("repositories_text", e.target.value)}
-              placeholder="org/service-a, org/service-b"
-              className={`${INPUT_CLASS} font-mono`}
-            />
+            <FieldLabel id="github-endpoint" required>Official GitHub MCP endpoint</FieldLabel>
+              <input
+                type="text"
+                id="github-endpoint"
+                value={draftConfig.server_url || ""}
+                onChange={(e) => updateField("server_url", e.target.value)}
+                placeholder="https://api.githubcopilot.com/mcp/x/repos/readonly"
+                className={`${INPUT_CLASS} font-mono`}
+              />
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
-                GitHub MCP Endpoint
-              </label>
+              <FieldLabel id="github-refs" required>Authorized branches or refs</FieldLabel>
               <input
                 type="text"
-                value={draftConfig.server_url || ""}
-                onChange={(e) => updateField("server_url", e.target.value)}
-                placeholder="https://mcp.company.internal/github"
+                id="github-refs"
+                value={draftConfig.authorized_refs_text || ""}
+                onChange={(e) => updateField("authorized_refs_text", e.target.value)}
+                placeholder="main, release/2026.12"
                 className={`${INPUT_CLASS} font-mono`}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-google-muted mb-1">
-                Base Branch
-              </label>
-              <input
-                type="text"
-              value={draftConfig.base_branch || ""}
-                onChange={(e) => updateField("base_branch", e.target.value)}
-              placeholder=""
-                className={`${INPUT_CLASS} font-mono`}
-              />
+              <FieldLabel id="github-paths" required>Authorized source directories</FieldLabel>
+              <input id="github-paths" type="text" value={draftConfig.source_directories_text || ""} onChange={(e) => updateField("source_directories_text", e.target.value)} placeholder="log-server/shopeasy" className={`${INPUT_CLASS} font-mono`} />
             </div>
           </div>
+          <p className="text-xs text-google-muted">Read-only mode is enforced by the backend. Search, file reads, history, and changes are filtered to the repository, refs, and directories above.</p>
           <SecretField
             label="Scoped Authentication Token"
             value={draftConfig.auth_token}
@@ -897,6 +921,8 @@ function IntegrationsPage() {
               ? grafanaCapabilityOptions(discoveredTools).length
               : item.key === "supabase_mcp"
               ? supabaseCapabilityOptions(discoveredTools).length
+              : item.key === "github_mcp"
+              ? githubCapabilityOptions(discoveredTools).length
               : discoveredTools.filter((tool) => !tool.platform_locked && !tool.disabled_by_default).length;
             return (
               <button
@@ -924,7 +950,7 @@ function IntegrationsPage() {
                   </div>
                 </div>
 
-                {(item.key === "grafana_mcp" || item.key === "supabase_mcp") && item.connected && (
+                {(item.key === "grafana_mcp" || item.key === "supabase_mcp" || item.key === "github_mcp") && item.connected && (
                   <div className="space-y-3">
                     <div className="flex flex-wrap gap-1.5">
                       {signalLabels.map((label) => (
@@ -1002,12 +1028,12 @@ function IntegrationsPage() {
             >
               {renderFields(activeIntegration.key)}
 
-              {(activeIntegration.key === "grafana_mcp" || activeIntegration.key === "supabase_mcp") && activeDiscoveredTools.length > 0 && (
+              {(activeIntegration.key === "grafana_mcp" || activeIntegration.key === "supabase_mcp" || activeIntegration.key === "github_mcp") && activeDiscoveredTools.length > 0 && (
                 <fieldset className="rounded-xl border border-google-border bg-google-subtle p-4 space-y-4">
                   <legend className="px-2 text-sm font-semibold text-google-text">Authorized investigation capabilities</legend>
                   <p className="text-xs text-google-muted">Select the capabilities the investigation agent may use. Unsupported and restricted tools stay blocked by platform policy.</p>
                   <div className="space-y-4">
-                    {(activeIntegration.key === "grafana_mcp" ? activeGrafanaCapabilities : activeSupabaseCapabilities).map((capability) => {
+                    {(activeIntegration.key === "grafana_mcp" ? activeGrafanaCapabilities : activeIntegration.key === "supabase_mcp" ? activeSupabaseCapabilities : activeGithubCapabilities).map((capability) => {
                       const selected = Array.isArray(draftConfig.authorized_mcp_tools)
                         ? draftConfig.authorized_mcp_tools
                         : [];
@@ -1063,7 +1089,7 @@ function IntegrationsPage() {
                 </fieldset>
               )}
 
-              {activeIntegration.key !== "grafana_mcp" && activeIntegration.key !== "supabase_mcp" && activeDiscoveredTools.length > 0 && (
+              {activeIntegration.key !== "grafana_mcp" && activeIntegration.key !== "supabase_mcp" && activeIntegration.key !== "github_mcp" && activeDiscoveredTools.length > 0 && (
                 <details className="rounded-xl border border-google-border p-3">
                   <summary className="cursor-pointer text-sm font-semibold text-google-text">
                     Authorized investigation tools ({activeDiscoveredTools.length})

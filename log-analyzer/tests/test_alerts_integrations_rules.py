@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -14,6 +15,8 @@ from sqlalchemy.pool import StaticPool
 from app.api import routes_monitors
 from app.api.routes_auth import get_current_project, get_optional_project
 from app.control.models import Project, ProjectIntegration
+from app.data.models import Incident, IncidentAlertEvent
+from app.api.routes_monitors import _ingest_monitor_alert
 from app.main import _RedactWebhookQuerySecret, app
 from app.shared.database import Base, get_db
 from app.shared.migrations.runner import run_migrations
@@ -46,6 +49,76 @@ def _make_client():
     app.dependency_overrides[get_current_project] = lambda: project
     app.dependency_overrides[get_optional_project] = lambda: project
     return TestClient(app), SessionTesting, project, engine
+
+
+def test_legacy_incident_with_multiple_grafana_starts_is_forked_without_rewriting_history():
+    _client, SessionTesting, project, engine = _make_client()
+    first_start = datetime(2026, 12, 17, 0, 51, tzinfo=timezone.utc)
+    latest_start = datetime(2026, 12, 17, 6, 31, tzinfo=timezone.utc)
+    received = datetime(2026, 12, 17, 6, 32, tzinfo=timezone.utc)
+    new_monitor_id = "grafana-fp-checkout-error-rate"
+    session = SessionTesting()
+    try:
+        merged = Incident(
+            id="legacy-merged-alert", project_id=project.id, source="checkout", environment="prod",
+            signature="alert:Checkout error rate", title="Checkout error rate",
+            monitor_id="Checkout error rate", first_seen=first_start, last_seen=received,
+            count=2, sample_lines=["first episode", "latest episode"], status="open",
+        )
+        session.add(merged)
+        session.flush()
+        session.add_all([
+            IncidentAlertEvent(
+                incident_id=merged.id, project_id=project.id, source_system="grafana",
+                monitor_id=merged.monitor_id, monitor_name=merged.title, alert_state="Alert",
+                triggered_at=first_start, received_at=first_start,
+                normalized_json={"starts_at": first_start.isoformat(), "state": "Alert"},
+            ),
+            IncidentAlertEvent(
+                incident_id=merged.id, project_id=project.id, source_system="grafana",
+                monitor_id=merged.monitor_id, monitor_name=merged.title, alert_state="Alert",
+                triggered_at=latest_start, received_at=received,
+                normalized_json={"starts_at": latest_start.isoformat(), "state": "Alert"},
+            ),
+        ])
+        session.commit()
+
+        result = _ingest_monitor_alert(
+            session, project=project, source_system="grafana", monitor_id=new_monitor_id,
+            monitor_name=merged.title, alert_state="Alert", priority="high", service="checkout",
+            environment="prod", detection_rule="error rate", message="latest episode repeat", tags=[],
+            raw_payload={}, triggered_at=latest_start, episode_started_at=latest_start,
+            monitor_id_aliases=(merged.monitor_id,),
+            received_at=received, normalized_metadata={"starts_at": latest_start.isoformat(), "state": "Alert"},
+        )
+        fork_id = result["incident_id"]
+        assert fork_id != merged.id
+        fork = session.query(Incident).filter(Incident.id == fork_id).one()
+        assert fork.first_seen.replace(tzinfo=timezone.utc) == latest_start
+        assert fork.monitor_id == new_monitor_id
+        assert fork.signature == f"alert:{new_monitor_id}"
+        assert fork.count == 2
+        assert fork.status == "open"
+        original_events = session.query(IncidentAlertEvent).filter(IncidentAlertEvent.incident_id == merged.id).all()
+        fork_events = session.query(IncidentAlertEvent).filter(IncidentAlertEvent.incident_id == fork_id).all()
+        assert len(original_events) == 2
+        assert len(fork_events) == 2
+        assert {event.triggered_at.replace(tzinfo=timezone.utc) for event in fork_events} == {latest_start}
+
+        repeated = _ingest_monitor_alert(
+            session, project=project, source_system="grafana", monitor_id=new_monitor_id,
+            monitor_name=merged.title, alert_state="Alert", priority="high", service="checkout",
+            environment="prod", detection_rule="error rate", message="another repeat", tags=[],
+            raw_payload={}, triggered_at=latest_start, episode_started_at=latest_start,
+            monitor_id_aliases=(merged.monitor_id,),
+            received_at=received, normalized_metadata={"starts_at": latest_start.isoformat(), "state": "Alert"},
+        )
+        assert repeated["incident_id"] == fork_id
+        assert session.query(Incident).filter(Incident.id == merged.id).one().first_seen.replace(tzinfo=timezone.utc) == first_start
+    finally:
+        session.close()
+        app.dependency_overrides.clear()
+        engine.dispose()
 
 
 def test_v0019_and_v0020_migrations_create_alert_monitors_and_integrations():
@@ -127,16 +200,30 @@ def test_integrations_crud_and_mcp_tool_exposure():
         assert v_sb.json()["valid"] is True
 
         # Configure GitHub MCP & disconnect
-        with patch(
-            "app.api.routes_integrations.discover_mcp_tools",
-            return_value=[{"name": "list_commits", "inputSchema": {"type": "object"}}],
+        with (
+            patch(
+                "app.api.routes_integrations.discover_mcp_tools",
+                return_value=[{
+                    "name": "list_commits",
+                    "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}}},
+                }],
+            ),
+            patch(
+                "app.api.routes_integrations.endpoint_for_integration",
+                return_value="https://api.githubcopilot.com/mcp/x/repos/readonly",
+            ),
         ):
             gh = client.put(
                 "/api/integrations/github_mcp",
                 json={
                     "enabled": True,
                     "config": {
-                        "server_url": "https://mcp.shopeasy.internal/github",
+                        "server_url": "https://api.githubcopilot.com/mcp/x/repos/readonly",
+                        "repository_owner": "shopeasy",
+                        "repository_name": "checkout-service",
+                        "authorized_ref": "main",
+                        "authorized_refs": ["main"],
+                        "source_directories": ["app"],
                         "repositories": ["shopeasy/checkout-service"],
                         "auth_token": "ghp_secret123",
                     },
@@ -273,6 +360,7 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
         # repeated firing notifications for the same rule continue the same incident.
         shared_alert = {
             "labels": {"alertname": "Checkout p95 elevated", "service": "checkout", "severity": "warning"},
+            "fingerprint": "grafana-fingerprint-checkout-p95",
             "annotations": {"summary": "Checkout p95 exceeds 5.5s", "metric_ref": "A", "metric_unit": "seconds", "threshold": "5.5", "comparator": ">"},
             "values": {"A": 8.083333333333332, "B": 8.08, "C": 1},
             "startsAt": "2026-12-14T10:00:00Z",
@@ -283,6 +371,7 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
             json={"status": "firing", "alerts": [shared_alert, {
                 **shared_alert,
                 "labels": {"alertname": "Payment p95 elevated", "service": "payment", "severity": "warning"},
+                "fingerprint": "grafana-fingerprint-payment-p95",
                 "annotations": {"summary": "Payment p95 exceeds 2.75s"},
                 "values": {"A": 3.125, "C": 1},
             }]},
@@ -315,6 +404,53 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
         assert recovered_detail["status"] == "open"
         assert recovered_detail["alert_state"] == "Resolved"
         assert recovered_detail["count"] == 2
+
+        # A new Grafana startsAt is a new episode, even though the prior
+        # Incident remains open until a person resolves it.
+        next_episode = {**shared_alert, "startsAt": "2026-12-14T10:10:00Z"}
+        next_firing = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [next_episode]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert next_firing.status_code == 200
+        next_incident_id = next_firing.json()["incident_id"]
+        assert next_incident_id != checkout_id
+        next_detail = client.get(f"/api/incidents/{next_incident_id}").json()
+        assert next_detail["first_seen"].startswith("2026-12-14T10:10:00")
+        assert next_detail["count"] == 1
+        assert next_detail["status"] == "open"
+        assert len(next_detail["alert_timeline"]) == 1
+        assert next_detail["alert_timeline"][0]["fingerprint"] == "grafana-fingerprint-checkout-p95"
+
+        next_repeat = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [next_episode]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert next_repeat.json()["incident_id"] == next_incident_id
+        repeated_next_detail = client.get(f"/api/incidents/{next_incident_id}").json()
+        assert repeated_next_detail["count"] == 2
+        assert len(repeated_next_detail["alert_timeline"]) == 2
+
+        # Alert recovery is recorded, but still does not resolve the incident.
+        next_recovery = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "resolved", "alerts": [{**next_episode, "status": "resolved", "endsAt": "2026-12-14T10:12:00Z"}]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert next_recovery.json()["incident_id"] == next_incident_id
+        recovered_next_detail = client.get(f"/api/incidents/{next_incident_id}").json()
+        assert recovered_next_detail["status"] == "open"
+        assert recovered_next_detail["alert_state"] == "Resolved"
+        assert recovered_next_detail["count"] == 2
+
+        # The original episode and its investigation history remain untouched.
+        original_after_split = client.get(f"/api/incidents/{checkout_id}").json()
+        assert original_after_split["first_seen"].startswith("2026-12-14T10:00:00")
+        assert original_after_split["status"] == "open"
+        assert original_after_split["count"] == 2
+        assert len(original_after_split["alert_timeline"]) == 3
 
         inc_detail = client.get(f"/api/incidents/{inc_id}").json()
         assert inc_detail["status"] != "closed"
@@ -507,5 +643,259 @@ def test_webhook_without_environment_does_not_infer_prod():
         inc = client.get(f"/api/incidents/{resp.json()['incident_id']}").json()
         assert inc["environment"] == "unknown"
     finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_webhook_episode_lifecycle_deduplication_recovery_replay_and_new_episode():
+    client, _, project, engine = _make_client()
+    try:
+        client.put(
+            "/api/integrations/grafana_mcp",
+            json={
+                "enabled": True,
+                "config": {
+                    "provider": "grafana",
+                    "grafana_url": "https://shopeasy.grafana.net",
+                    "auth_token": "gf-tok-1",
+                },
+            },
+        )
+        webhook_secret = client.get(
+            "/api/integrations/grafana_mcp/webhook-secret"
+        ).json()["webhook_secret"]
+        ep1_alert = {
+            "status": "firing",
+            "fingerprint": "fp-checkout-5xx-ep-test",
+            "labels": {
+                "alertname": "ShopEasy checkout 5xx spike",
+                "service": "checkout",
+                "severity": "critical",
+                "environment": "demo",
+            },
+            "annotations": {"summary": "Checkout error rate > 5%"},
+            "startsAt": "2026-12-17T00:51:00Z",
+        }
+        # 1) Initial firing -> creates incident 1
+        r1 = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [ep1_alert]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert r1.status_code == 200
+        inc1_id = r1.json()["incident_id"]
+        assert r1.json()["created"] is True
+
+        # 2) Repeated firing in same episode -> deduplicates into incident 1
+        r2 = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [ep1_alert]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["incident_id"] == inc1_id
+        assert r2.json()["created"] is False
+
+        # 3) Resolved webhook -> records Recovered, updates last_seen, keeps status open
+        r3 = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={
+                "status": "resolved",
+                "alerts": [{**ep1_alert, "status": "resolved", "endsAt": "2026-12-17T00:56:00Z"}],
+            },
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["incident_id"] == inc1_id
+        inc1_after_rec = client.get(f"/api/incidents/{inc1_id}").json()
+        assert inc1_after_rec["status"] == "open"
+        assert inc1_after_rec["alert_state"] == "Resolved"
+        assert inc1_after_rec["count"] == 2
+        inc1_first_seen = inc1_after_rec["first_seen"]
+        inc1_last_seen = inc1_after_rec["last_seen"]
+
+        # 4) Duplicate replay of same startsAt -> stays in incident 1, no duplicate incident
+        r4 = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [ep1_alert]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert r4.status_code == 200
+        assert r4.json()["incident_id"] == inc1_id
+        assert r4.json()["created"] is False
+
+        # 5) New firing after recovery (new startsAt) -> new isolated incident; incident 1 untouched
+        ep2_alert = {**ep1_alert, "startsAt": "2026-12-17T06:31:00Z"}
+        r5 = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [ep2_alert]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert r5.status_code == 200
+        inc2_id = r5.json()["incident_id"]
+        assert r5.json()["created"] is True
+        assert inc2_id != inc1_id
+
+        inc2_detail = client.get(f"/api/incidents/{inc2_id}").json()
+        assert inc2_detail["first_seen"].startswith("2026-12-17T06:31:00")
+        assert inc2_detail["count"] == 1
+        assert inc2_detail["status"] == "open"
+
+        inc1_recheck = client.get(f"/api/incidents/{inc1_id}").json()
+        assert inc1_recheck["first_seen"] == inc1_first_seen
+        assert inc1_recheck["count"] == 3
+        assert inc1_recheck["last_seen"] >= inc1_last_seen
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_live_runner_scopes_legacy_merged_incident_to_latest_episode_and_preserves_single_episode():
+    from app.data.alert_normalization import parse_utc_timestamp
+    from app.serving.live_incident_runner import run_incident_investigation_sync
+
+    _client, SessionTesting, project, engine = _make_client()
+    ep1_start = datetime(2026, 12, 17, 0, 51, tzinfo=timezone.utc)   # 5:51 PM MST
+    ep1_end = datetime(2026, 12, 17, 0, 56, tzinfo=timezone.utc)     # 5:56 PM MST
+    ep2_start = datetime(2026, 12, 17, 6, 31, tzinfo=timezone.utc)   # 11:31 PM MST
+    ep2_end = datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc)     # 11:33 PM MST
+
+    db = SessionTesting()
+    try:
+        merged = Incident(
+            id="legacy-merged-9e62afc7",
+            project_id=project.id,
+            source="checkout",
+            environment="demo",
+            signature="alert:checkout-latency",
+            title="Checkout latency elevated",
+            priority="P1",
+            monitor_id="fp-checkout-latency",
+            monitor_name="Checkout latency elevated",
+            first_seen=ep1_start,
+            last_seen=ep2_end,
+            count=2,
+            status="open",
+            sample_lines=["Checkout p95 exceeded threshold"],
+        )
+        db.add(merged)
+        db.flush()
+        db.add_all([
+            IncidentAlertEvent(
+                incident_id=merged.id,
+                project_id=project.id,
+                source_system="grafana",
+                monitor_id="fp-checkout-latency",
+                monitor_name="Checkout latency elevated",
+                alert_state="Alert",
+                priority="P1",
+                triggered_at=ep1_start,
+                received_at=ep1_start,
+                normalized_json={"starts_at": ep1_start.isoformat(), "state": "Alert", "environment": "demo"},
+            ),
+            IncidentAlertEvent(
+                incident_id=merged.id,
+                project_id=project.id,
+                source_system="grafana",
+                monitor_id="fp-checkout-latency",
+                monitor_name="Checkout latency elevated",
+                alert_state="Recovered",
+                priority="P1",
+                triggered_at=ep1_start,
+                received_at=ep1_end,
+                normalized_json={"starts_at": ep1_start.isoformat(), "ends_at": ep1_end.isoformat(), "state": "Recovered", "environment": "demo"},
+            ),
+            IncidentAlertEvent(
+                incident_id=merged.id,
+                project_id=project.id,
+                source_system="grafana",
+                monitor_id="fp-checkout-latency",
+                monitor_name="Checkout latency elevated",
+                alert_state="Alert",
+                priority="P1",
+                triggered_at=ep2_start,
+                received_at=ep2_start,
+                normalized_json={"starts_at": ep2_start.isoformat(), "state": "Alert", "environment": "demo"},
+            ),
+            IncidentAlertEvent(
+                incident_id=merged.id,
+                project_id=project.id,
+                source_system="grafana",
+                monitor_id="fp-checkout-latency",
+                monitor_name="Checkout latency elevated",
+                alert_state="Recovered",
+                priority="P1",
+                triggered_at=ep2_start,
+                received_at=ep2_end,
+                normalized_json={"starts_at": ep2_start.isoformat(), "ends_at": ep2_end.isoformat(), "state": "Recovered", "environment": "demo"},
+            ),
+        ])
+        db.commit()
+
+        inv = run_incident_investigation_sync(
+            db,
+            project=project,
+            incident=merged,
+            workflow="deterministic",
+            trigger_source="manual",
+        )
+        scoped_first = parse_utc_timestamp(inv.initial_incident_json["first_seen"])
+        scoped_last = parse_utc_timestamp(inv.initial_incident_json["last_seen"])
+        assert scoped_first is not None and scoped_last is not None
+        # Must scope around the 06:31 UTC episode (5m lookback = 06:26 UTC), never spanning 6h back to 00:51 UTC
+        assert scoped_first >= datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc)
+        assert scoped_first <= ep2_start
+        assert scoped_last == ep2_end
+        assert (scoped_last - scoped_first).total_seconds() <= 600
+        # Full alert history in DB must remain untouched
+        assert db.query(IncidentAlertEvent).filter(IncidentAlertEvent.incident_id == merged.id).count() == 4
+        assert merged.first_seen == ep1_start or merged.first_seen.replace(tzinfo=timezone.utc) == ep1_start
+
+        # Single-episode incident preserves its exact incident window unchanged
+        single = Incident(
+            id="single-episode-incident",
+            project_id=project.id,
+            source="checkout",
+            environment="demo",
+            signature="alert:checkout-single",
+            title="Checkout single episode",
+            priority="P1",
+            monitor_id="fp-single",
+            monitor_name="Checkout single episode",
+            first_seen=ep2_start,
+            last_seen=ep2_end,
+            count=1,
+            status="open",
+            sample_lines=["Checkout timeout"],
+        )
+        db.add(single)
+        db.flush()
+        db.add(
+            IncidentAlertEvent(
+                incident_id=single.id,
+                project_id=project.id,
+                source_system="grafana",
+                monitor_id="fp-single",
+                monitor_name="Checkout single episode",
+                alert_state="Alert",
+                priority="P1",
+                triggered_at=ep2_start,
+                received_at=ep2_end,
+                normalized_json={"starts_at": ep2_start.isoformat(), "state": "Alert", "environment": "demo"},
+            )
+        )
+        db.commit()
+
+        single_inv = run_incident_investigation_sync(
+            db,
+            project=project,
+            incident=single,
+            workflow="deterministic",
+            trigger_source="manual",
+        )
+        assert parse_utc_timestamp(single_inv.initial_incident_json["first_seen"]) == ep2_start
+        assert parse_utc_timestamp(single_inv.initial_incident_json["last_seen"]) == ep2_end
+    finally:
+        db.close()
         app.dependency_overrides.clear()
         engine.dispose()

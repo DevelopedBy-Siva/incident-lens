@@ -8,6 +8,12 @@ from app.serving.grafana_mcp_provider import (
     select_remote_tool,
 )
 from types import SimpleNamespace
+from datetime import datetime, timezone
+
+from app.data.scenarios import load_scenario
+from app.control.models import ProjectIntegration
+from app.serving.mcp_guardrails import ToolAuthorizationContext
+from app.serving.tools import build_investigation_tools
 from app.serving import mcp_discovery
 from app.serving.evidence_aggregation import aggregate_evidence_records, compact_evidence_record_for_llm
 
@@ -50,6 +56,74 @@ def test_loki_mapping_uses_service_literal_time_window_and_authorized_datasource
     assert args["logql"].startswith('{service_name="checkout"} |= ')
     assert args["startRfc3339"] == request["time_range"]["start"]
     assert args["limit"] == 20
+
+
+def test_loki_mapping_confirms_null_word_is_literal_and_omitted_query_adds_no_filter():
+    schema = {
+        "type": "object",
+        "properties": {"datasourceUid": {}, "logql": {}, "startRfc3339": {}, "endRfc3339": {}},
+        "required": ["datasourceUid", "logql", "startRfc3339", "endRfc3339"],
+    }
+    base = {
+        "service": "checkout",
+        "time_range": {"start": "2026-12-16T10:00:00Z", "end": "2026-12-16T10:05:00Z"},
+    }
+    query = build_remote_arguments(
+        "search_logs", "query_loki_logs", schema, {**base, "query": "None"}, {"loki_datasource_uid": "loki"}
+    )
+    omitted = build_remote_arguments(
+        "search_logs", "query_loki_logs", schema, base, {"loki_datasource_uid": "loki"}
+    )
+    assert query["logql"] == '{service_name="checkout"} |= "None"'
+    assert omitted["logql"] == '{service_name="checkout"}'
+
+
+def test_no_llm_tool_pipeline_sends_generated_logql_and_normalizes_remote_response(monkeypatch):
+    scenario = load_scenario("ecom-inc-01")
+    integration = ProjectIntegration(
+        id="grafana-1", project_id="project-1", integration_type="grafana_mcp", enabled=True,
+        config_json={
+            "mcp_endpoint": "https://grafana.invalid/mcp", "loki_datasource_uid": "loki",
+            "server_tool_names": ["query_loki_logs"], "authorized_mcp_tools": ["query_loki_logs"],
+            "tools": [{
+                "name": "query_loki_logs", "inputSchema": {
+                    "type": "object", "properties": {
+                        "datasourceUid": {"type": "string"}, "logql": {"type": "string"},
+                        "startRfc3339": {"type": "string"}, "endRfc3339": {"type": "string"},
+                    }, "required": ["datasourceUid", "logql", "startRfc3339", "endRfc3339"],
+                },
+            }],
+        },
+    )
+    auth = ToolAuthorizationContext.from_project_integrations(
+        project_id="project-1", integrations=[integration], allowed_services=scenario.allowed_services,
+        strict_mcp_intersection=True,
+    )
+    captured = {}
+
+    def fake_execute(_runtime, **kwargs):
+        captured.update(kwargs)
+        return {
+            "activity": {"result_status": "success", "arguments": kwargs["arguments"], "remote_tool_name": kwargs["tool_name"]},
+            "result": {"structured_content": {"data": [{
+                "timestamp": "2026-12-16T10:01:00Z", "line": '{"service_name":"checkout-service","level":"error","message":"payment timeout"}',
+            }]}},
+        }
+
+    monkeypatch.setattr("app.serving.tools.execute_authorized_integration_tool", fake_execute)
+    tools = {tool.name: tool for tool in build_investigation_tools(
+        scenario, investigation_id="inv-contract", auth_context=auth, mcp_runtime=object(),
+        mcp_integrations=[integration],
+    )}
+    result = tools["search_logs"].invoke({
+        "service": "checkout-service",
+        "time_range": {"start": datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc), "end": datetime(2026, 12, 16, 10, 5, tzinfo=timezone.utc)},
+        "severity": ["error", "warn"],
+    })
+    assert captured["arguments"]["logql"] == '{service_name="checkout-service"} |~ "(?i)(error|warn)"'
+    assert captured["authorization_arguments"]["datasource_uid"] == "loki"
+    assert result["status"] == "ok"
+    assert result["output"]["records"][0]["summary"] == "payment timeout"
 
 
 def test_query_mapping_fails_closed_without_datasource_or_schema_scope():
@@ -232,13 +306,22 @@ def test_prometheus_range_response_keeps_computed_percentile_and_latest_value():
     assert record.summary == "p95: 7.3"
     assert record.metadata["metric_name"] == "p95"
     assert record.metadata["value"] == "7.3"
+    assert record.metadata["series_sample_count"] == 2
+    assert record.metadata["series_first_value"] == 4.8
+    assert record.metadata["series_change"] == 2.5
+    assert record.metadata["series_direction"] == "increased"
     assert record.timestamp.timestamp() == 1797389010
     compact = compact_evidence_record_for_llm(record)
     assert compact["data"]["metric"] == "p95"
     assert compact["data"]["value"] == 7.3
+    assert compact["data"]["series_sample_count"] == 2
+    assert compact["data"]["series_direction"] == "increased"
     digest = aggregate_evidence_records([record])[0]
     assert digest["metric"] == "p95"
     assert digest["latest_value"] == 7.3
+    assert digest["series_first_value"] == 4.8
+    assert digest["series_change"] == 2.5
+    assert digest["series_direction"] == "increased"
     assert digest["numeric_stats"]["value"]["avg"] == 7.3
 
 

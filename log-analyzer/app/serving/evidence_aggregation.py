@@ -112,7 +112,28 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
         filtered: dict[str, Any] = {}
         row_payload = parsed_json.get("row") if isinstance(parsed_json.get("row"), dict) else None
         source_map = {**{k: v for k, v in parsed_json.items() if k != "row"}, **(row_payload or {})}
+        if source_type == "db_schema":
+            raw_columns = parsed_json.get("column_definitions") or (row_payload or {}).get("columns") or []
+            definitions = []
+            for col in raw_columns:
+                if isinstance(col, Mapping):
+                    name = col.get("name") or col.get("column_name")
+                    if not name:
+                        continue
+                    entry = {"name": str(name)}
+                    col_type = col.get("type") or col.get("data_type") or col.get("udt_name")
+                    if col_type:
+                        entry["type"] = str(col_type)
+                    if col.get("primary_key") is True or col.get("is_primary_key") is True:
+                        entry["primary_key"] = True
+                    definitions.append(entry)
+                elif isinstance(col, str) and col.strip():
+                    definitions.append({"name": col.strip()})
+            if definitions:
+                filtered["column_definitions"] = definitions[:32]
         for k, v in source_map.items():
+            if source_type == "db_schema" and k in {"columns", "column_definitions"}:
+                continue
             if v is None or v == "":
                 continue
             if k in _NOISY_COMPACT_KEYS:
@@ -135,8 +156,12 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
             }
         compact["data"] = filtered
     else:
-        if len(raw_content) > 320:
-            compact["content"] = f"{raw_content[:210]} ... {raw_content[-90:]}"
+        content_cap = 1600 if source_type in {"code", "change"} else 320
+        if len(raw_content) > content_cap:
+            if source_type in {"code", "change"}:
+                compact["content"] = raw_content[: content_cap - 18] + "\n...[truncated]"
+            else:
+                compact["content"] = f"{raw_content[:210]} ... {raw_content[-90:]}"
         else:
             compact["content"] = raw_content
 
@@ -153,7 +178,7 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
                 compact["data"].pop("metric", None)
             if metric_value not in (None, ""):
                 try:
-                    compact.setdefault("data", {})["value"] = float(metric_value)
+                    compact.setdefault("data", {})["value"] = round(float(metric_value), 4)
                 except (TypeError, ValueError):
                     compact.setdefault("data", {})["value"] = metric_value
             if meta.get("unit"):
@@ -162,6 +187,9 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
                 compact.setdefault("data", {})["series_peak"] = meta["series_peak"]
             if meta.get("series_min") is not None:
                 compact.setdefault("data", {})["series_min"] = meta["series_min"]
+            for key in ("series_sample_count", "series_first_value", "series_change", "series_direction"):
+                if meta.get(key) is not None:
+                    compact.setdefault("data", {})[key] = meta[key]
         useful_meta = {
             k: v
             for k, v in meta.items()
@@ -248,6 +276,31 @@ def find_cross_service_correlation_ids(
     shared_corr = {k for k, svcs in corr_services.items() if len(svcs) >= 2}
     shared_trace = {k for k, svcs in trace_services.items() if len(svcs) >= 2}
     return shared_corr, shared_trace
+
+
+def _signal_priority_score(rec: Mapping[str, Any]) -> int:
+    """Rank diagnostic signals ahead of routine info HTTP access logs."""
+    source_type = str(rec.get("source_type") or "").lower()
+    if source_type in {"code", "change", "db_record", "db_diagnostic", "trace", "alert"}:
+        return 4
+    if source_type in {"metric", "metrics", "get_metrics", "db_schema", "db_advisor", "db_log"}:
+        return 3
+    meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+    parsed = _parse_json_content(rec) or {}
+    level = _normalized_level(parsed, meta)
+    if level in {"error", "critical"}:
+        return 4
+    if level == "warn":
+        return 3
+    if any(
+        parsed.get(k) or meta.get(k)
+        for k in ("error_type", "error_code", "exception", "payment_status")
+    ):
+        return 3
+    event_name = str(parsed.get("event_name") or meta.get("event_name") or "").lower()
+    if event_name == "http.request.completed":
+        return 0
+    return 1
 
 
 def aggregate_evidence_records(
@@ -373,6 +426,20 @@ def aggregate_evidence_records(
                 val = merged0.get(attr)
                 if val not in (None, ""):
                     summary_obj[attr] = val
+            if str(first_rec.get("source_type") or "") == "db_schema":
+                raw_cols = parsed0.get("column_definitions") or meta0.get("column_definitions") or row0.get("columns") or []
+                col_tokens: list[str] = []
+                for col in raw_cols[:32]:
+                    if isinstance(col, Mapping):
+                        c_name = str(col.get("name") or col.get("column_name") or "").strip()
+                        if not c_name:
+                            continue
+                        c_type = str(col.get("type") or col.get("data_type") or col.get("udt_name") or "").strip().lower()
+                        col_tokens.append(f"{c_name}:{c_type}" if c_type else c_name)
+                    elif isinstance(col, str) and col.strip():
+                        col_tokens.append(col.strip())
+                if col_tokens:
+                    summary_obj["columns"] = ",".join(col_tokens)
             msg = str(merged0.get("message") or merged0.get("msg") or merged0.get("event_message") or merged0.get("title") or "").strip()
             if msg:
                 summary_obj["message"] = msg[:140]
@@ -389,7 +456,7 @@ def aggregate_evidence_records(
                 summary_obj["metric"] = metric_name
             if meta0.get("value") not in (None, ""):
                 try:
-                    summary_obj["latest_value"] = float(meta0["value"])
+                    summary_obj["latest_value"] = round(float(meta0["value"]), 4)
                 except (TypeError, ValueError):
                     summary_obj["latest_value"] = meta0["value"]
             if meta0.get("unit"):
@@ -398,6 +465,9 @@ def aggregate_evidence_records(
                 summary_obj["series_peak"] = meta0["series_peak"]
             if meta0.get("series_min") is not None:
                 summary_obj["series_min"] = meta0["series_min"]
+            for key in ("series_sample_count", "series_first_value", "series_change", "series_direction"):
+                if meta0.get(key) is not None:
+                    summary_obj[key] = meta0[key]
 
         if environments:
             summary_obj["environments"] = environments[:3]
@@ -415,10 +485,17 @@ def aggregate_evidence_records(
         if trace_ids:
             summary_obj["trace_ids"] = trace_ids[:3]
 
-        summaries.append((-(1 if any(c in shared_corr for c in corr_ids) else 0), -len(items), pkey, summary_obj))
+        group_signal = max((_signal_priority_score(item) for item in items), default=1)
+        summaries.append((
+            -group_signal,
+            -(1 if any(c in shared_corr for c in corr_ids) else 0),
+            -len(items),
+            pkey,
+            summary_obj,
+        ))
 
-    summaries.sort(key=lambda t: (t[0], t[1], t[2]))
-    return [entry[3] for entry in summaries[:max_groups]]
+    summaries.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+    return [entry[4] for entry in summaries[:max_groups]]
 
 
 def select_diverse_records_for_llm(
@@ -450,30 +527,30 @@ def select_diverse_records_for_llm(
         corr = str(data.get("correlation_id") or meta.get("correlation_id") or "").strip()
         trace = str(data.get("trace_id") or meta.get("trace_id") or "").strip()
         cross_hit = 1 if (corr in shared_corr or trace in shared_trace) else 0
+        signal_score = _signal_priority_score(rec)
         max_num = 0.0
         for num_key in _NUMERIC_DIAGNOSTIC_KEYS:
             val = data.get(num_key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 max_num = max(max_num, float(val))
-        new_compacts.append((pkey, max_num, cross_hit, compact))
+        new_compacts.append((pkey, max_num, (signal_score * 2) + cross_hit, compact))
 
     if not new_compacts:
         return [], 0, dup_count, 0
 
     # Group by pattern key and pick the best representative per distinct pattern first.
     by_pattern: dict[str, list[tuple[int, float, dict[str, Any]]]] = defaultdict(list)
-    for pkey, max_num, cross_hit, compact in new_compacts:
-        by_pattern[pkey].append((cross_hit, max_num, compact))
+    for pkey, max_num, priority_hit, compact in new_compacts:
+        by_pattern[pkey].append((priority_hit, max_num, compact))
 
-    prioritized_reps: list[dict[str, Any]] = []
+    prioritized_reps: list[tuple[int, dict[str, Any]]] = []
     overflow_reps: list[dict[str, Any]] = []
     for pkey in sorted(by_pattern.keys()):
         entries = by_pattern[pkey]
-        # Prefer cross-service correlation hits first; preserve earliest chronological
-        # representative on ties, followed by the highest-magnitude outlier if distinct.
-        cross_entries = [e for e in entries if e[0] > 0]
-        first_entry = cross_entries[0] if cross_entries else entries[0]
-        prioritized_reps.append(first_entry[2])
+        max_priority = max(e[0] for e in entries)
+        best_priority_entries = [e for e in entries if e[0] == max_priority]
+        first_entry = best_priority_entries[0]
+        prioritized_reps.append((first_entry[0], first_entry[2]))
         outlier_entry = max(entries, key=lambda item: (item[0], item[1]))
         if outlier_entry[2].get("evidence_id") != first_entry[2].get("evidence_id"):
             overflow_reps.append(outlier_entry[2])
@@ -482,7 +559,8 @@ def select_diverse_records_for_llm(
             if eid not in {first_entry[2].get("evidence_id"), outlier_entry[2].get("evidence_id")}:
                 overflow_reps.append(entry[2])
 
-    ordered = [*prioritized_reps, *overflow_reps]
+    prioritized_reps.sort(key=lambda item: item[0], reverse=True)
+    ordered = [item[1] for item in prioritized_reps] + overflow_reps
     selected: list[dict[str, Any]] = []
     running_chars = 0
     for compact in ordered[:max_records]:
@@ -510,10 +588,15 @@ def build_evidence_digest_for_llm(
         return {"total_collected": 0, "groups": [], "valid_evidence_ids": []}
     shared_corr, shared_trace = find_cross_service_correlation_ids(records)
     groups = aggregate_evidence_records(records, max_groups=max_groups, max_sample_ids=3)
+    sorted_records = sorted(
+        (_as_dict(rec) for rec in records),
+        key=_signal_priority_score,
+        reverse=True,
+    )
     valid_ids = [
-        str(_as_dict(rec).get("evidence_id") or "").strip()
-        for rec in records
-        if str(_as_dict(rec).get("evidence_id") or "").strip()
+        str(rec.get("evidence_id") or "").strip()
+        for rec in sorted_records
+        if str(rec.get("evidence_id") or "").strip()
     ]
     digest: dict[str, Any] = {
         "total_collected": len(records),

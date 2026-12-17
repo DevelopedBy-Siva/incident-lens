@@ -69,6 +69,21 @@ docker compose exec log-analyzer python scripts/diagnose_grafana_mcp.py \
 
 The diagnostic reports discovered and approved remote tools, sanitized arguments, counts, evidence IDs, and service/datasource/write rejection checks. It exits nonzero if it cannot retrieve historical evidence or an authorization regression appears. Do not pass evaluation ground truth or expected diagnosis to this script.
 
+### GitHub MCP source investigation
+
+Configure GitHub MCP from **Integrations** with the official endpoint `https://api.githubcopilot.com/mcp/x/repos/readonly`, one authorized application repository, the allowed branch/ref list, positive source-directory paths, and a fine-grained PAT. Start with repository **Contents: read-only** and **Metadata: read-only**; grant no write permissions. The backend adds `X-MCP-Readonly: true` independently of UI values, stores credentials server-side, and exposes only discovered, approved read capabilities. For this monorepo, authorize only actual ShopEasy application source paths such as `log-server/shopeasy`; do not authorize `demo-controller/`, tests, docs, or evaluation fixtures. A dedicated application-only repository is the stronger isolation boundary.
+
+Use the connection test to discover the hosted server's current tools, then explicitly approve bounded source reads and commit metadata as needed. The server may change its tool catalog over time. `search_code` is enabled only if the discovered schema accepts an explicit ref; the official documented schema currently lacks that argument, so IncidentLens will keep it locked and use scoped file/directory reads instead. `get_commit` is intentionally disabled because a commit SHA alone cannot prove that it belongs to an authorized ref; commit messages and unscoped patches therefore never enter model context. GitHub evidence identifies source paths, ref, available commit SHA, and permalink; it does not establish which revision was deployed or when.
+
+After saving the integration, verify without invoking an LLM:
+
+```sh
+docker compose exec log-analyzer python scripts/diagnose_github_mcp.py \
+  --project-id <project-id> --query timeout --path log-server/shopeasy/checkout.py
+```
+
+The diagnostic prints only discovery names, execution counts, evidence metadata, and authorization results. It never prints credentials or source excerpts.
+
 Start the IncidentLens React app in a second terminal:
 
 ```sh

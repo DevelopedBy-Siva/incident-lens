@@ -358,7 +358,12 @@ def normalize_log_severity_filter(value: str | Sequence[str] | None) -> tuple[st
     """Validate and normalize optional log levels, including WARN/WARNING aliases."""
     if value is None:
         return ()
-    candidates = [value] if isinstance(value, str) else list(value)
+    if isinstance(value, str):
+        candidates = [value]
+    elif isinstance(value, (list, tuple)):
+        candidates = list(value)
+    else:
+        raise ValueError("severity must be one log-level string or a list of log-level strings")
     normalized: list[str] = []
     for candidate in candidates:
         if not isinstance(candidate, str):

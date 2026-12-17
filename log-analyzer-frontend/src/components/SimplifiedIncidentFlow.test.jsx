@@ -121,7 +121,14 @@ describe("Simplified IncidentLens UI flow", () => {
     expect(screen.getByText("INV-002")).toBeInTheDocument();
     expect(screen.getByText("INV-001")).toBeInTheDocument();
 
-    // Prominent Investigate action triggers selected workflow and navigates
+    investigationsAPI.get.mockResolvedValue({
+      data: {
+        investigation_id: "inv-new-99",
+        status: "completed",
+      },
+    });
+
+    // Prominent Investigate action queues run, polls until completed, and View results navigates
     fireEvent.change(screen.getByLabelText("Investigation approach"), {
       target: { value: "deterministic" },
     });
@@ -129,6 +136,8 @@ describe("Simplified IncidentLens UI flow", () => {
     await waitFor(() =>
       expect(mockTriggerInvestigation).toHaveBeenCalledWith("inc-1", "deterministic")
     );
+    const viewButton = await screen.findByRole("button", { name: /View results/i });
+    fireEvent.click(viewButton);
     expect(mockNavigate).toHaveBeenCalledWith("/investigations/inv-new-99");
   });
 

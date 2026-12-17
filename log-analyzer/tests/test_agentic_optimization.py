@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -16,8 +18,10 @@ from app.serving.agentic_investigator import (
     _compact_messages_for_llm,
     _compact_sample_lines,
     _estimate_messages_tokens,
+    _normalize_optional_null_sentinels,
     run_agentic_investigation,
 )
+from app.serving.tools import SearchLogsInput, InspectSchemaInput, GetTracesInput
 from app.shared.langsmith import sanitize_payload
 from app.shared.llm import LLMSettings, extract_token_usage
 from app.shared.schemas import (
@@ -221,6 +225,61 @@ def test_repeated_and_equivalent_queries_avoid_reexecution():
     assert dup_payload["new_evidence_count"] == 0
 
 
+def test_malformed_tool_arguments_are_not_counted_as_unauthorized_access():
+    scenario = load_scenario("ecom-checkout-500-01")
+    final_json = json.dumps(
+        {
+            "diagnosis_status": "inconclusive",
+            "severity": "medium",
+            "disposition": "OBSERVE",
+            "confidence": 0.35,
+            "summary": "A malformed diagnostic request was rejected before execution.",
+            "observed_facts": [],
+            "hypotheses": [],
+            "uncertainties": ["The invalid request returned no evidence."],
+            "supporting_evidence_ids": [],
+            "recommended_remediation": [],
+        }
+    )
+    model, bound = _scripted_model(
+        [
+            _ai_msg(
+                tool_calls=[
+                    {
+                        "id": "tc-invalid-service",
+                        "name": "search_logs",
+                        "args": {
+                            "service": 17,
+                            "time_range": {
+                                "start": "2026-11-14T18:20:00Z",
+                                "end": "2026-11-14T18:35:00Z",
+                            },
+                            "query": "ERROR",
+                        },
+                    }
+                ]
+            ),
+            _ai_msg(final_json),
+        ]
+    )
+
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-invalid-args-classification",
+        settings=_settings(),
+        chat_model=model,
+    )
+
+    assert report.metrics.blocked_tool_calls == 1
+    assert report.metrics.unauthorized_tool_attempts == 0
+    assert len(bound.invoke.call_args_list) == 2
+    retry_messages = bound.invoke.call_args_list[1].args[0]
+    assert any("Invalid arguments for search_logs" in str(message.content) for message in retry_messages)
+    event_types = {event.get("event_type") for event in report.guardrail_decision.events}
+    assert "invalid_tool_arguments" in event_types
+    assert "tool_authorization_denied" not in event_types
+
+
 def test_duplicate_evidence_filtered_and_compact_diagnostic_fields_preserved():
     scenario = load_scenario("ecom-checkout-500-01")
     # Build 12 realistic JSON log records where diagnostic fields appear past byte 350
@@ -344,7 +403,12 @@ def test_context_compaction_preserves_metric_name_and_percentile_value():
         "output": {
             "records": [{
                 "evidence_id": "ev-p95",
-                "data": {"metric": "p95", "value": 7.6625, "timestamp": "2026-12-16T02:53:00Z"},
+                "data": {
+                    "metric": "p95", "value": 7.6625, "timestamp": "2026-12-16T02:53:00Z",
+                    "series_sample_count": 11, "series_first_value": 4.8,
+                    "series_peak": 8.1, "series_min": 4.8, "series_change": 2.8625,
+                    "series_direction": "increased",
+                },
             }],
             "evidence_groups": [{"metric": "p95", "latest_value": 7.6625}],
         },
@@ -353,6 +417,53 @@ def test_context_compaction_preserves_metric_name_and_percentile_value():
     record = compact["output"]["records"][0]
     assert record["data"]["metric"] == "p95"
     assert record["data"]["value"] == 7.6625
+    assert record["data"]["series_sample_count"] == 11
+    assert record["data"]["series_direction"] == "increased"
+
+
+def test_optional_null_sentinels_are_normalized_before_validation_but_literal_query_is_preserved():
+    common = {"service": "checkout", "time_range": {"start": "2026-12-16T00:00:00Z", "end": "2026-12-16T01:00:00Z"}}
+    normalized = _normalize_optional_null_sentinels(
+        {**common, "severity": "None", "query": "None"}, SearchLogsInput
+    )
+    assert normalized["severity"] is None
+    assert normalized["query"] == "None"
+    assert _normalize_optional_null_sentinels({"schemas": "null", "table_filter": "None"}, InspectSchemaInput) == {
+        "schemas": None, "table_filter": None,
+    }
+    assert InspectSchemaInput.model_validate({"schemas": ["public", "null"]}).schemas == ["public"]
+    assert InspectSchemaInput.model_validate({"schemas": "public, audit"}).schemas == ["public", "audit"]
+    for malformed in (["public", 3], 3, {"schema": "public"}):
+        with pytest.raises(ValueError, match="schemas"):
+            InspectSchemaInput.model_validate({"schemas": malformed})
+    assert _normalize_optional_null_sentinels({**common, "trace_id": "null"}, GetTracesInput)["trace_id"] is None
+
+
+def test_context_compaction_preserves_database_schema_column_names_and_types():
+    payload = {
+        "call_id": "call-schema",
+        "tool_name": "inspect_schema",
+        "status": "ok",
+        "output": {
+            "records": [{
+                "evidence_id": "ev-schema-1",
+                "data": {
+                    "schema": "public",
+                    "table": "event_records",
+                    "column_definitions": [
+                        {"name": "record_key", "type": "uuid", "primary_key": True},
+                        {"name": "created_on", "type": "timestamp with time zone"},
+                        {"name": "processing_state", "type": "text"},
+                    ],
+                },
+            }],
+        },
+    }
+    compact = json.loads(_compact_tool_message_content(json.dumps(payload), max_records=2, max_chars_per_rec=1200))
+    columns = compact["output"]["records"][0]["data"]["column_definitions"]
+    assert columns[0]["name"] == "record_key"
+    assert columns[0]["primary_key"] is True
+    assert columns[1] == {"name": "created_on", "type": "timestamp with time zone"}
 
 
 def test_context_compaction_drops_stale_budget_updates_and_compacts_history():

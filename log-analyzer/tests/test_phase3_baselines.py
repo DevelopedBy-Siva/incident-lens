@@ -51,11 +51,13 @@ def test_deterministic_workflow_normal_and_missing_evidence_cases():
 
     assert isinstance(normal_report, InvestigationReport)
     assert normal_report.execution_status == ExecutionStatus.COMPLETED
-    assert normal_report.diagnosis_status == DiagnosisStatus.SUPPORTED
+    # The new validator keeps a plausible but textually unproven causal link
+    # as a cited hypothesis and caps the diagnosis at LIKELY.
+    assert normal_report.diagnosis_status == DiagnosisStatus.LIKELY
     assert normal_report.workflow_name == "deterministic_investigation"
     assert normal_report.root_cause is not None
-    assert "connection pool" in normal_report.root_cause.lower()
-    assert "request demand" in normal_report.root_cause.lower()
+    assert "unconfirmed" in normal_report.root_cause.lower()
+    assert any("connection pool" in item.lower() and "request demand" in item.lower() for item in normal_report.hypotheses)
     assert "ev-log-0106" in normal_report.supporting_evidence_ids
     assert "ev-met-0104" in normal_report.supporting_evidence_ids
     assert "ev-trc-0102" in normal_report.supporting_evidence_ids

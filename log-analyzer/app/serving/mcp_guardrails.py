@@ -379,6 +379,8 @@ class ToolAuthorizationContext:
 
             if int_type == "github_mcp":
                 raw_repos = cfg.get("repositories") or []
+                if cfg.get("repository_owner") and cfg.get("repository_name"):
+                    raw_repos = [f"{cfg['repository_owner']}/{cfg['repository_name']}"]
                 if isinstance(raw_repos, str):
                     raw_repos = [r.strip() for r in raw_repos.split(",") if r.strip()]
                 for repo in raw_repos:
@@ -619,8 +621,11 @@ def authorize_tool_call(
             "get_slow_queries": {"execute_sql", "get_slow_queries"},
             "get_database_logs": {"get_logs", "query_logs"},
             "get_database_advisors": {"get_advisors"},
+            "search_code": {"search_code"},
+            "get_file_contents": {"get_file_contents"},
+            "list_commits": {"list_commits"},
         }
-        alias_provider = provider in {"grafana_mcp", "supabase_mcp"}
+        alias_provider = provider in {"grafana_mcp", "supabase_mcp", "github_mcp"}
         remotely_approved = bool(remote_aliases.get(cleaned_name, set()) & set(authorized))
         if mode == "direct_api":
             if cleaned_name not in authorized and not (alias_provider and remotely_approved):
@@ -684,9 +689,14 @@ def authorize_tool_call(
             allow_diagnostic_views=True,
         )
         if not sql_decision.allowed:
+            ev_type = (
+                "invalid_sql_query"
+                if getattr(sql_decision, "rejection_kind", "security") == "query_constraint"
+                else "tool_authorization_denied"
+            )
             return AuthorizationDecision(
                 allowed=False,
-                event_type="tool_authorization_denied",
+                event_type=ev_type,
                 reason=sql_decision.reason,
                 tool_name=cleaned_name,
                 provider=provider,
@@ -863,8 +873,18 @@ def sanitize_mcp_tools_for_storage(
 
         prohibited = name in PROHIBITED_TOOLS
         unsupported = name not in supported
+        schema = entry.get("inputSchema") or entry.get("input_schema") or {"type": "object"}
+        github_ref_scoping_unsupported = integration_key == "github_mcp" and name in {"search_code", "get_file_contents", "list_commits"} and not (
+            isinstance((schema.get("properties") or {}), Mapping)
+            and ({"ref", "sha"} & set((schema.get("properties") or {}).keys()))
+        )
+        if integration_key == "github_mcp" and name == "search_code":
+            github_ref_scoping_unsupported = not (
+                isinstance((schema.get("properties") or {}), Mapping)
+                and "ref" in (schema.get("properties") or {})
+            )
         disabled_by_default = name in DISABLED_BY_DEFAULT_TOOLS
-        locked = prohibited or unsupported
+        locked = prohibited or unsupported or github_ref_scoping_unsupported
         # Neither remote annotations nor project UI toggles grant access.
         available = not locked and name in set(approved_tool_names)
         description = str(entry.get("description") or "")[:2000]
@@ -882,5 +902,7 @@ def sanitize_mcp_tools_for_storage(
             item["lock_reason"] = "Blocked by platform safety policy."
         elif unsupported:
             item["lock_reason"] = "IncidentLens does not support executing this tool."
+        elif github_ref_scoping_unsupported:
+            item["lock_reason"] = "Discovered tool schema cannot enforce the authorized ref."
         sanitized.append(item)
     return sanitized

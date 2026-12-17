@@ -34,7 +34,7 @@ from app.serving.scenario_runner import (
     get_investigation_manager,
 )
 from app.shared.database import get_db
-from app.shared.langsmith import configured_langsmith_settings
+from app.shared.langsmith import configured_langsmith_settings, resolve_project_langsmith_settings
 from app.shared.llm import has_llm_credentials
 
 router = APIRouter()
@@ -156,10 +156,24 @@ def _eval_results_dir() -> Path:
     return Path(override) if override else _DEFAULT_EVAL_RESULTS_DIR
 
 
-def _langsmith_trace_url(trace_id: str | None) -> str | None:
+def _langsmith_trace_url(
+    trace_id: str | None,
+    *,
+    project_id: str | None = None,
+    db: Session | None = None,
+) -> str | None:
     if not trace_id:
         return None
-    settings = configured_langsmith_settings()
+    settings = None
+    if project_id and db is not None:
+        integrations = (
+            db.query(ProjectIntegration)
+            .filter(ProjectIntegration.project_id == project_id)
+            .all()
+        )
+        settings = resolve_project_langsmith_settings(integrations)
+    if settings is None:
+        settings = configured_langsmith_settings()
     base = "https://smith.langchain.com"
     if "eu." in settings.endpoint:
         base = "https://eu.smith.langchain.com"
@@ -261,7 +275,11 @@ def _serialize_investigation(
         "retry_count": int(row.retry_count or 0),
         "parent_investigation_id": row.parent_investigation_id,
         "langsmith_trace_id": row.langsmith_trace_id if authorized else None,
-        "langsmith_trace_url": _langsmith_trace_url(row.langsmith_trace_id) if authorized else None,
+        "langsmith_trace_url": (
+            _langsmith_trace_url(row.langsmith_trace_id, project_id=row.project_id, db=db)
+            if authorized
+            else None
+        ),
         "langsmith_trace_restricted": bool(row.langsmith_trace_id and not authorized),
         "initial_incident": row.initial_incident_json,
         "steps": list(row.steps_json or []),

@@ -45,7 +45,11 @@ from app.serving.supabase_sql_policy import (
     validate_and_normalize_supabase_config,
     validate_readonly_postgres_sql,
 )
-from app.serving.tools import build_investigation_tools
+from app.serving.tools import (
+    InspectSchemaInput,
+    _database_query_failure_guidance,
+    build_investigation_tools,
+)
 from app.shared.database import Base, get_db
 from app.shared.llm import LLMSettings
 from app.shared.schemas import DiagnosisStatus, ExecutionStatus, ModelInvestigationOutput
@@ -461,7 +465,7 @@ def test_evidence_normalization_redaction_prompt_injection_and_state_classificat
         "list_tables",
         {
             "structured_content": [
-                {"schema": "public", "name": "orders", "columns": [{"name": "id"}, {"name": "status"}]},
+                {"schema": "public", "name": "orders", "columns": [{"name": "id", "type": "uuid", "primary_key": True}, {"name": "status", "type": "text"}, {"name": "processed_at", "type": "timestamp with time zone"}]},
                 {"schema": "auth", "name": "users", "columns": [{"name": "id"}]},
             ],
             "text_content": [],
@@ -474,6 +478,12 @@ def test_evidence_normalization_redaction_prompt_injection_and_state_classificat
     assert schema_records[0].source_type == "db_schema"
     assert schema_records[0].metadata["observation_kind"] == "schema_metadata"
     assert schema_records[0].timestamp is None
+    assert schema_records[0].metadata["column_definitions"] == [
+        {"name": "id", "type": "uuid", "primary_key": True},
+        {"name": "status", "type": "text"},
+        {"name": "processed_at", "type": "timestamp with time zone"},
+    ]
+    assert compact_evidence_record_for_llm(schema_records[0])["data"]["column_definitions"] == schema_records[0].metadata["column_definitions"]
 
     diag_records, _ = normalize_supabase_response(
         "get_connection_stats",
@@ -496,6 +506,28 @@ def test_evidence_normalization_redaction_prompt_injection_and_state_classificat
     agg = aggregate_evidence_records([rec])
     assert agg[0]["observation_kind"] == "historical_transaction_record"
     assert agg[0]["table"] == "orders"
+
+
+def test_inspect_schema_arguments_normalize_model_null_strings_without_authorizing_them():
+    assert InspectSchemaInput.model_validate({"schemas": "None", "table_filter": "None"}).model_dump() == {
+        "schemas": None,
+        "table_filter": None,
+    }
+    assert InspectSchemaInput.model_validate({"schemas": ["None", "public"]}).schemas == ["public"]
+    assert InspectSchemaInput.model_validate({"schemas": "public, analytics"}).schemas == ["public", "analytics"]
+
+
+def test_undefined_column_recovery_distinguishes_sql_failure_from_authorization_and_outage():
+    guidance = _database_query_failure_guidance(
+        "execute_readonly_sql",
+        'PostgreSQL error 42703: column "order_key" does not exist',
+        ["public.transactions"],
+    )
+    assert "inspect_schema" in guidance
+    assert "public.transactions" in guidance
+    assert "not an authorization denial" in guidance
+    assert "unavailable integration" in guidance
+    assert _database_query_failure_guidance("inspect_schema", "service unavailable") == "service unavailable"
 
 
 def test_result_size_limits_truncate_large_db_results():
@@ -549,7 +581,9 @@ def test_end_to_end_real_streamable_http_supabase_mcp_and_multisource_agent(monk
         @mcp.tool()
         def execute_sql(query: str) -> str:
             q = query.lower()
-            if "pg_stat_activity" in q:
+            if "definitely_missing" in q:
+                raise ValueError('PostgreSQL error 42703: column "definitely_missing" does not exist')
+            elif "pg_stat_activity" in q:
                 rows = [{"state": "active", "wait_event_type": "IO", "wait_event": "DataFileRead", "session_count": 3}]
             elif "payments" in q:
                 rows = [{"id": "pay-1", "order_id": "ord-777", "amount": 50.0, "status": "completed", "created_at": "2026-12-16T02:48:33Z"}]
@@ -656,6 +690,14 @@ def test_end_to_end_real_streamable_http_supabase_mcp_and_multisource_agent(monk
             assert sql_res["status"] == "ok"
             ord_ev_id = sql_res["evidence_ids"][0]
             assert ord_ev_id.startswith("ev-sbm-")
+
+            bad_column_res = tools["execute_readonly_sql"].invoke(
+                {"sql": "SELECT definitely_missing FROM public.orders LIMIT 5"}
+            )
+            assert bad_column_res["status"] == "execution_failure"
+            assert "SQLSTATE 42703" in bad_column_res["error"]
+            assert "inspect_schema" in bad_column_res["error"]
+            assert "not an authorization denial" in bad_column_res["error"]
 
             empty_res = tools["execute_readonly_sql"].invoke(
                 {"sql": "SELECT id, status, created_at FROM public.orders WHERE id = '00000000' LIMIT 5"}

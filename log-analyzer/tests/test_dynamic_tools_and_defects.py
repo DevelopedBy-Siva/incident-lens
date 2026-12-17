@@ -355,6 +355,38 @@ def test_likely_without_root_cause_downgrades_to_inconclusive_consistently():
     assert "downgraded_missing_root_cause" in report.guardrail_decision.tags
 
 
+def test_code_level_root_cause_requires_direct_github_evidence_citation():
+    log = EvidenceRecord(evidence_id="ev-log-code", source_type="log", source="checkout", summary="checkout timeout observed", content="timeout", metadata={})
+    candidate = ModelInvestigationOutput(
+        diagnosis_status=DiagnosisStatus.SUPPORTED, severity="medium", disposition="NEEDS_DEV", confidence=0.8,
+        summary="Checkout latency elevated.", root_cause="The implementation in function payment_timeout caused the error.",
+        observed_facts=["[ev-log-code] A timeout occurred."], hypotheses=[], supporting_evidence_ids=["ev-log-code"],
+        recommended_remediation=["Review the payment timeout behavior."],
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-code-citation", workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-code", source="checkout", environment="demo"), candidate=candidate,
+        retrieved_evidence=[log], unavailable_signals=[], execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
+    )
+    assert report.root_cause is None
+    assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert "uncited_code_root_cause_demoted" in report.guardrail_decision.tags
+
+    code = EvidenceRecord(evidence_id="ev-gh-code", source_type="code", source="github_mcp", summary="Scoped source excerpt", content="function payment_timeout", metadata={"provider": "github_mcp"})
+    candidate.root_cause = "The implementation in function payment_timeout caused the error [ev-gh-code]."
+    candidate.supporting_evidence_ids = ["ev-log-code", "ev-gh-code"]
+    cited_report = validate_and_finalize_report(
+        investigation_id="inv-code-citation-2", workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-code", source="checkout", environment="demo"), candidate=candidate,
+        retrieved_evidence=[log, code], unavailable_signals=[], execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=2),
+    )
+    assert cited_report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "unconfirmed" in (cited_report.root_cause or "").lower()
+    assert any("[ev-gh-code]" in item for item in cited_report.hypotheses)
+
+
 def test_metric_name_and_avg_vs_p95_defects_are_corrected():
     records = normalize_grafana_response(
         "get_metrics",

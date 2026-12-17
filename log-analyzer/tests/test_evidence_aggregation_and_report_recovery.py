@@ -23,6 +23,7 @@ from app.serving.evidence_aggregation import (
     select_diverse_records_for_llm,
 )
 from app.serving.evidence_provider import GrafanaLiveProvider
+from app.serving.report_validator import _correct_false_negative_metric_series_claim
 from app.shared.llm import LLMSettings
 from app.shared.schemas import (
     DiagnosisStatus,
@@ -67,6 +68,37 @@ def _checkout_log(
         source="checkout",
         environment="demo",
     )
+
+
+def test_report_corrects_unavailable_error_rate_trend_when_series_was_retrieved():
+    record = EvidenceRecord(
+        evidence_id="ev-error-rate-series", source_type="metric", source="checkout",
+        timestamp=datetime(2026, 12, 16, 2, 50, tzinfo=timezone.utc),
+        summary="error_rate: 0.18", content='{"values":[[1,"0.02"],[2,"0.18"]]}',
+        metadata={
+            "metric_name": "error_rate", "value": 0.18, "series_first_value": 0.02,
+            "series_sample_count": 2, "series_change": 0.16, "series_direction": "increased",
+        },
+    )
+    updated, changed = _correct_false_negative_metric_series_claim(
+        "The error-rate trajectory is unavailable.", [record]
+    )
+    assert changed
+    assert "2 finite samples" in updated
+    assert "0.02 to 0.18" in updated
+    assert "increased by 0.16" in updated
+    assert "[ev-error-rate-series]" in updated
+
+
+def test_report_does_not_infer_a_metric_trend_from_one_point_or_other_metric():
+    record = EvidenceRecord(
+        evidence_id="ev-p95", source_type="metric", source="checkout",
+        timestamp=datetime(2026, 12, 16, 2, 50, tzinfo=timezone.utc),
+        summary="p95: 0.18", content="{}",
+        metadata={"metric_name": "p95", "value": 0.18, "series_sample_count": 1},
+    )
+    text = "The error-rate trajectory is unavailable."
+    assert _correct_false_negative_metric_series_claim(text, [record]) == (text, False)
 
 
 def test_preserves_legitimate_repeated_events_and_deduplicates_exact_re_fetches():

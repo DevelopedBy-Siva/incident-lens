@@ -21,8 +21,10 @@ from app.shared.schemas import EvidenceRecord
 
 MAX_DB_ROWS_PER_CALL = 20
 MAX_DB_COLUMNS_PER_ROW = 16
+MAX_DB_SCHEMA_COLUMNS = 32
 MAX_DB_CELL_CHARS = 240
 MAX_DB_CONTENT_CHARS = 2000
+MAX_DB_SCHEMA_CONTENT_CHARS = 6000
 
 SUPABASE_MCP_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "inspect_schema": ("list_tables", "inspect_schema"),
@@ -349,7 +351,12 @@ def _is_sensitive_db_column(col_name: str) -> bool:
     return any(frag in lowered for frag in _SENSITIVE_DB_COLUMN_FRAGMENTS)
 
 
-def _sanitize_db_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
+def _sanitize_db_value(
+    value: Any,
+    extra_secrets: Sequence[str] = (),
+    *,
+    max_list_items: int = 12,
+) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
@@ -362,11 +369,19 @@ def _sanitize_db_value(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
     if isinstance(value, Mapping):
         return _sanitize_db_row(value, extra_secrets=extra_secrets)
     if isinstance(value, list):
-        return [_sanitize_db_value(item, extra_secrets=extra_secrets) for item in value[:12]]
-    return _sanitize_db_value(str(value), extra_secrets=extra_secrets)
+        return [
+            _sanitize_db_value(item, extra_secrets=extra_secrets, max_list_items=max_list_items)
+            for item in value[:max_list_items]
+        ]
+    return _sanitize_db_value(str(value), extra_secrets=extra_secrets, max_list_items=max_list_items)
 
 
-def _sanitize_db_row(row: Mapping[str, Any], extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
+def _sanitize_db_row(
+    row: Mapping[str, Any],
+    extra_secrets: Sequence[str] = (),
+    *,
+    max_list_items_by_key: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
     cleaned: dict[str, Any] = {}
     for key, val in list(row.items())[:MAX_DB_COLUMNS_PER_ROW]:
         col = str(key).strip()
@@ -375,7 +390,8 @@ def _sanitize_db_row(row: Mapping[str, Any], extra_secrets: Sequence[str] = ()) 
         if _is_sensitive_db_column(col):
             cleaned[col] = "[REDACTED]"
             continue
-        cleaned[col] = _sanitize_db_value(val, extra_secrets=extra_secrets)
+        list_cap = (max_list_items_by_key or {}).get(col.lower(), 12)
+        cleaned[col] = _sanitize_db_value(val, extra_secrets=extra_secrets, max_list_items=list_cap)
     return sanitize_payload(cleaned, extra_secrets=extra_secrets)
 
 
@@ -507,8 +523,17 @@ def normalize_supabase_response(
     if default_table:
         default_schema, default_table = _split_schema_and_table(default_schema, default_table, default_schema=default_schema)
 
+    schema_list_caps = (
+        {"columns": MAX_DB_SCHEMA_COLUMNS, "column_definitions": MAX_DB_SCHEMA_COLUMNS}
+        if capability == "inspect_schema"
+        else None
+    )
     for row in bounded_rows:
-        safe_row = _sanitize_db_row(row, extra_secrets=extra_secrets)
+        safe_row = _sanitize_db_row(
+            row,
+            extra_secrets=extra_secrets,
+            max_list_items_by_key=schema_list_caps,
+        )
         if not safe_row:
             continue
 
@@ -555,14 +580,30 @@ def normalize_supabase_response(
             # Schema definitions are metadata, not historical incident events.
             timestamp = None
             timestamp_field = None
-            col_names = [
-                str(c.get("name") or c.get("column_name")) if isinstance(c, Mapping) else str(c)
-                for c in (safe_row.get("columns") or [])
-                if (isinstance(c, Mapping) and (c.get("name") or c.get("column_name"))) or isinstance(c, str)
-            ]
+            column_definitions: list[dict[str, Any]] = []
+            for column in safe_row.get("columns") or []:
+                if isinstance(column, Mapping):
+                    name = column.get("name") or column.get("column_name")
+                    if not name:
+                        continue
+                    definition: dict[str, Any] = {"name": str(name)}
+                    col_type = column.get("type") or column.get("data_type") or column.get("udt_name")
+                    if col_type:
+                        definition["type"] = str(col_type)
+                    nullable = column.get("nullable", column.get("is_nullable"))
+                    if nullable is not None:
+                        definition["nullable"] = nullable
+                    primary = column.get("primary_key", column.get("is_primary_key"))
+                    if primary is not None:
+                        definition["primary_key"] = primary
+                    column_definitions.append(definition)
+                elif isinstance(column, str) and column.strip():
+                    column_definitions.append({"name": column.strip()})
+            col_names = [str(column["name"]) for column in column_definitions]
             summary = f"Schema {row_schema}.{row_table or 'table'}" + (
-                f" ({len(col_names)} columns: {', '.join(col_names[:6])})" if col_names else ""
+                f" ({len(col_names)} columns: {', '.join(col_names[:12])})" if col_names else ""
             )
+            advisor_metadata = {"column_definitions": column_definitions} if column_definitions else {}
             source = f"supabase:{row_schema}.{row_table}" if row_table else f"supabase:{row_schema}"
         elif capability == "get_database_advisors":
             source_type = "db_advisor"
@@ -679,6 +720,8 @@ def normalize_supabase_response(
             "table": row_table,
             "row": safe_row,
         }
+        if capability == "inspect_schema" and advisor_metadata.get("column_definitions"):
+            content_payload["column_definitions"] = advisor_metadata["column_definitions"]
         if timestamp_field:
             content_payload["timestamp_field"] = timestamp_field
         if transaction_created_at:
@@ -728,7 +771,7 @@ def normalize_supabase_response(
                 content=sanitize_sensitive_text(
                     json.dumps(content_payload, ensure_ascii=False, default=str),
                     extra_secrets=extra_secrets,
-                )[:MAX_DB_CONTENT_CHARS],
+                )[: (MAX_DB_SCHEMA_CONTENT_CHARS if capability == "inspect_schema" else MAX_DB_CONTENT_CHARS)],
                 metadata={k: v for k, v in metadata.items() if v is not None},
             )
         )

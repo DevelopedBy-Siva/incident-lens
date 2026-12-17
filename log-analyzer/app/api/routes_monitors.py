@@ -151,6 +151,87 @@ def _project_observability_config(db: Session, project_id: str) -> tuple[str, Pr
     return provider, row
 
 
+def _latest_alert_event(db: Session, incident_id: str) -> IncidentAlertEvent | None:
+    return (
+        db.query(IncidentAlertEvent)
+        .filter(IncidentAlertEvent.incident_id == incident_id)
+        .order_by(IncidentAlertEvent.received_at.desc(), IncidentAlertEvent.triggered_at.desc())
+        .first()
+    )
+
+
+def _split_legacy_alert_episode(
+    db: Session,
+    *,
+    incident: Incident,
+    episode_started_at: datetime,
+    monitor_id: str,
+    monitor_id_aliases: tuple[str, ...],
+    signature: str,
+) -> Incident:
+    """Fork one episode from a legacy incident that already contains several starts.
+
+    Existing incident and investigation history stays attached to its original row.
+    Matching alert events are copied into a new episode-scoped incident so the new
+    episode can be investigated on its own when the alert is next delivered.
+    """
+    episode_events = (
+        db.query(IncidentAlertEvent)
+        .filter(
+            IncidentAlertEvent.project_id == incident.project_id,
+            IncidentAlertEvent.incident_id == incident.id,
+            IncidentAlertEvent.monitor_id.in_(monitor_id_aliases),
+            IncidentAlertEvent.triggered_at == episode_started_at,
+        )
+        .order_by(IncidentAlertEvent.received_at.asc())
+        .all()
+    )
+    if not episode_events:
+        return incident
+    firing_events = [event for event in episode_events if event.alert_state != "Recovered"]
+    last_seen = max(
+        (as_utc(event.received_at, event.triggered_at) for event in episode_events),
+        default=episode_started_at,
+    )
+    messages = list(dict.fromkeys(event.message for event in reversed(episode_events) if event.message))[:5]
+    fork = Incident(
+        project_id=incident.project_id,
+        source=incident.source,
+        environment=incident.environment,
+        signature=signature,
+        title=incident.title,
+        priority=incident.priority,
+        monitor_id=monitor_id,
+        monitor_name=incident.monitor_name,
+        detection_rule=incident.detection_rule,
+        first_seen=episode_started_at,
+        last_seen=last_seen,
+        count=max(1, len(firing_events)),
+        sample_lines=messages or list(incident.sample_lines or [])[:1],
+        status="open",
+        auto_tags=list(incident.auto_tags or []),
+    )
+    db.add(fork)
+    db.flush()
+    for event in episode_events:
+        db.add(IncidentAlertEvent(
+            incident_id=fork.id,
+            project_id=event.project_id,
+            source_system=event.source_system,
+            monitor_id=event.monitor_id,
+            monitor_name=event.monitor_name,
+            alert_state=event.alert_state,
+            priority=event.priority,
+            message=event.message,
+            raw_payload_json=event.raw_payload_json,
+            normalized_json=event.normalized_json,
+            triggered_at=event.triggered_at,
+            received_at=event.received_at,
+        ))
+    db.flush()
+    return fork
+
+
 def _ingest_monitor_alert(
     db: Session,
     *,
@@ -167,33 +248,89 @@ def _ingest_monitor_alert(
     tags: list[str],
     raw_payload: dict[str, Any],
     triggered_at: datetime,
+    episode_started_at: datetime | None = None,
+    monitor_id_aliases: tuple[str, ...] = (),
     received_at: datetime | None = None,
     normalized_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     triggered_at = as_utc(triggered_at)
     received_at = as_utc(received_at, triggered_at)
     signature = f"alert:{monitor_id}" if monitor_id else f"alert:{monitor_name[:60]}"
-    active_query = (
+    identity_aliases = tuple(dict.fromkeys((monitor_id, *monitor_id_aliases)))
+    signature_aliases = tuple(f"alert:{identity}" for identity in identity_aliases if identity)
+    candidates = (
         db.query(Incident)
         .filter(
             Incident.project_id == project.id,
-            Incident.signature == signature,
-            Incident.status.in_(["open", "investigating", "mitigated"]),
+            Incident.signature.in_(signature_aliases or (signature,)),
         )
+        .order_by(Incident.last_seen.desc())
+        .all()
     )
-    incident = active_query.order_by(Incident.last_seen.desc()).first()
-    if incident is None and alert_state == "Recovered":
-        # A late resolution still belongs to its firing incident, even if an operator
-        # already changed the incident lifecycle status.
-        incident = (
-            db.query(Incident)
+    incident = None
+    if episode_started_at is not None:
+        possible_episode_events = (
+            db.query(IncidentAlertEvent, Incident)
+            .join(Incident, Incident.id == IncidentAlertEvent.incident_id)
             .filter(
-                Incident.project_id == project.id,
-                Incident.signature == signature,
+                IncidentAlertEvent.project_id == project.id,
+                IncidentAlertEvent.monitor_id.in_(identity_aliases or (monitor_id,)),
+                IncidentAlertEvent.triggered_at == episode_started_at,
+                Incident.signature.in_(signature_aliases or (signature,)),
             )
             .order_by(Incident.last_seen.desc())
-            .first()
+            .all()
         )
+        expected_fingerprint = str((normalized_metadata or {}).get("fingerprint") or "").strip()
+        expected_service = str((normalized_metadata or {}).get("service") or service or "").strip().lower()
+        exact_episode_events = []
+        for event, candidate in possible_episode_events:
+            stored = event.normalized_json if isinstance(event.normalized_json, dict) else {}
+            stored_fingerprint = str(stored.get("fingerprint") or "").strip()
+            stored_service = str(stored.get("service") or candidate.source or "").strip().lower()
+            # Legacy identifiers were based on alert name/rule UID. Use those
+            # aliases only when their stored fingerprint/service still identify
+            # this exact Grafana alert instance.
+            if expected_fingerprint and stored_fingerprint and stored_fingerprint != expected_fingerprint:
+                continue
+            if expected_service and stored_service and stored_service != expected_service:
+                continue
+            exact_episode_events.append((event, candidate))
+        exact_incidents = [candidate for _event, candidate in exact_episode_events]
+        incident = next(
+            (candidate for candidate in exact_incidents
+             if as_utc(candidate.first_seen) == episode_started_at),
+            None,
+        )
+        if incident is None and exact_incidents:
+            # Older ingestion versions attached multiple Grafana starts to one
+            # incident. Fork this episode on replay while preserving old history.
+            incident = _split_legacy_alert_episode(
+                db, incident=exact_incidents[0], episode_started_at=episode_started_at,
+                monitor_id=monitor_id, monitor_id_aliases=identity_aliases,
+                signature=signature,
+            )
+
+    if incident is None:
+        active_candidates = []
+        for candidate in candidates:
+            if candidate.status not in {"open", "investigating", "mitigated"}:
+                continue
+            latest_event = _latest_alert_event(db, candidate.id)
+            latest_state = latest_event.alert_state if latest_event else None
+            if latest_state != "Recovered":
+                active_candidates.append(candidate)
+        # For alerts without a provider start timestamp, retain the prior
+        # active-episode dedupe behavior based on the most recent alert state.
+        if episode_started_at is None and active_candidates:
+            incident = active_candidates[0]
+        elif alert_state == "Recovered" and active_candidates:
+            # Late or incomplete resolution messages still attach to an active
+            # episode; the incident itself remains open for human resolution.
+            incident = active_candidates[0]
+        elif alert_state == "Recovered" and candidates:
+            # A delayed resolution can follow an operator status change.
+            incident = candidates[0]
 
     created = False
     if incident is None:
@@ -216,7 +353,7 @@ def _ingest_monitor_alert(
             monitor_name=monitor_name,
             detection_rule=detection_rule,
             first_seen=triggered_at,
-            last_seen=received_at,
+            last_seen=max(triggered_at, received_at),
             count=1,
             sample_lines=[message] if message else [f"[{alert_state}] {monitor_name}"],
             status="open",
@@ -226,7 +363,7 @@ def _ingest_monitor_alert(
         db.flush()
         created = True
     else:
-        incident.last_seen = max(as_utc(incident.last_seen), received_at)
+        incident.last_seen = max(as_utc(incident.last_seen), triggered_at, received_at)
         if alert_state != "Recovered":
             incident.count = int(incident.count or 0) + 1
         if monitor_name:
@@ -471,7 +608,12 @@ def receive_alert_webhook(
         )
         if not rule_uid and len(raw_alerts) == 1:
             rule_uid = notification.get("id")
-        monitor_id = str(rule_uid or alert_name or metadata.get("fingerprint") or "manual-alert")
+        monitor_id_aliases = tuple(
+            str(value).strip()
+            for value in (rule_uid, metadata.get("fingerprint"), alert_name)
+            if value is not None and str(value).strip()
+        )
+        monitor_id = str(metadata.get("fingerprint") or rule_uid or alert_name or "manual-alert")
         alert_state = str(metadata["state"])
         priority = normalize_priority(metadata.get("severity"))
         service = str(metadata.get("service") or "application")
@@ -481,7 +623,12 @@ def receive_alert_webhook(
             or metadata.get("description")
             or f"{alert_state}: {alert_name}"
         )
-        started_at = parse_utc_timestamp(metadata.get("starts_at")) or received_at
+        episode_started_at = (
+            parse_utc_timestamp(metadata.get("starts_at"))
+            or parse_utc_timestamp(alert.get("startsAt"))
+            or parse_utc_timestamp(notification.get("triggered_at"))
+        )
+        started_at = episode_started_at or received_at
         result = _ingest_monitor_alert(
             db,
             project=project,
@@ -504,6 +651,8 @@ def receive_alert_webhook(
             tags=tags,
             raw_payload=notification,
             triggered_at=started_at,
+            episode_started_at=episode_started_at,
+            monitor_id_aliases=monitor_id_aliases,
             received_at=received_at,
             normalized_metadata=metadata,
         )

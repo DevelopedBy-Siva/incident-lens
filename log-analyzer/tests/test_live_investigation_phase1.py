@@ -405,7 +405,10 @@ def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm
         assert ag_row.tool_events_json[0]["result"]["status"] == "ok"
         assert len(ag_row.evidence_json) == 1
         assert ag_row.evidence_json[0]["evidence_id"] == "ev-gf-gf-warn-1"
-        assert ag_row.guardrail_json["allowed"] is True
+        # Inconclusive diagnoses are capped at confidence 0.50, below the
+        # side-effect policy threshold, so requested actions stay blocked.
+        assert ag_row.guardrail_json["allowed"] is False
+        assert "low_confidence" in ag_row.guardrail_json["tags"]
         assert ag_row.report_json["supporting_evidence_ids"] == ["ev-gf-gf-warn-1"]
         # Ensure steps have unique monotonic step_index and include model & tool stages
         stages = [s["stage"] for s in ag_row.steps_json]

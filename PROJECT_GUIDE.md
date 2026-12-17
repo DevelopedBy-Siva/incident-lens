@@ -115,11 +115,11 @@ The alert-driven path stores the alert and incident first. The `analyze` endpoin
 
 The agentic graph has explicit initialize, model, tool authorization/execution, and report finalization steps. Each tool call validates service scope, time window, arguments, integration authorization, and output size. Results and failures are recorded for UI/audit. Retrieved telemetry, code, and database output are treated as untrusted evidence in prompts. Secrets are redacted before model/tracing export. The agent cannot use retrieved instructions to enlarge its tool permissions.
 
-### 5.3 Live investigation currently has a narrower evidence surface
+### 5.3 Live investigation evidence surface
 
-The live `GrafanaLiveProvider` presently queries Grafana Loki using the Loki HTTP `query_range` API and filters returned log lines. It deliberately reports metrics, deployments, and traces as unavailable. The active path does not currently provide a complete Grafana MCP query implementation for metrics/traces/alerts, nor a live Supabase database diagnostic provider or live GitHub code-retrieval provider through the investigation tools.
+The live `GrafanaLiveProvider` presently queries Grafana Loki using the Loki HTTP `query_range` API and filters returned log lines. It deliberately reports metrics, deployments, and traces as unavailable through that provider. The investigation tools also support discovered and approved Grafana and Supabase MCP capabilities and scoped GitHub source search, file reads, and commit metadata through the shared Streamable HTTP runtime. The GitHub tool set is intersected with the hosted server discovery, platform catalog, and project approvals.
 
-Integration configuration and MCP discovery do exist: the backend can negotiate `tools/list`, store a sanitized tool catalog, and build authorization allowlists/intersections. This is integration setup and policy metadata; it is not, by itself, proof that the investigation runtime dynamically invokes every discovered tool. The live tool set must be read from actual execution code, not the UI's integration labels. GitHub draft PR submission has a separate GitHub API path in `app/serving/remediation.py`.
+GitHub authorization uses one repository allowlist, explicit ref allowlists, and positive source-directory allowlists. Search qualifiers are constructed server-side, path traversal and common restricted content paths are rejected, and returned search matches/listings are filtered before evidence normalization. Commit messages are omitted. `get_commit` remains disabled because the remote tool accepts a SHA without proving membership in the authorized ref. GitHub draft PR submission has a separate GitHub API path in `app/serving/remediation.py` and is not part of investigation capabilities.
 
 Another important boundary: `POST /api/incidents/{id}/investigate` (the active incident UI path) runs the persisted, synchronous live investigation path and records a `ScenarioInvestigation`. `POST /api/live/incidents/{id}/investigate` returns a live report directly. The fixture `/investigations` API instead enqueues a fixture replay on its bounded in-process worker.
 
@@ -202,7 +202,7 @@ The artifact `log-analyzer/evals/results/phase6_20261214T203948Z.md` explicitly 
 ### Partially implemented or deployment-dependent
 
 - **Live telemetry breadth:** live provider has Loki log retrieval; metrics, traces, and deployment queries are unavailable on that provider.
-- **MCP connectors:** tool catalog discovery and authorization metadata exist, but discovery should not be mistaken for runtime support for all Grafana/Supabase/GitHub tools. In particular, active live tool execution does not yet provide end-to-end Supabase diagnostics and repository source browsing.
+- **MCP connectors:** runtime support is limited to explicitly mapped capabilities. GitHub commit details and PR reads remain disabled until they can prove ref/path scope without exposing repository-wide content. Live hosted verification depends on configured project credentials and an available application database.
 - **Alert-to-live-evidence coverage:** webhook snapshots are available, while expanded telemetry depends on an operational Grafana/Loki configuration and matching service labels/time ranges.
 - **Notifications and draft PRs:** these require correctly configured providers, credentials, repository scope, and operator review. No external account success is implied by local code.
 - **Persistence of work:** fixture jobs use a single-process worker; scale-out durability and a distributed job queue are not implemented here.

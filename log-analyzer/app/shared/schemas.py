@@ -170,6 +170,8 @@ class ExecutionMetrics(BaseModel):
     failed_tool_calls: int = Field(default=0, ge=0)
     model_name: Optional[str] = None
     provider: Optional[str] = None
+    code_revision: Optional[str] = None
+    code_dirty: Optional[bool] = None
 
 
 class StructuredRemediationStep(BaseModel):

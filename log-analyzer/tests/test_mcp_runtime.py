@@ -5,7 +5,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from mcp.types import TextContent, Tool
+from mcp.types import EmbeddedResource, TextContent, TextResourceContents, Tool
 
 from app.serving.mcp_runtime import (
     MCPRuntimeError,
@@ -91,6 +91,17 @@ def test_discovered_capabilities_require_explicit_project_approval_and_preserve_
     assert by_name["unknown_tool"]["available"] is False
     assert sanitize_mcp_tools_for_storage("grafana_mcp", [{"name": "search_logs"}])[0]["available"] is False
 
+    github = sanitize_mcp_tools_for_storage(
+        "github_mcp",
+        [{"name": "search_code", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}}, {"name": "push_files"}, {"name": "unknown"}],
+        approved_tool_names=["search_code", "push_files", "unknown"],
+    )
+    gh_by_name = {tool["name"]: tool for tool in github}
+    assert gh_by_name["search_code"]["available"] is False
+    assert gh_by_name["search_code"]["platform_locked"] is True
+    assert gh_by_name["push_files"]["platform_locked"] is True
+    assert gh_by_name["unknown"]["platform_locked"] is True
+
 
 def test_normalizer_supports_structured_json_text_empty_error_and_size_bound():
     class Result:
@@ -114,6 +125,19 @@ def test_normalizer_supports_structured_json_text_empty_error_and_size_bound():
     safe = normalize_mcp_result(Untrusted(), extra_secrets=("private-fixture-secret",))
     assert "[REDACTED_SECRET]" in safe["structured_content"]["detail"]
     assert "private-fixture-secret" not in json.dumps(safe)
+
+
+def test_normalizer_preserves_text_resources_for_provider_filtering():
+    class ResourceResult:
+        structuredContent = {"message": "file contents returned"}
+        content = [EmbeddedResource(type="resource", resource=TextResourceContents(uri="github://repo/file.py", mimeType="text/plain", text="def handler(): pass"))]
+        isError = False
+
+    parsed = normalize_mcp_result(ResourceResult())
+    assert parsed["text_content"] == []
+    assert parsed["resource_content"] == [{"type": "resource", "resource": {"uri": "github://repo/file.py", "mimeType": "text/plain", "text": "def handler(): pass"}}]
+    assert parsed["structured_content"] == {"message": "file contents returned"}
+    assert parsed["unsupported_content_types"] == []
 
 
 def test_normalizer_does_not_count_duplicate_json_text_twice_toward_size_bound():

@@ -64,6 +64,60 @@ PROMETHEUS_LATENCY_BUCKETS = {
     "payment": "shopeasy_payment_duration_seconds_bucket",
 }
 
+PROMETHEUS_SEMANTIC_METRICS: dict[str, dict[str, tuple[str, str]]] = {
+    "checkout": {
+        "error_rate": (
+            '(sum(rate(shopeasy_checkout_requests_total{{instance={inst},result=~"dependency_error|error"}}[5m])) or vector(0)) '
+            '/ clamp_min((sum(rate(shopeasy_checkout_requests_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
+            "ratio",
+        ),
+        "failure_rate": (
+            '(sum(rate(shopeasy_checkout_requests_total{{instance={inst},result=~"dependency_error|error"}}[5m])) or vector(0)) '
+            '/ clamp_min((sum(rate(shopeasy_checkout_requests_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
+            "ratio",
+        ),
+        "request_rate": (
+            'sum(rate(shopeasy_checkout_requests_total{{instance={inst}}}[5m]))',
+            "req/s",
+        ),
+    },
+    "payment": {
+        "error_rate": (
+            '(sum(rate(shopeasy_payment_charges_total{{instance={inst},result=~"declined|order_not_found|state_conflict|order_not_chargeable|amount_mismatch|reservation_missing"}}[5m])) or vector(0)) '
+            '/ clamp_min((sum(rate(shopeasy_payment_charges_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
+            "ratio",
+        ),
+        "failure_rate": (
+            '(sum(rate(shopeasy_payment_charges_total{{instance={inst},result=~"declined|order_not_found|state_conflict|order_not_chargeable|amount_mismatch|reservation_missing"}}[5m])) or vector(0)) '
+            '/ clamp_min((sum(rate(shopeasy_payment_charges_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
+            "ratio",
+        ),
+        "request_rate": (
+            'sum(rate(shopeasy_payment_charges_total{{instance={inst}}}[5m]))',
+            "req/s",
+        ),
+    },
+}
+
+
+def _format_metric_number(value: Any) -> str:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(num):
+        return str(value)
+    if num == 0.0:
+        return "0"
+    abs_num = abs(num)
+    if abs_num >= 100.0:
+        formatted = f"{num:.2f}"
+    elif abs_num >= 1.0:
+        formatted = f"{num:.3f}"
+    else:
+        formatted = f"{num:.4f}"
+    return formatted.rstrip("0").rstrip(".") or "0"
+
 
 class GrafanaMCPMappingError(ValueError):
     """The discovered remote tool cannot safely satisfy the capability."""
@@ -173,6 +227,12 @@ def build_remote_arguments(
         literal = str(request.get("query") or "").strip()
         if literal:
             selector += " |= " + json.dumps(literal[:200])
+        correlation_id = str(request.get("correlation_id") or "").strip()
+        if correlation_id:
+            selector += " |= " + json.dumps(correlation_id[:128])
+        trace_id = str(request.get("trace_id") or "").strip()
+        if trace_id:
+            selector += " |= " + json.dumps(trace_id[:128])
         severity = request.get("severity")
         if severity:
             levels = severity if isinstance(severity, (list, tuple)) else [severity]
@@ -190,6 +250,7 @@ def build_remote_arguments(
         instance = PROMETHEUS_SERVICE_INSTANCES.get(service)
         if not instance:
             raise GrafanaMCPMappingError("No authorized Prometheus target mapping exists for this service.")
+        semantic_entry = PROMETHEUS_SEMANTIC_METRICS.get(service, {}).get(metric.lower())
         percentile_match = re.fullmatch(r"(?:latency_)?p(50|90|95|99)", metric.lower())
         if percentile_match:
             bucket = PROMETHEUS_LATENCY_BUCKETS.get(service)
@@ -200,6 +261,8 @@ def build_remote_arguments(
                 f'histogram_quantile({percentile:g}, '
                 f'sum by (le) (rate({bucket}{{instance={json.dumps(instance)}}}[5m])))'
             )
+        elif semantic_entry is not None:
+            args[qkey] = semantic_entry[0].format(inst=json.dumps(instance))
         elif re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_:]*", metric):
             args[qkey] = f'{metric}{{instance={json.dumps(instance)}}}'
         else:
@@ -370,6 +433,7 @@ def normalize_grafana_response(
         seen.add(digest)
         metric_points = item.get("values") if isinstance(item.get("values"), list) else []
         latest_finite_metric_point = None
+        first_finite_metric_point = None
         finite_metric_values: list[float] = []
         if capability == "get_metrics":
             for point in metric_points:
@@ -379,6 +443,8 @@ def normalize_grafana_response(
                     num_val = float(point[1])
                     if math.isfinite(num_val):
                         finite_metric_values.append(num_val)
+                        if first_finite_metric_point is None:
+                            first_finite_metric_point = point
                         latest_finite_metric_point = point
                 except (TypeError, ValueError):
                     continue
@@ -426,7 +492,8 @@ def normalize_grafana_response(
         if summary_value is None:
             summary_value = f"Grafana {capability} result"
         if capability == "get_metrics" and latest_metric_value is not None:
-            summary_value = f"{metric_label or summary_value}: {latest_metric_value}"
+            formatted_val = _format_metric_number(latest_metric_value)
+            summary_value = f"{metric_label or summary_value}: {formatted_val}"
         elif capability == "get_metrics" and metric_points:
             summary_value = f"{metric_label or summary_value}: no finite datapoint"
         evidence_source_type = {
@@ -459,6 +526,32 @@ def normalize_grafana_response(
             )
         ):
             resolved_unit = "s"
+        elif (
+            not resolved_unit
+            and capability == "get_metrics"
+            and isinstance(metric_label, str)
+            and requested_service in PROMETHEUS_SEMANTIC_METRICS
+            and metric_label.strip().lower() in PROMETHEUS_SEMANTIC_METRICS[str(requested_service)]
+        ):
+            resolved_unit = PROMETHEUS_SEMANTIC_METRICS[str(requested_service)][metric_label.strip().lower()][1]
+
+        formatted_latest_value = (
+            _format_metric_number(latest_metric_value)
+            if capability == "get_metrics" and latest_metric_value is not None
+            else latest_metric_value
+        )
+        first_metric_value = first_finite_metric_point[1] if first_finite_metric_point else None
+        series_change = (
+            round(float(latest_metric_value) - float(first_metric_value), 4)
+            if latest_metric_value is not None and first_metric_value is not None
+            else None
+        )
+        series_direction = (
+            "increased" if series_change is not None and series_change > 0
+            else "decreased" if series_change is not None and series_change < 0
+            else "unchanged" if series_change == 0
+            else None
+        )
 
         records.append(EvidenceRecord(
             evidence_id=f"ev-gfm-{digest}",
@@ -485,10 +578,13 @@ def normalize_grafana_response(
                 "correlation_id": find_value(item, {"correlation_id", "correlationid"}),
                 "trace_id": find_value(item, {"traceid", "trace_id", "trace_id_hex"}),
                 "metric_name": resolved_metric_name,
-                "value": latest_metric_value,
+                "value": formatted_latest_value,
                 "series_peak": round(max(finite_metric_values), 4) if finite_metric_values else None,
                 "series_min": round(min(finite_metric_values), 4) if finite_metric_values else None,
                 "series_sample_count": len(finite_metric_values) if finite_metric_values else None,
+                "series_first_value": round(float(first_metric_value), 4) if first_metric_value is not None else None,
+                "series_change": series_change,
+                "series_direction": series_direction,
                 "labels": find_value(item, {"labels", "stream"}),
                 "unit": resolved_unit,
                 "query": (request_arguments or {}).get("metric") or (request_arguments or {}).get("query"),

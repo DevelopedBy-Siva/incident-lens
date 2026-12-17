@@ -12,6 +12,7 @@ import ipaddress
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 from concurrent.futures import TimeoutError as FutureTimeoutError
@@ -34,6 +35,7 @@ MAX_MCP_TOOLS = 500
 MAX_MCP_PAGES = 20
 MAX_MCP_SCHEMA_CHARS = 16_000
 MAX_MCP_RESULT_CHARS = 32_000
+MAX_GITHUB_SOURCE_RESPONSE_CHARS = 1_000_000
 MAX_MCP_TRACE_RESULT_CHARS = 64_000
 DEFAULT_MCP_TIMEOUT_SECONDS = 15.0
 _ALLOWED_ENDPOINT_FIELDS = {
@@ -45,6 +47,15 @@ _ALLOWED_ENDPOINT_FIELDS = {
 
 class MCPRuntimeError(RuntimeError):
     """Sanitized MCP runtime failure."""
+
+
+def validate_github_mcp_endpoint(endpoint: str) -> str:
+    """Accept only official hosted GitHub MCP URLs whose path enforces read-only mode."""
+    parsed = urlparse(str(endpoint or "").strip())
+    path = parsed.path.rstrip("/")
+    if parsed.scheme != "https" or parsed.hostname != "api.githubcopilot.com" or parsed.query or not re.fullmatch(r"/mcp/(?:readonly|x/[A-Za-z0-9_-]+/readonly)", path):
+        raise MCPRuntimeError("GitHub MCP endpoint must be an official hosted read-only URL.")
+    return str(endpoint).strip()
 
 
 def _docker_hosts() -> set[str]:
@@ -137,6 +148,8 @@ def endpoint_for_integration(integration: Any) -> str:
     endpoint = str(config.get(field) or "").strip()
     if not endpoint:
         raise MCPRuntimeError("MCP endpoint is not configured for this integration.")
+    if str(integration_type) == "github_mcp":
+        endpoint = validate_github_mcp_endpoint(endpoint)
     return validate_mcp_endpoint(endpoint)
 
 
@@ -160,6 +173,9 @@ def build_auth_headers(config: Mapping[str, Any], integration_type: str | None =
             if name.lower() == "authorization" and token:
                 continue
             headers[name] = val
+    if integration_type == "github_mcp":
+        # The platform enforces read-only mode even if a saved/custom header tries to disable it.
+        headers["X-MCP-Readonly"] = "true"
     return headers
 
 
@@ -222,6 +238,7 @@ def _trace_span_count(value: Any) -> int:
 def normalize_mcp_result(
     result: Any, *, max_chars: int = MAX_MCP_RESULT_CHARS,
     extra_secrets: tuple[str, ...] = (), prioritize_trace_spans: bool = False,
+    reject_oversize: bool = False,
 ) -> dict[str, Any]:
     """Normalize SDK CallToolResult content while bounding and sanitizing output."""
     structured = getattr(result, "structuredContent", None)
@@ -230,6 +247,7 @@ def normalize_mcp_result(
     blocks: list[Any] = getattr(result, "content", None) or []
     texts: list[str] = []
     unsupported: list[str] = []
+    resources: list[dict[str, Any]] = []
     for block in blocks:
         if isinstance(block, TextContent) or getattr(block, "type", None) == "text":
             text = str(getattr(block, "text", ""))
@@ -244,6 +262,17 @@ def normalize_mcp_result(
             except (json.JSONDecodeError, TypeError):
                 pass
             texts.append(text)
+        elif getattr(block, "type", None) == "resource":
+            # GitHub MCP get_file_contents can return a text resource rather than
+            # a TextContent block. Preserve bounded text for provider-side path filtering.
+            resource = getattr(block, "resource", None)
+            resource_text = getattr(resource, "text", None)
+            if isinstance(resource_text, str):
+                resources.append({"type": "resource", "resource": {"uri": getattr(resource, "uri", None), "mimeType": getattr(resource, "mimeType", None), "text": resource_text}})
+            elif isinstance(getattr(resource, "blob", None), str):
+                resources.append({"type": "resource", "resource": {"uri": getattr(resource, "uri", None), "mimeType": getattr(resource, "mimeType", None), "blob": getattr(resource, "blob")}})
+            else:
+                unsupported.append("binary_resource")
         else:
             unsupported.append(str(getattr(block, "type", type(block).__name__))[:40])
     if structured is None and texts:
@@ -251,11 +280,21 @@ def normalize_mcp_result(
     normalized: dict[str, Any] = {
         "structured_content": structured,
         "text_content": texts,
+        "resource_content": resources,
         "is_error": bool(getattr(result, "isError", getattr(result, "is_error", False))),
         "unsupported_content_types": unsupported,
         "truncated": False,
     }
     rendered = json.dumps(normalized, ensure_ascii=False, default=str)
+    if reject_oversize and len(rendered) > max(1, int(max_chars)):
+        # Never clip a source resource: doing so could create apparently valid but
+        # incomplete code. Keep only the bounded non-source status text for errors.
+        normalized["structured_content"] = None
+        normalized["text_content"] = []
+        normalized["resource_content"] = []
+        normalized["truncated"] = True
+        normalized["truncation_reason"] = "response_exceeds_limit"
+        rendered = json.dumps(normalized, ensure_ascii=False, default=str)
     if len(rendered) > max(1, int(max_chars)):
         if prioritize_trace_spans and structured is not None:
             normalized["original_span_count"] = _trace_span_count(structured)
@@ -264,9 +303,16 @@ def normalize_mcp_result(
             normalized["partial"] = True
             rendered = json.dumps(normalized, ensure_ascii=False, default=str)
     if len(rendered) > max(1, int(max_chars)):
-        normalized["structured_content"] = None
-        normalized["text_content"] = [rendered[: max(1, int(max_chars))]]
-        normalized["truncated"] = True
+        if resources:
+            normalized["structured_content"] = None
+            normalized["resource_content"] = []
+            normalized["truncated"] = True
+            normalized["truncation_reason"] = "response_exceeds_limit"
+            rendered = json.dumps(normalized, ensure_ascii=False, default=str)
+        else:
+            normalized["structured_content"] = None
+            normalized["text_content"] = [rendered[: max(1, int(max_chars))]]
+            normalized["truncated"] = True
     sanitized = sanitize_payload(normalized, extra_secrets=extra_secrets)
     return sanitized
 
@@ -315,6 +361,8 @@ def execute_authorized_integration_tool(
     auth_context: Any,
     timeout: float = DEFAULT_MCP_TIMEOUT_SECONDS,
     extra_secrets: tuple[str, ...] = (),
+    max_result_chars: int | None = None,
+    reject_oversize: bool = False,
 ) -> dict[str, Any]:
     """Validate tenant, discovered capability, project grant, then invoke MCP."""
     from app.serving.mcp_guardrails import authorize_tool_call
@@ -369,6 +417,7 @@ def execute_authorized_integration_tool(
         workflow="investigation",
     )
     if not decision.allowed:
+        is_query_validation = decision.event_type in {"invalid_tool_arguments", "invalid_sql_query"}
         return {
             "result": None,
             "activity": {
@@ -377,9 +426,9 @@ def execute_authorized_integration_tool(
                 "transport": "MCP",
                 "remote_tool_name": tool_name,
                 "arguments": sanitize_payload(dict(arguments), extra_secrets=extra_secrets),
-                "authorization": "denied",
+                "authorization": "not_applicable" if is_query_validation else "denied",
                 "duration_ms": round((monotonic() - started) * 1000, 3),
-                "result_status": "unauthorized_request",
+                "result_status": "invalid_arguments" if is_query_validation else "unauthorized_request",
                 "error": sanitize_sensitive_text(decision.reason, extra_secrets=extra_secrets)[:300],
                 "evidence_count": 0,
             },
@@ -400,24 +449,35 @@ def execute_authorized_integration_tool(
             allowed_tool_names=approved,
             timeout=timeout,
             extra_secrets=extra_secrets,
-            max_result_chars=(MAX_MCP_TRACE_RESULT_CHARS if tool_name == "get_tempo_trace" else None),
+            max_result_chars=(max_result_chars or (MAX_GITHUB_SOURCE_RESPONSE_CHARS if getattr(integration, "integration_type", None) == "github_mcp" and tool_name == "get_file_contents" else (MAX_MCP_TRACE_RESULT_CHARS if tool_name == "get_tempo_trace" else None))),
+            reject_oversize=reject_oversize or (getattr(integration, "integration_type", None) == "github_mcp" and tool_name == "get_file_contents"),
         )
         result_status = "remote_tool_error" if normalized.get("is_error") else (
-            "empty_result" if not normalized.get("structured_content") and not normalized.get("text_content") else "success"
+            "empty_result" if not normalized.get("structured_content") and not normalized.get("text_content") and not normalized.get("resource_content") else "success"
         )
+        remote_error = None
+        if result_status == "remote_tool_error":
+            err_texts = [str(t).strip() for t in (normalized.get("text_content") or []) if str(t).strip()]
+            if err_texts:
+                remote_error = sanitize_sensitive_text(" ".join(err_texts), extra_secrets=extra_secrets)[:240]
+            elif normalized.get("structured_content") is not None:
+                remote_error = sanitize_sensitive_text(str(normalized["structured_content"]), extra_secrets=extra_secrets)[:240]
+        activity_payload = {
+            "integration": str(getattr(integration, "integration_type", "MCP")),
+            "integration_id": integration_id,
+            "transport": "MCP",
+            "remote_tool_name": tool_name,
+            "arguments": sanitize_payload(dict(arguments), extra_secrets=extra_secrets),
+            "authorization": "allowed",
+            "duration_ms": round((monotonic() - started) * 1000, 3),
+            "result_status": result_status,
+            "evidence_count": 0,
+        }
+        if remote_error:
+            activity_payload["error"] = remote_error
         return {
             "result": normalized,
-            "activity": {
-                "integration": str(getattr(integration, "integration_type", "MCP")),
-                "integration_id": integration_id,
-                "transport": "MCP",
-                "remote_tool_name": tool_name,
-                "arguments": sanitize_payload(dict(arguments), extra_secrets=extra_secrets),
-                "authorization": "allowed",
-                "duration_ms": round((monotonic() - started) * 1000, 3),
-                "result_status": result_status,
-                "evidence_count": 0,
-            },
+            "activity": activity_payload,
         }
     except MCPRuntimeError as exc:
         reason = sanitize_sensitive_text(str(exc), extra_secrets=extra_secrets)[:300]
@@ -626,7 +686,7 @@ class MCPSessionPool:
                 "tool_count": len(entry.catalog or {}),
             }
 
-    def call(self, *, project_id: str, integration_id: str, investigation_id: str, endpoint: str, headers: Mapping[str, str] | None, remote_tool_name: str, arguments: Mapping[str, Any], allowed_tool_names: set[str] | frozenset[str], timeout: float = DEFAULT_MCP_TIMEOUT_SECONDS, extra_secrets: tuple[str, ...] = (), max_result_chars: int | None = None) -> dict[str, Any]:
+    def call(self, *, project_id: str, integration_id: str, investigation_id: str, endpoint: str, headers: Mapping[str, str] | None, remote_tool_name: str, arguments: Mapping[str, Any], allowed_tool_names: set[str] | frozenset[str], timeout: float = DEFAULT_MCP_TIMEOUT_SECONDS, extra_secrets: tuple[str, ...] = (), max_result_chars: int | None = None, reject_oversize: bool = False) -> dict[str, Any]:
         endpoint = validate_mcp_endpoint(endpoint)
         if remote_tool_name not in allowed_tool_names:
             raise MCPRuntimeError("MCP tool is not authorized for this integration.")
@@ -652,6 +712,7 @@ class MCPSessionPool:
                 max_chars=max_result_chars or self.max_result_chars,
                 extra_secrets=extra_secrets,
                 prioritize_trace_spans=remote_tool_name == "get_tempo_trace",
+                reject_oversize=reject_oversize,
             ), entry
 
         with self._lock:

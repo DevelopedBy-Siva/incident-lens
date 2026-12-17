@@ -218,8 +218,9 @@ def test_agentic_workflow_normal_completion_on_sufficient_evidence():
     assert isinstance(report, InvestigationReport)
     assert report.workflow_name == "agentic_investigation"
     assert report.execution_status == ExecutionStatus.COMPLETED
-    assert report.diagnosis_status == DiagnosisStatus.SUPPORTED
-    assert "connection pool" in (report.root_cause or "").lower()
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "unconfirmed" in (report.root_cause or "").lower()
+    assert any("connection pool" in item.lower() for item in report.hypotheses)
     assert "ev-log-0106" in report.supporting_evidence_ids
     assert report.metrics.model_calls == 3
     assert report.metrics.tool_calls == 6

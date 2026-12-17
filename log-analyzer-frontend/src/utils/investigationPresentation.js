@@ -790,6 +790,7 @@ const REPORT_VALIDATION_EVENT_TYPES = new Set([
   "invalid_evidence_citation_removed",
   "diagnosis_downgraded_inconclusive",
   "causal_certainty_downgraded",
+  "database_state_not_substituted_for_incident_cause",
   "unqueried_service_claim_corrected",
   "unverified_environment_claim_corrected",
   "unsupported_diagnostic_claim_removed",
@@ -797,6 +798,8 @@ const REPORT_VALIDATION_EVENT_TYPES = new Set([
   "unjustified_causal_claim_qualified",
   "unsupported_summary_claim_corrected",
   "false_no_evidence_claim_corrected",
+  "false_missing_metric_series_claim_corrected",
+  "false_unauthorized_claim_corrected",
   "unsupported_recommendation_removed",
   "unsafe_remediation_blocked",
   "metric_percentile_claim_corrected",
@@ -811,10 +814,16 @@ const NON_SECURITY_GUARDRAIL_TAGS = new Set([
   "severity_floor_enforced",
   "disposition_floor_enforced",
   "uncited_fact_demoted_to_hypothesis",
+  "uncited_code_claim_demoted",
+  "uncited_code_root_cause_demoted",
+  "uncited_code_summary_replaced",
+  "material_runtime_evidence_citation_added",
+  "database_state_not_substituted_for_incident_cause",
   "unverified_evidence_id_removed",
   "downgraded_missing_evidence_citations",
   "downgraded_missing_root_cause",
   "causal_certainty_downgraded",
+  "confidence_aligned_with_diagnosis",
   "unqueried_service_claim_corrected",
   "unverified_environment_claim_corrected",
   "unsupported_diagnostic_claim_removed",
@@ -822,30 +831,48 @@ const NON_SECURITY_GUARDRAIL_TAGS = new Set([
   "unjustified_causal_claim_qualified",
   "unsupported_summary_claim_corrected",
   "false_no_evidence_claim_corrected",
+  "false_missing_metric_series_claim_corrected",
+  "false_unauthorized_claim_corrected",
   "unsupported_recommendation_removed",
   "unsafe_remediation_blocked",
   "metric_percentile_claim_corrected",
 ]);
 
+function isValidationOnlyArgEvent(ev, unauthorizedAttempts) {
+  if (!ev || !["invalid_tool_arguments", "invalid_sql_query"].includes(ev.event_type)) {
+    return false;
+  }
+  if (ev.details?.validation_error === true) return true;
+  const reason = String(ev.reason || "");
+  return (
+    Number(unauthorizedAttempts || 0) === 0 &&
+    !/outside allowed scope|cross-project|unauthorized|not authorized/i.test(reason)
+  );
+}
+
 export function evaluateSafetyAndConfidence(detail) {
   const guardrail = detail?.guardrail_decision;
   const report = detail?.report || {};
   const events = Array.isArray(guardrail?.events) ? guardrail.events : [];
+  const metrics = detail?.metrics || {};
+  const unauthorizedAttempts = Number(metrics.unauthorized_tool_attempts || 0);
   const citationValidationEvents = events.filter(
     (ev) => ev && ev.event_type === "invalid_evidence_citation_removed"
   );
   const blockedEvents = events.filter(
-    (ev) => ev && ev.outcome === "blocked" && !REPORT_VALIDATION_EVENT_TYPES.has(ev.event_type)
+    (ev) =>
+      ev &&
+      ev.outcome === "blocked" &&
+      !REPORT_VALIDATION_EVENT_TYPES.has(ev.event_type) &&
+      !isValidationOnlyArgEvent(ev, unauthorizedAttempts)
   );
   const tags = Array.isArray(guardrail?.tags) ? guardrail.tags : [];
-  const metrics = detail?.metrics || {};
   const hasGuardrail = guardrail != null && typeof guardrail === "object";
   const hasPolicyStep =
     Array.isArray(detail?.steps) &&
     detail.steps.some((step) => step && step.stage === "policy_check" && step.status === "completed");
   const hasToolEvents = Array.isArray(detail?.tool_events) && detail.tool_events.length > 0;
 
-  const unauthorizedAttempts = Number(metrics.unauthorized_tool_attempts || 0);
   const blockedCount = blockedEvents.length;
   const policyViolationTags = tags.filter((t) => !NON_SECURITY_GUARDRAIL_TAGS.has(t));
   const hasSecurityViolation =
@@ -1074,6 +1101,10 @@ export function normalizeToolExecution(item, detail, refsByRawId) {
 
   const statusRaw = String(res.status || "").toLowerCase();
   const errLower = String(res.error || res.message || "").toLowerCase();
+  const explicitlyDenied =
+    statusRaw === "unauthorized_request" ||
+    res.output?.activity?.authorization === "denied" ||
+    errLower.includes("outside allowed scope");
   const resultCount =
     res.output && typeof res.output === "object" && res.output.count != null
       ? Number(res.output.count)
@@ -1095,10 +1126,14 @@ export function normalizeToolExecution(item, detail, refsByRawId) {
   } else if (statusRaw === "ok") {
     outcomeLabel = "Successful";
     outcomeTone = "text-emerald-300 border-emerald-500/30 bg-emerald-500/10";
-  } else if (errLower.includes("outside allowed scope") || errLower.includes("unauthorized") || errLower.includes("blocked")) {
+  } else if (explicitlyDenied) {
     outcomeLabel = "Unauthorized request";
     outcomeTone = "text-red-300 border-red-500/30 bg-red-500/10";
     authorizationOutcome = "Rejected by guardrail";
+  } else if (statusRaw === "invalid_query") {
+    outcomeLabel = "Invalid query";
+    outcomeTone = "text-amber-300 border-amber-500/30 bg-amber-500/10";
+    authorizationOutcome = "Not an authorization decision";
   } else if (errLower.includes("not implemented or authorized") || statusRaw === "unavailable") {
     outcomeLabel = "Unsupported tool";
     outcomeTone = "text-amber-300 border-amber-500/30 bg-amber-500/10";
@@ -1108,9 +1143,6 @@ export function normalizeToolExecution(item, detail, refsByRawId) {
     outcomeTone = "text-amber-300 border-amber-500/30 bg-amber-500/10";
   } else if (errLower.includes("429") || errLower.includes("rate limit")) {
     outcomeLabel = "Rate-limit retry";
-    outcomeTone = "text-amber-300 border-amber-500/30 bg-amber-500/10";
-  } else if (statusRaw === "invalid_query") {
-    outcomeLabel = "Invalid query";
     outcomeTone = "text-amber-300 border-amber-500/30 bg-amber-500/10";
   }
 

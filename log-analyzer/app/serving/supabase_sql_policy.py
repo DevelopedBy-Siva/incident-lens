@@ -285,6 +285,7 @@ class SQLValidationResult:
     normalized_sql: str | None = None
     referenced_tables: tuple[str, ...] = ()
     uses_diagnostic_view: bool = False
+    rejection_kind: str = "security"
 
 
 def extract_project_ref_from_dsn(dsn: str | None) -> str | None:
@@ -465,6 +466,21 @@ def _is_scalar_aggregate_select(select_node: exp.Select) -> bool:
     return True
 
 
+def _validate_select_joins(branch: exp.Select) -> tuple[bool, str]:
+    """Verify JOIN count and absence of CROSS / unguarded JOINs."""
+    joins = list(branch.args.get("joins") or [])
+    if len(joins) > MAX_SQL_JOINS:
+        return False, f"Query exceeds maximum allowed JOIN count ({MAX_SQL_JOINS})."
+    for join in joins:
+        kind = str(join.kind or "").upper()
+        side = str(join.side or "").upper()
+        if "CROSS" in kind or "CROSS" in side:
+            return False, "CROSS JOIN is not permitted."
+        if join.args.get("on") is None and not join.args.get("using"):
+            return False, "JOIN clauses must specify ON or USING conditions."
+    return True, "ok"
+
+
 def _validate_select_branch(
     branch: exp.Expression,
     *,
@@ -472,50 +488,42 @@ def _validate_select_branch(
     allowed_tables: frozenset[str],
     cte_names: set[str],
     require_limit: bool,
-) -> tuple[bool, str, set[str], bool]:
+) -> tuple[bool, str, set[str], bool, str]:
     if not isinstance(branch, exp.Select):
-        return False, "Only SELECT statement branches are permitted.", set(), False
+        return False, "Only SELECT statement branches are permitted.", set(), False, "security"
 
-    # Validate LIMIT / OFFSET bounds
+    joins_ok, joins_reason = _validate_select_joins(branch)
+    if not joins_ok:
+        return False, joins_reason, set(), False, "security"
+
+    # Validate LIMIT / OFFSET bounds (query shape constraints on an otherwise authorized SELECT)
     limit_node = branch.args.get("limit")
     if limit_node is not None:
         limit_expr = limit_node.expression
         if not isinstance(limit_expr, exp.Literal) or limit_expr.is_string:
-            return False, "LIMIT must be a bounded positive integer literal.", set(), False
+            return False, "LIMIT must be a bounded positive integer literal.", set(), False, "query_constraint"
         try:
             limit_val = int(str(limit_expr.this))
         except (TypeError, ValueError):
-            return False, "LIMIT must be a bounded positive integer literal.", set(), False
+            return False, "LIMIT must be a bounded positive integer literal.", set(), False, "query_constraint"
         if limit_val < 1 or limit_val > MAX_SQL_LIMIT:
-            return False, f"LIMIT {limit_val} is outside allowed bounds (1..{MAX_SQL_LIMIT}).", set(), False
+            return False, f"LIMIT {limit_val} is outside allowed bounds (1..{MAX_SQL_LIMIT}).", set(), False, "query_constraint"
     elif require_limit and not _is_scalar_aggregate_select(branch):
-        return False, f"Unbounded SELECT rejected: include an explicit LIMIT <= {MAX_SQL_LIMIT}.", set(), False
+        return False, f"Unbounded SELECT rejected: include an explicit LIMIT <= {MAX_SQL_LIMIT}.", set(), False, "query_constraint"
 
     offset_node = branch.args.get("offset")
     if offset_node is not None:
         offset_expr = offset_node.expression
         if not isinstance(offset_expr, exp.Literal) or offset_expr.is_string:
-            return False, "OFFSET must be a bounded integer literal.", set(), False
+            return False, "OFFSET must be a bounded integer literal.", set(), False, "query_constraint"
         try:
             offset_val = int(str(offset_expr.this))
         except (TypeError, ValueError):
-            return False, "OFFSET must be a bounded integer literal.", set(), False
+            return False, "OFFSET must be a bounded integer literal.", set(), False, "query_constraint"
         if offset_val < 0 or offset_val > MAX_SQL_OFFSET:
-            return False, f"OFFSET {offset_val} exceeds maximum allowed ({MAX_SQL_OFFSET}).", set(), False
+            return False, f"OFFSET {offset_val} exceeds maximum allowed ({MAX_SQL_OFFSET}).", set(), False, "query_constraint"
 
-    # Validate joins (no CROSS JOIN, no unguarded joins, max join count)
-    joins = list(branch.args.get("joins") or [])
-    if len(joins) > MAX_SQL_JOINS:
-        return False, f"Query exceeds maximum allowed JOIN count ({MAX_SQL_JOINS}).", set(), False
-    for join in joins:
-        kind = str(join.kind or "").upper()
-        side = str(join.side or "").upper()
-        if "CROSS" in kind or "CROSS" in side:
-            return False, "CROSS JOIN is not permitted.", set(), False
-        if join.args.get("on") is None and not join.args.get("using"):
-            return False, "JOIN clauses must specify ON or USING conditions.", set(), False
-
-    return True, "ok", set(), False
+    return True, "ok", set(), False, "security"
 
 
 def validate_readonly_postgres_sql(
@@ -665,9 +673,15 @@ def validate_readonly_postgres_sql(
             )
         referenced.append(full_name)
 
+    # Enforce JOIN policies across every SELECT branch before LIMIT/OFFSET shape checks
+    for any_select in tree.find_all(exp.Select):
+        joins_ok, joins_reason = _validate_select_joins(any_select)
+        if not joins_ok:
+            return SQLValidationResult(allowed=False, reason=joins_reason, rejection_kind="security")
+
     # Validate top-level & CTE select branches
     if isinstance(tree, exp.Select):
-        ok, reason, _, _ = _validate_select_branch(
+        ok, reason, _, _, rej_kind = _validate_select_branch(
             tree,
             allowed_schemas=norm_schemas,
             allowed_tables=norm_tables,
@@ -675,12 +689,12 @@ def validate_readonly_postgres_sql(
             require_limit=True,
         )
         if not ok:
-            return SQLValidationResult(allowed=False, reason=reason)
+            return SQLValidationResult(allowed=False, reason=reason, rejection_kind=rej_kind)
     else:
         # Set operations (Union/Intersect/Except)
         for select_branch in tree.find_all(exp.Select):
             if select_branch.parent is tree or isinstance(select_branch.parent, (exp.Union, exp.Intersect, exp.Except)):
-                ok, reason, _, _ = _validate_select_branch(
+                ok, reason, _, _, rej_kind = _validate_select_branch(
                     select_branch,
                     allowed_schemas=norm_schemas,
                     allowed_tables=norm_tables,
@@ -688,26 +702,32 @@ def validate_readonly_postgres_sql(
                     require_limit=False,
                 )
                 if not ok:
-                    return SQLValidationResult(allowed=False, reason=reason)
+                    return SQLValidationResult(allowed=False, reason=reason, rejection_kind=rej_kind)
         outer_limit = tree.args.get("limit")
         if outer_limit is None:
             return SQLValidationResult(
                 allowed=False,
                 reason=f"Unbounded set-operation SELECT rejected: include an explicit LIMIT <= {MAX_SQL_LIMIT}.",
+                rejection_kind="query_constraint",
             )
         limit_expr = outer_limit.expression
         if not isinstance(limit_expr, exp.Literal) or limit_expr.is_string:
-            return SQLValidationResult(allowed=False, reason="LIMIT must be a bounded positive integer literal.")
+            return SQLValidationResult(
+                allowed=False,
+                reason="LIMIT must be a bounded positive integer literal.",
+                rejection_kind="query_constraint",
+            )
         limit_val = int(str(limit_expr.this))
         if limit_val < 1 or limit_val > MAX_SQL_LIMIT:
             return SQLValidationResult(
                 allowed=False,
                 reason=f"LIMIT {limit_val} is outside allowed bounds (1..{MAX_SQL_LIMIT}).",
+                rejection_kind="query_constraint",
             )
 
     for cte in cte_nodes:
         if isinstance(cte.this, exp.Select):
-            ok, reason, _, _ = _validate_select_branch(
+            ok, reason, _, _, rej_kind = _validate_select_branch(
                 cte.this,
                 allowed_schemas=norm_schemas,
                 allowed_tables=norm_tables,
@@ -715,13 +735,13 @@ def validate_readonly_postgres_sql(
                 require_limit=False,
             )
             if not ok:
-                return SQLValidationResult(allowed=False, reason=reason)
+                return SQLValidationResult(allowed=False, reason=reason, rejection_kind=rej_kind)
 
     # Validate any nested subquery SELECTs for JOIN / LIMIT / OFFSET bounds as well
     for sub_select in tree.find_all(exp.Select):
         if sub_select is tree:
             continue
-        ok, reason, _, _ = _validate_select_branch(
+        ok, reason, _, _, rej_kind = _validate_select_branch(
             sub_select,
             allowed_schemas=norm_schemas,
             allowed_tables=norm_tables,
@@ -729,7 +749,7 @@ def validate_readonly_postgres_sql(
             require_limit=False,
         )
         if not ok:
-            return SQLValidationResult(allowed=False, reason=reason)
+            return SQLValidationResult(allowed=False, reason=reason, rejection_kind=rej_kind)
 
     return SQLValidationResult(
         allowed=True,

@@ -136,6 +136,7 @@ describe("Settings multi-provider LLM UI", () => {
     await waitFor(() => {
       expect(mockSaveSettings).toHaveBeenCalledWith({
         user_email: "oncall@shopeasy.io",
+        max_daily_investigations: 20,
         llm_provider: "gemini",
         llm_model: "gemini-4-hydrogen",
         llm_api_key: "AIza_unsaved_key_1234",
