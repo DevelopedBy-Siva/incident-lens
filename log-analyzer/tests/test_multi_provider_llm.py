@@ -1,4 +1,4 @@
-"""Phase 2 regression tests for multi-provider LLM support (Groq + Google Gemini Interactions)."""
+"""Multi-provider LLM configuration and interaction tests."""
 
 from __future__ import annotations
 

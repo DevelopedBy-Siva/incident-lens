@@ -129,6 +129,8 @@ def select_remote_tool(
     request: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Return a supported, actually discovered remote tool for a capability."""
+    if capability == "list_metrics":
+        capability = "get_metrics"
     if capability == "get_traces" and request and request.get("trace_id"):
         if "get_tempo_trace" in discovered_names:
             return "get_tempo_trace"
@@ -250,29 +252,32 @@ def build_remote_arguments(
         instance = PROMETHEUS_SERVICE_INSTANCES.get(service)
         if not instance:
             raise GrafanaMCPMappingError("No authorized Prometheus target mapping exists for this service.")
-        semantic_entry = PROMETHEUS_SEMANTIC_METRICS.get(service, {}).get(metric.lower())
-        percentile_match = re.fullmatch(r"(?:latency_)?p(50|90|95|99)", metric.lower())
-        if percentile_match:
-            bucket = PROMETHEUS_LATENCY_BUCKETS.get(service)
-            if not bucket:
-                raise GrafanaMCPMappingError("Latency percentiles are not configured for this service.")
-            percentile = int(percentile_match.group(1)) / 100
-            args[qkey] = (
-                f'histogram_quantile({percentile:g}, '
-                f'sum by (le) (rate({bucket}{{instance={json.dumps(instance)}}}[5m])))'
-            )
-        elif semantic_entry is not None:
-            args[qkey] = semantic_entry[0].format(inst=json.dumps(instance))
-        elif re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_:]*", metric):
-            args[qkey] = f'{metric}{{instance={json.dumps(instance)}}}'
+        if metric == "__available_metrics__":
+            args[qkey] = f"{{instance={json.dumps(instance)}}}"
         else:
-            raise GrafanaMCPMappingError("Metric must be an identifier or a supported latency percentile (p50, p90, p95, p99).")
+            semantic_entry = PROMETHEUS_SEMANTIC_METRICS.get(service, {}).get(metric.lower())
+            percentile_match = re.fullmatch(r"(?:latency_)?p(50|90|95|99)", metric.lower())
+            if percentile_match:
+                bucket = PROMETHEUS_LATENCY_BUCKETS.get(service)
+                if not bucket:
+                    raise GrafanaMCPMappingError("Latency percentiles are not configured for this service.")
+                percentile = int(percentile_match.group(1)) / 100
+                args[qkey] = (
+                    f'histogram_quantile({percentile:g}, '
+                    f'sum by (le) (rate({bucket}{{instance={json.dumps(instance)}}}[5m])))'
+                )
+            elif semantic_entry is not None:
+                args[qkey] = semantic_entry[0].format(inst=json.dumps(instance))
+            elif re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_:]*", metric):
+                args[qkey] = f'{metric}{{instance={json.dumps(instance)}}}'
+            else:
+                raise GrafanaMCPMappingError("Metric must be an identifier or a supported latency percentile (p50, p90, p95, p99).")
         step_key = _find_property(props, ("step", "interval", "stepSeconds", "step_seconds"))
         if step_key:
             args[step_key] = 30 if props.get(step_key, {}).get("type") in {"integer", "number"} else "30s"
         query_type_key = _find_property(props, ("queryType", "query_type"))
         if query_type_key:
-            args[query_type_key] = "range"
+            args[query_type_key] = "instant" if metric == "__available_metrics__" else "range"
     elif capability == "get_traces":
         trace_id = str(request.get("trace_id") or "").strip()
         if tool_name == "get_tempo_trace":

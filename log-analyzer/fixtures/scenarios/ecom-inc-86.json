@@ -1,0 +1,39 @@
+{
+  "scenario_id": "ecom-inc-86",
+  "title": "catalog-service logger and metrics gap incident",
+  "description": "Automated alert: catalog-service reported catalog_http_5xx_rate_pct=0 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "catalog-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-86",
+    "project_id": "ecom-prod",
+    "source": "catalog-service",
+    "environment": "prod",
+    "signature": "ecom-inc-86-logger-and-metrics-gap",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [catalog-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "catalog_service_health_signal",
+      "observed_metric": "catalog_http_5xx_rate_pct",
+      "observed_value": 0.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [
+    "logs",
+    "metrics"
+  ],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [],
+  "metrics": [],
+  "deployments": [],
+  "traces": []
+}

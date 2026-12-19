@@ -1,28 +1,22 @@
-# Log Analyzer (Backend)
+# FastAPI backend
 
-FastAPI modular monolith for IncidentLens organized into Control, Data, Serving, Evaluation (offline/CI only), and Shared layers.
+The backend is a FastAPI modular monolith. `app/api` exposes the HTTP API; `app/control` handles projects, auth, and persistence; `app/data` handles incidents and evidence; `app/serving` contains investigation workflows, tool authorization, and MCP adapters; `app/evaluation` contains the offline runners and scoring code.
 
-## Key Runtime Capabilities
+The service stores its own operational data in the PostgreSQL database configured by `DATABASE_URL`. ShopEasy business data uses the separate `SHOP_DATABASE_URL`. Database credentials and platform data are not passed to Grafana, ShopEasy, or incident-investigation tools.
 
-- **Scenario Investigations (`app/api/routes_phase7.py`, `app/serving/scenario_runner.py`)**: Exposes `GET /health`, `GET /scenarios`, `POST /investigations`, `POST /investigations/{id}/retry`, `GET /investigations/{id}`, `GET /investigations/{id}/steps`, and `GET /evaluations`.
-- **Bounded In-Process Worker**: Uses one `ThreadPoolExecutor(max_workers=1)` worker, persists incremental steps/evidence/reports to `scenario_investigations` (`JSONB` on PostgreSQL), marks stale tasks `interrupted` on startup, and enforces rate, concurrency, and daily LLM usage limits.
-- **Live integrations**: Grafana supplies actual alert and telemetry evidence. The ShopEasy live application is maintained separately under the repository's `log-server/` directory and is not used for offline fixture replay.
+## Development
 
-## Local PostgreSQL
+From this directory:
 
-From the repository root:
-
-```bash
-cp .env.example .env
-docker compose up -d postgres
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install pytest
+.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-The default `DATABASE_URL` connects to `postgresql://incidentlens:incidentlens@localhost:5432/incidentlens`. This is the IncidentLens operational database. Customer application data belongs in a separate Supabase PostgreSQL project and is reached through its own per-project Supabase MCP integration using read-only tools.
+Set `DATABASE_URL`, `SECRET_KEY`, and allowed `CORS_ORIGINS` in the environment. The integrated Compose configuration supplies these values from the repository-root `.env` file. The API readiness endpoint is `/ready`; OpenAPI documentation is at `/docs` when enabled.
 
-## Production Container Verification
+Run backend tests with `.venv/bin/python -m pytest -q`. Run the comparative evaluation with `scripts/run_comparative_eval.py`; use `--dry-run` for local verification and explicit `--real --confirm-paid-run` flags for hosted model calls. See [`evals/README.md`](evals/README.md) for reproducible commands and metric definitions.
 
-```bash
-docker build -t incident-lens-backend:local ./log-analyzer
-```
-
-`log-analyzer/.dockerignore` and `log-analyzer/Dockerfile` include `fixtures/scenarios/` while excluding `fixtures/evaluations/` and `app/evaluation/` from production images.
+The production image includes synthetic scenario telemetry but excludes evaluation references and runner code. See `Dockerfile` and `.dockerignore` for that boundary.

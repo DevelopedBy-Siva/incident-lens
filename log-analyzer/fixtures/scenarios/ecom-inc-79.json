@@ -1,0 +1,72 @@
+{
+  "scenario_id": "ecom-inc-79",
+  "title": "catalog-service ambiguous catalog cache or replica incident",
+  "description": "Automated alert: catalog-service reported catalog_stale_response_pct=12 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "catalog-db",
+    "catalog-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-79",
+    "project_id": "ecom-prod",
+    "source": "catalog-service",
+    "environment": "prod",
+    "signature": "ecom-inc-79-ambiguous-catalog-cache-or-replica",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [catalog-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "catalog_service_health_signal",
+      "observed_metric": "catalog_stale_response_pct",
+      "observed_value": 12.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [
+    "metrics"
+  ],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-79-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "catalog-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before ambiguous catalog cache or replica signal.",
+      "attributes": {
+        "request_id": "req-79-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-79-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "catalog-service",
+      "level": "WARN",
+      "message": "CompetingSignals: StaleProduct sku=SKU-220 cache_miss=true replica_lag=unknown",
+      "attributes": {
+        "request_id": "req-79-incident",
+        "family": "ambiguous_catalog_cache_or_replica"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-79-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "catalog-db",
+      "level": "WARN",
+      "message": "catalog-db diagnostic: Correlated dependency signal for ambiguous catalog cache or replica.",
+      "attributes": {
+        "request_id": "req-79-incident",
+        "correlation_id": "corr-79"
+      }
+    }
+  ],
+  "metrics": [],
+  "deployments": [],
+  "traces": []
+}

@@ -1,1 +1,1 @@
-"""Offline and LangSmith evaluation harness for IncidentLens Phase 6."""
+"""Offline evaluation fixtures, scoring, and comparative runner."""

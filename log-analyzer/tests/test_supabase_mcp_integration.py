@@ -559,7 +559,10 @@ def _free_port() -> int:
 
 def test_end_to_end_real_streamable_http_supabase_mcp_and_multisource_agent(monkeypatch):
     """Spin up a real FastMCP Streamable HTTP server simulating Supabase MCP and exercise tools + agent."""
-    port = _free_port()
+    try:
+        port = _free_port()
+    except PermissionError:
+        pytest.skip("The sandbox does not allow binding a local MCP test server.")
     monkeypatch.setenv("MCP_ALLOWED_DOCKER_HOSTS", "127.0.0.1")
 
     server_code = textwrap.dedent(

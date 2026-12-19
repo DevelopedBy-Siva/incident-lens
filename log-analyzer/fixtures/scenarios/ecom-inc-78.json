@@ -1,0 +1,126 @@
+{
+  "scenario_id": "ecom-inc-78",
+  "title": "checkout-service ambiguous checkout spike or query regression incident",
+  "description": "Automated alert: checkout-service reported request_rate_rps=880 requests/s; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "checkout-service",
+    "orders-db"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-78",
+    "project_id": "ecom-prod",
+    "source": "checkout-service",
+    "environment": "prod",
+    "signature": "ecom-inc-78-ambiguous-checkout-spike-or-query-regression",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [checkout-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "checkout_service_health_signal",
+      "observed_metric": "request_rate_rps",
+      "observed_value": 880.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-78-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "checkout-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before ambiguous checkout spike or query regression signal.",
+      "attributes": {
+        "request_id": "req-78-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-78-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "level": "WARN",
+      "message": "CompetingSignals: Request surge with pool wait; query latency remains at baseline",
+      "attributes": {
+        "request_id": "req-78-incident",
+        "family": "ambiguous_checkout_spike_or_query_regression"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-78-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "orders-db",
+      "level": "ERROR",
+      "message": "orders-db diagnostic: Correlated dependency signal for ambiguous checkout spike or query regression.",
+      "attributes": {
+        "request_id": "req-78-incident",
+        "correlation_id": "corr-78"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-78-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "checkout-service",
+      "metric": "request_rate_rps",
+      "value": 484.00000000000006,
+      "unit": "requests/s",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-78-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "metric": "request_rate_rps",
+      "value": 880.0,
+      "unit": "requests/s",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-78-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "orders-db",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-78"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-78-trc-01",
+      "trace_id": "tr-ecom-inc-78-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "operation": "GET /checkout/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "checkout.request queued=high, db.query duration=8ms",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

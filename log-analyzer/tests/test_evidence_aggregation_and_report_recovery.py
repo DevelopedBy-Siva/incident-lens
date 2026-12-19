@@ -358,20 +358,26 @@ def test_bounded_report_repair_recovers_from_truncated_json_without_rerunning_to
             return ChatResult(generations=[ChatGeneration(message=msg)])
 
     fake_model = TruncatedThenRepairedNvidiaModel()
+    events = []
     report = run_agentic_investigation(
         scenario,
         investigation_id="inv-repair-01",
         settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-3.5-lightning-30b-a3b", api_key="nvapi-test"),
         chat_model=fake_model,
+        on_event=events.append,
     )
 
     assert report.execution_status == ExecutionStatus.COMPLETED
+    # The malformed ordinary handoff is not parsed as a report. The dedicated
+    # report call can use retrieved evidence and must pass normal validation.
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert report.root_cause == "Connection acquisition timeout in checkout-api."
     assert report.citations_validated is True
     assert "ev-log-0106" in report.supporting_evidence_ids
     assert fake_model.calls == 3
-    assert len(tool_calls_seen) == 1  # Never reran tool execution for repair
+    assert len(tool_calls_seen) == 1  # Finalization did not rerun tool execution
     assert "EVIDENCE_DIGEST" in fake_model.captured_prompts[2]
+    assert not any(event.get("type") == "report_repair" for event in events)
     assert report.metrics.total_tokens == 2000 + 2848 + 930
 
 

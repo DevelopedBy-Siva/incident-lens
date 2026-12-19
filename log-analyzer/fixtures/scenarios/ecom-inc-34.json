@@ -1,0 +1,124 @@
+{
+  "scenario_id": "ecom-inc-34",
+  "title": "shipping-service shipping timezone boundary incident",
+  "description": "Automated alert: shipping-service reported delivery_quote_error_rate_pct=9.0 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "shipping-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-34",
+    "project_id": "ecom-prod",
+    "source": "shipping-service",
+    "environment": "prod",
+    "signature": "ecom-inc-34-shipping-timezone-boundary",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [shipping-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "shipping_service_health_signal",
+      "observed_metric": "delivery_quote_error_rate_pct",
+      "observed_value": 9.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-34-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "shipping-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before shipping timezone boundary signal.",
+      "attributes": {
+        "request_id": "req-34-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-34-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "shipping-service",
+      "level": "ERROR",
+      "message": "ApplicationFailure: DateTimeException route=/quote zone=America/Denver local=2026-11-01T01:30 conversion=duplicate",
+      "attributes": {
+        "request_id": "req-34-incident",
+        "family": "shipping_timezone_boundary"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-34-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "shipping-service",
+      "metric": "delivery_quote_error_rate_pct",
+      "value": 4.95,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-34-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "shipping-service",
+      "metric": "delivery_quote_error_rate_pct",
+      "value": 9.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-34-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "shipping-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000022"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-34-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "shipping-service",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "timezone boundary unit test changed",
+      "author": "release-bot",
+      "commit": "000000000000000000000000000000000000040a"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-34-trc-01",
+      "trace_id": "tr-ecom-inc-34-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "shipping-service",
+      "operation": "GET /shipping/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "DateTimeException route=/quote zone=America/Denver local=2026-11-01T01:30 conversion=duplicate",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "scenario_id": "ecom-inc-97",
+  "title": "api-service stale recording rule sample incident",
+  "description": "Automated alert: api-service reported api_latency_p95_ms=180 ms; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "api-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-97",
+    "project_id": "ecom-prod",
+    "source": "api-service",
+    "environment": "prod",
+    "signature": "ecom-inc-97-stale-recording-rule-sample",
+    "count": 1,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [api-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "api_service_health_signal",
+      "observed_metric": "api_latency_p95_ms",
+      "observed_value": 180.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-97-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "api-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before stale recording rule sample signal.",
+      "attributes": {
+        "request_id": "req-97-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-97-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "api-service",
+      "level": "WARN",
+      "message": "TransientSignal: Alert sample age=11m live p95=180ms recorded p95=4200ms",
+      "attributes": {
+        "request_id": "req-97-incident",
+        "family": "stale_recording_rule_sample"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-97-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "api-service",
+      "metric": "api_latency_p95_ms",
+      "value": 99.00000000000001,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-97-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "api-service",
+      "metric": "api_latency_p95_ms",
+      "value": 180.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-97-trc-01",
+      "trace_id": "tr-ecom-inc-97-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "api-service",
+      "operation": "GET /api/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "Alert sample age=11m live p95=180ms recorded p95=4200ms",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,503 @@
+"""Scenario catalog and project-scoped investigation API."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import secrets
+from datetime import datetime, timezone
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.api.routes_auth import get_optional_project
+from app.control.models import Project, ProjectIntegration
+from app.data.models import Incident
+from app.data.scenarios import list_scenario_ids, load_scenario
+from app.serving.mcp_guardrails import (
+    DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
+    DEFAULT_MAX_LLM_CALLS,
+    DEFAULT_MAX_TOOL_CALLS,
+    DEFAULT_MAX_TOTAL_TOKENS,
+)
+from app.serving.models import ScenarioInvestigation
+from app.serving.policy import MIN_CONFIDENCE
+from app.serving.scenario_runner import (
+    ALLOWED_WORKFLOWS,
+    InvestigationRejectedError,
+    ScenarioInvestigationManager,
+    get_investigation_manager,
+)
+from app.shared.database import get_db
+from app.shared.langsmith import configured_langsmith_settings, resolve_project_langsmith_settings
+from app.shared.llm import has_llm_credentials
+
+router = APIRouter()
+
+SESSION_COOKIE_NAME = "il_visitor_session"
+SESSION_HEADER_NAME = "x-visitor-session"
+_MIN_SESSION_TOKEN_LEN = 24
+
+
+class CreateInvestigationRequest(BaseModel):
+    """Validated payload for launching a synthetic scenario investigation."""
+
+    scenario_id: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    workflow: Literal["deterministic", "single_call_llm", "agentic"]
+    telemetry_source: Literal["fixture_replay"] = "fixture_replay"
+
+
+class InvestigationFeedbackRequest(BaseModel):
+    """Human verification feedback on an investigation's root cause."""
+
+    feedback: Literal["correct", "incorrect", "not_confirmed"]
+    confirmed_root_cause: Optional[str] = Field(default=None, max_length=2000)
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _trust_proxy_headers() -> bool:
+    return os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _trusted_proxy_ips() -> set[str]:
+    raw = os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _client_key(request: Request) -> str:
+    """Resolve client IP without trusting arbitrary client-supplied forwarding headers."""
+    direct_host = request.client.host if request.client and request.client.host else "anonymous"
+    if not _trust_proxy_headers() or direct_host not in _trusted_proxy_ips():
+        return direct_host
+
+    raw_xff = request.headers.get("x-forwarded-for", "")
+    if raw_xff:
+        hops = [hop.strip() for hop in raw_xff.split(",") if hop.strip()]
+        trusted = _trusted_proxy_ips()
+        for hop in reversed(hops):
+            if hop not in trusted:
+                return hop
+        if hops:
+            return hops[-1]
+    return direct_host
+
+
+def _extract_session_token(request: Request) -> str | None:
+    header_tok = (request.headers.get(SESSION_HEADER_NAME) or "").strip()
+    cookie_tok = (request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+    token = header_tok or cookie_tok
+    if len(token) < _MIN_SESSION_TOKEN_LEN:
+        return None
+    return token
+
+
+def _hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    is_prod = os.getenv("APP_ENV", "development").strip().lower() in {"prod", "production"}
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="none" if is_prod else "lax",
+        secure=is_prod,
+        max_age=60 * 60 * 24 * 7,
+    )
+
+
+def _load_owned_investigation(
+    db: Session,
+    investigation_id: str,
+    request: Request,
+    project: Optional[Project] = None,
+) -> ScenarioInvestigation:
+    row = (
+        db.query(ScenarioInvestigation)
+        .filter(ScenarioInvestigation.id == investigation_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+
+    if project is not None and row.project_id and row.project_id == project.id:
+        return row
+
+    token = _extract_session_token(request)
+    if not token or not row.owner_session_hash:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    presented_hash = _hash_session_token(token)
+    if not hmac.compare_digest(row.owner_session_hash, presented_hash):
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    return row
+
+
+def _eval_results_dir() -> Path:
+    override = os.getenv("EVAL_RESULTS_DIR", "").strip()
+    return Path(override) if override else _DEFAULT_EVAL_RESULTS_DIR
+
+
+def _langsmith_trace_url(
+    trace_id: str | None,
+    *,
+    project_id: str | None = None,
+    db: Session | None = None,
+) -> str | None:
+    if not trace_id:
+        return None
+    settings = None
+    if project_id and db is not None:
+        integrations = (
+            db.query(ProjectIntegration)
+            .filter(ProjectIntegration.project_id == project_id)
+            .all()
+        )
+        settings = resolve_project_langsmith_settings(integrations)
+    if settings is None:
+        settings = configured_langsmith_settings()
+    base = "https://smith.langchain.com"
+    if "eu." in settings.endpoint:
+        base = "https://eu.smith.langchain.com"
+    return f"{base}/o/default/projects/p/{settings.project}/r/{trace_id}"
+
+
+def _alertname_from_tags(tags: Any) -> str | None:
+    if isinstance(tags, dict):
+        return str(tags.get("alertname") or "").strip() or None
+    if isinstance(tags, list):
+        for tag in tags:
+            text = str(tag)
+            if text.startswith("alertname:"):
+                return text[len("alertname:"):].strip() or None
+    return None
+
+
+def _integration_transports(row: ScenarioInvestigation, db: Session | None) -> dict[str, dict[str, str]]:
+    transports: dict[str, dict[str, str]] = {}
+    if row.project_id and db is not None:
+        integrations = (
+            db.query(ProjectIntegration)
+            .filter(ProjectIntegration.project_id == row.project_id)
+            .all()
+        )
+        for item in integrations:
+            cfg = item.config_json or {}
+            if item.integration_type == "grafana_mcp":
+                if str(cfg.get("mcp_endpoint") or "").strip():
+                    transports["grafana_mcp"] = {"label": "Grafana MCP", "transport": "mcp"}
+                elif str(cfg.get("grafana_url") or cfg.get("loki_url") or "").strip():
+                    transports["grafana_mcp"] = {"label": "Grafana / Loki", "transport": "direct_api"}
+                else:
+                    transports["grafana_mcp"] = {"label": "Grafana", "transport": "unknown"}
+            elif item.integration_type == "supabase_mcp":
+                has_mcp = bool(str(cfg.get("endpoint") or "").strip())
+                transports["supabase_mcp"] = {"label": "Supabase", "transport": "mcp" if has_mcp else "unknown"}
+            elif item.integration_type == "github_mcp":
+                has_mcp = bool(str(cfg.get("server_url") or "").strip())
+                transports["github_mcp"] = {"label": "GitHub", "transport": "mcp" if has_mcp else "unknown"}
+    if row.telemetry_source == "alert_snapshot":
+        transports["alert_snapshot"] = {"label": "Alert snapshot", "transport": "internal"}
+    elif row.telemetry_source == "fixture_replay":
+        transports["fixture_replay"] = {"label": "Scenario fixture", "transport": "fixture"}
+    return transports
+
+
+def _execution_budgets(workflow: str | None) -> dict[str, Any]:
+    wf = str(workflow or "").strip().lower()
+    if wf == "agentic":
+        return {
+            "max_model_calls": DEFAULT_MAX_LLM_CALLS,
+            "max_tool_calls": DEFAULT_MAX_TOOL_CALLS,
+            "max_total_tokens": DEFAULT_MAX_TOTAL_TOKENS,
+            "timeout_seconds": DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
+        }
+    if wf == "single_call_llm":
+        return {
+            "max_model_calls": 1,
+            "timeout_seconds": DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
+        }
+    return {"max_model_calls": 0}
+
+
+def _serialize_investigation(
+    row: ScenarioInvestigation,
+    *,
+    authorized: bool,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    incident_display_id = None
+    incident_title = None
+    incident_service = None
+    incident_environment = None
+    if row.incident_id and db is not None:
+        inc = db.query(Incident).filter(Incident.id == row.incident_id).first()
+        if inc:
+            incident_display_id = f"INC-{inc.id[:8].upper()}"
+            incident_title = _alertname_from_tags(inc.auto_tags) or inc.title or inc.monitor_name or inc.signature
+            incident_service = inc.source
+            incident_environment = inc.environment
+
+    return {
+        "investigation_id": row.id,
+        "display_id": row.display_id or row.id,
+        "incident_id": row.incident_id,
+        "incident_display_id": incident_display_id,
+        "incident_title": incident_title,
+        "incident_service": incident_service,
+        "incident_environment": incident_environment,
+        "scenario_id": row.scenario_id,
+        "telemetry_source": row.telemetry_source or "fixture_replay",
+        "integration_transports": _integration_transports(row, db),
+        "execution_budgets": _execution_budgets(row.workflow),
+        "confidence_threshold": MIN_CONFIDENCE,
+        "workflow": row.workflow,
+        "status": row.status,
+        "diagnosis_status": row.diagnosis_status,
+        "retry_count": int(row.retry_count or 0),
+        "parent_investigation_id": row.parent_investigation_id,
+        "langsmith_trace_id": row.langsmith_trace_id if authorized else None,
+        "langsmith_trace_url": (
+            _langsmith_trace_url(row.langsmith_trace_id, project_id=row.project_id, db=db)
+            if authorized
+            else None
+        ),
+        "langsmith_trace_restricted": bool(row.langsmith_trace_id and not authorized),
+        "initial_incident": row.initial_incident_json,
+        "steps": list(row.steps_json or []),
+        "tool_events": list(row.tool_events_json or []),
+        "evidence": list(row.evidence_json or []),
+        "guardrail_decision": row.guardrail_json,
+        "report": row.report_json,
+        "metrics": row.metrics_json,
+        "linked_pr": row.linked_pr_json,
+        "human_feedback": row.human_feedback,
+        "confirmed_root_cause": row.confirmed_root_cause,
+        "feedback_updated_at": _iso_utc(row.feedback_updated_at),
+        "error_message": row.error_message,
+        "created_at": _iso_utc(row.created_at),
+        "started_at": _iso_utc(row.started_at),
+        "finished_at": _iso_utc(row.finished_at),
+        "updated_at": _iso_utc(row.updated_at),
+    }
+
+
+def _serialize_summary(row: ScenarioInvestigation) -> dict[str, Any]:
+    return {
+        "investigation_id": row.id,
+        "display_id": row.display_id or row.id,
+        "incident_id": row.incident_id,
+        "scenario_id": row.scenario_id,
+        "telemetry_source": row.telemetry_source or "fixture_replay",
+        "workflow": row.workflow,
+        "status": row.status,
+        "diagnosis_status": row.diagnosis_status,
+        "retry_count": int(row.retry_count or 0),
+        "parent_investigation_id": row.parent_investigation_id,
+        "human_feedback": row.human_feedback,
+        "latency_ms": (row.metrics_json or {}).get("latency_ms"),
+        "total_tokens": (row.metrics_json or {}).get("total_tokens"),
+        "estimated_cost_usd": (row.metrics_json or {}).get("estimated_cost_usd"),
+        "created_at": _iso_utc(row.created_at),
+        "finished_at": _iso_utc(row.finished_at),
+    }
+
+
+@router.get("/scenarios")
+def list_scenarios():
+    """Return synthetic incident scenarios with symptom-only metadata."""
+    scenarios: list[dict[str, Any]] = []
+    for scenario_id in list_scenario_ids():
+        env = load_scenario(scenario_id)
+        incident = env.get_initial_incident()
+        scenarios.append(
+            {
+                "scenario_id": env.scenario_id,
+                "title": env.title,
+                "description": env.description,
+                "allowed_services": list(env.allowed_services),
+                "incident": incident.model_dump(mode="json"),
+            }
+        )
+    return {
+        "scenarios": scenarios,
+        "workflows": list(ALLOWED_WORKFLOWS),
+        "llm_configured": has_llm_credentials(),
+    }
+
+
+@router.post("/investigations", status_code=status.HTTP_202_ACCEPTED)
+def create_investigation(
+    body: CreateInvestigationRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    manager: ScenarioInvestigationManager = Depends(get_investigation_manager),
+):
+    """Validate scenario + workflow, bind visitor session, and enqueue bounded execution."""
+    token = _extract_session_token(request) or secrets.token_urlsafe(32)
+    owner_hash = _hash_session_token(token)
+    try:
+        row = manager.submit_investigation(
+            db,
+            scenario_id=body.scenario_id,
+            workflow=body.workflow,
+            telemetry_source=body.telemetry_source,
+            client_key=_client_key(request),
+            owner_session_hash=owner_hash,
+        )
+    except InvestigationRejectedError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    _set_session_cookie(response, token)
+    return {
+        "investigation_id": row.id,
+        "session_token": token,
+        "scenario_id": row.scenario_id,
+        "telemetry_source": row.telemetry_source or "fixture_replay",
+        "workflow": row.workflow,
+        "status": row.status,
+        "created_at": _iso_utc(row.created_at),
+    }
+
+
+@router.post("/investigations/{investigation_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_investigation(
+    investigation_id: str,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    manager: ScenarioInvestigationManager = Depends(get_investigation_manager),
+):
+    """Explicitly retry an interrupted, failed, or timed_out investigation owned by visitor."""
+    owned = _load_owned_investigation(db, investigation_id, request)
+    token = _extract_session_token(request)
+    assert token is not None
+    try:
+        row = manager.retry_investigation(
+            db,
+            investigation_id=owned.id,
+            client_key=_client_key(request),
+            owner_session_hash=owned.owner_session_hash,
+        )
+    except InvestigationRejectedError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    _set_session_cookie(response, token)
+    return {
+        "investigation_id": row.id,
+        "session_token": token,
+        "parent_investigation_id": row.parent_investigation_id,
+        "retry_count": int(row.retry_count or 0),
+        "scenario_id": row.scenario_id,
+        "telemetry_source": row.telemetry_source or "fixture_replay",
+        "workflow": row.workflow,
+        "status": row.status,
+        "created_at": _iso_utc(row.created_at),
+    }
+
+
+@router.get("/investigations")
+def list_investigations(
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    project: Optional[Project] = Depends(get_optional_project),
+):
+    """List recent investigations belonging to the caller's visitor session or authenticated project."""
+    token = _extract_session_token(request)
+    query = db.query(ScenarioInvestigation)
+    if project is not None and token:
+        owner_hash = _hash_session_token(token)
+        query = query.filter(
+            (ScenarioInvestigation.project_id == project.id)
+            | (ScenarioInvestigation.owner_session_hash == owner_hash)
+        )
+    elif project is not None:
+        query = query.filter(ScenarioInvestigation.project_id == project.id)
+    elif token:
+        owner_hash = _hash_session_token(token)
+        query = query.filter(ScenarioInvestigation.owner_session_hash == owner_hash)
+    else:
+        return {"investigations": []}
+
+    rows = (
+        query.order_by(ScenarioInvestigation.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return {"investigations": [_serialize_summary(r) for r in rows]}
+
+
+@router.get("/investigations/{investigation_id}")
+def get_investigation(
+    investigation_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    project: Optional[Project] = Depends(get_optional_project),
+):
+    """Return full investigation details for the owning visitor or project while protecting traces."""
+    row = _load_owned_investigation(db, investigation_id, request, project=project)
+    return _serialize_investigation(row, authorized=project is not None, db=db)
+
+
+@router.get("/investigations/{investigation_id}/steps")
+def get_investigation_steps(
+    investigation_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    project: Optional[Project] = Depends(get_optional_project),
+):
+    """Return observable execution timeline steps for the owning visitor or project."""
+    row = _load_owned_investigation(db, investigation_id, request, project=project)
+    return {
+        "investigation_id": row.id,
+        "scenario_id": row.scenario_id,
+        "workflow": row.workflow,
+        "status": row.status,
+        "diagnosis_status": row.diagnosis_status,
+        "steps": list(row.steps_json or []),
+        "updated_at": _iso_utc(row.updated_at),
+    }
+
+
+@router.post("/investigations/{investigation_id}/feedback")
+def submit_investigation_feedback(
+    investigation_id: str,
+    body: InvestigationFeedbackRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    project: Optional[Project] = Depends(get_optional_project),
+):
+    """Record human verification feedback (correct / incorrect / not_confirmed) and optional confirmed root cause."""
+    row = _load_owned_investigation(db, investigation_id, request, project=project)
+    row.human_feedback = body.feedback
+    if body.confirmed_root_cause is not None:
+        cleaned = body.confirmed_root_cause.strip()
+        row.confirmed_root_cause = cleaned or None
+    row.feedback_updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(row)
+    return {
+        "investigation_id": row.id,
+        "human_feedback": row.human_feedback,
+        "confirmed_root_cause": row.confirmed_root_cause,
+        "feedback_updated_at": _iso_utc(row.feedback_updated_at),
+    }
+
+

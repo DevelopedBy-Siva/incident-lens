@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.routes_auth import get_current_project
-from app.api.routes_phase7 import SESSION_HEADER_NAME
+from app.api.routes_investigations import SESSION_HEADER_NAME
 from app.control.models import ProjectIntegration
 from app.data.ingestion.grafana_connector import GrafanaConfig
 from app.data.models import Incident

@@ -14,7 +14,7 @@ from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.triage import classify
 from app.shared.incident_policy import POLICY_VERSION
-from app.shared.langsmith import trace_stage, trace_workflow
+from app.shared.langsmith import resolve_code_revision, sanitize_payload, trace_stage, trace_workflow
 from app.shared.schemas import (
     DiagnosisStatus,
     EvidenceRecord,
@@ -511,6 +511,12 @@ def run_deterministic_investigation(
     """Run the deterministic baseline investigation on an injected scenario."""
     inv_id = investigation_id or f"inv-{uuid.uuid4().hex[:12]}"
     started = perf_counter()
+    code_revision, code_dirty = resolve_code_revision()
+    _emit(on_event, {
+        "type": "configuration", "workflow": WORKFLOW_NAME,
+        "model_name": "deterministic", "provider": "rules",
+        "code_revision": code_revision, "code_dirty": code_dirty,
+    })
 
     with trace_workflow(
         investigation_id=inv_id,
@@ -576,6 +582,10 @@ def run_deterministic_investigation(
                         "supporting_evidence_ids": candidate.supporting_evidence_ids,
                     }
                 )
+        _emit(on_event, {
+            "type": "candidate_report",
+            "candidate": sanitize_payload(candidate.model_dump(mode="json"), extra_secrets=extra_secrets),
+        })
         _emit(
             on_event,
             {
@@ -634,6 +644,20 @@ def run_deterministic_investigation(
             allowed_services=scenario.allowed_services,
             queried_services=queried_services,
         )
+        _emit(on_event, {
+            "type": "validation_result",
+            "candidate": sanitize_payload(candidate.model_dump(mode="json"), extra_secrets=extra_secrets),
+            "report": sanitize_payload(report.model_dump(mode="json"), extra_secrets=extra_secrets),
+            "validation_decision": sanitize_payload(report.guardrail_decision.model_dump(mode="json"), extra_secrets=extra_secrets)
+            if report.guardrail_decision else None,
+        })
+        _emit(on_event, {
+            "type": "termination", "reason": "rule_evaluation_completed",
+            "execution_status": report.execution_status.value,
+            "model_calls": 0, "tool_calls": report.metrics.tool_calls,
+            "total_tokens": 0,
+            "report": sanitize_payload(report.model_dump(mode="json"), extra_secrets=extra_secrets),
+        })
         _emit(
             on_event,
             {

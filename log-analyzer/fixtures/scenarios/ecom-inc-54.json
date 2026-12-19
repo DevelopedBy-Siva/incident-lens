@@ -1,0 +1,126 @@
+{
+  "scenario_id": "ecom-inc-54",
+  "title": "catalog-service catalog missing composite index incident",
+  "description": "Automated alert: catalog-service reported db_query_p95_ms=8400 ms; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "catalog-db",
+    "catalog-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-54",
+    "project_id": "ecom-prod",
+    "source": "catalog-service",
+    "environment": "prod",
+    "signature": "ecom-inc-54-catalog-missing-composite-index",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [catalog-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "catalog_service_health_signal",
+      "observed_metric": "db_query_p95_ms",
+      "observed_value": 8400.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-54-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "catalog-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before catalog missing composite index signal.",
+      "attributes": {
+        "request_id": "req-54-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-54-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "catalog-service",
+      "level": "ERROR",
+      "message": "DatabaseDiagnostic: SlowQuery duration_ms=8400 rows=1200 filter=category,region plan=sequential_scan",
+      "attributes": {
+        "request_id": "req-54-incident",
+        "family": "catalog_missing_composite_index"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-54-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "catalog-db",
+      "level": "ERROR",
+      "message": "catalog-db diagnostic: Correlated dependency signal for catalog missing composite index.",
+      "attributes": {
+        "request_id": "req-54-incident",
+        "correlation_id": "corr-54"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-54-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "catalog-service",
+      "metric": "db_query_p95_ms",
+      "value": 4620.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-54-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "catalog-service",
+      "metric": "db_query_p95_ms",
+      "value": 8400.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-54-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "catalog-db",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-54"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-54-trc-01",
+      "trace_id": "tr-ecom-inc-54-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "catalog-service",
+      "operation": "GET /catalog/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "SELECT products WHERE category=? AND region=? plan=Seq Scan",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

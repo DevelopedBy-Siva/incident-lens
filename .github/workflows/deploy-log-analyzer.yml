@@ -2,7 +2,8 @@ name: IncidentLens CI and EC2 Deploy
 
 on:
   push:
-    branches: [master]
+    branches:
+      - main
     paths:
       - "log-analyzer/**"
       - "log-analyzer-frontend/**"

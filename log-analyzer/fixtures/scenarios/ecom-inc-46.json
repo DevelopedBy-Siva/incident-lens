@@ -1,0 +1,124 @@
+{
+  "scenario_id": "ecom-inc-46",
+  "title": "order-service order compensation missing incident",
+  "description": "Automated alert: order-service reported orphan_inventory_reservation_pct=5.0 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "order-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-46",
+    "project_id": "ecom-prod",
+    "source": "order-service",
+    "environment": "prod",
+    "signature": "ecom-inc-46-order-compensation-missing",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [order-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "order_service_health_signal",
+      "observed_metric": "orphan_inventory_reservation_pct",
+      "observed_value": 5.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-46-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "order-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before order compensation missing signal.",
+      "attributes": {
+        "request_id": "req-46-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-46-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "order-service",
+      "level": "ERROR",
+      "message": "ApplicationFailure: OrderCancelled order=ord-654 payment=timeout inventory_reservation=active compensation_event=missing",
+      "attributes": {
+        "request_id": "req-46-incident",
+        "family": "order_compensation_missing"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-46-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "order-service",
+      "metric": "orphan_inventory_reservation_pct",
+      "value": 2.75,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-46-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "order-service",
+      "metric": "orphan_inventory_reservation_pct",
+      "value": 5.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-46-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "order-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "000000000000000000000000000000000000002e"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-46-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "order-service",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "inventory-service",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000416"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-46-trc-01",
+      "trace_id": "tr-ecom-inc-46-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "order-service",
+      "operation": "GET /order/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "order.cancel event=published, inventory.release absent",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

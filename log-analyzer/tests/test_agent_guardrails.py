@@ -52,10 +52,27 @@ def _llm_settings() -> LLMSettings:
 
 
 def _scripted_agent_model(responses: list[AIMessage]):
+    queue = list(responses)
+    last_response = queue[-1] if queue else AIMessage(content="{}")
     bound = MagicMock()
-    bound.invoke.side_effect = list(responses)
+
+    def _invoke(messages, config=None):
+        item = queue.pop(0) if queue else last_response
+        finalizing = any("FINALIZE NOW:" in str(getattr(message, "content", "")) for message in messages)
+        if finalizing and item.tool_calls:
+            item = AIMessage(content=json.dumps({
+                "diagnosis_status": "inconclusive", "severity": "medium", "disposition": "OBSERVE",
+                "confidence": 0.0, "summary": "Investigation ended with unresolved evidence.",
+                "root_cause": None, "observed_facts": [], "hypotheses": [],
+                "uncertainties": ["The available evidence did not establish a root cause."],
+                "supporting_evidence_ids": [], "recommended_remediation": [],
+            }))
+        return item
+
+    bound.invoke.side_effect = _invoke
     model = MagicMock()
     model.bind_tools.return_value = bound
+    model.invoke.side_effect = _invoke
     return model, bound
 
 
@@ -227,7 +244,7 @@ def test_1_unauthorized_mcp_tool_execution_is_rejected():
         ev.get("event_type") == "tool_authorization_denied"
         for ev in (report.guardrail_decision.events if report.guardrail_decision else [])
     )
-    assert bound.invoke.call_count == 2
+    assert bound.invoke.call_count == 3
 
 
 # 2. Cross-project repository and data source access is rejected

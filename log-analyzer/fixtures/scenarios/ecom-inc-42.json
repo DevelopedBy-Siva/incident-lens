@@ -1,0 +1,124 @@
+{
+  "scenario_id": "ecom-inc-42",
+  "title": "pricing-service pricing flag type coercion incident",
+  "description": "Automated alert: pricing-service reported pricing_http_500_rate_pct=13.0 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "pricing-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-42",
+    "project_id": "ecom-prod",
+    "source": "pricing-service",
+    "environment": "prod",
+    "signature": "ecom-inc-42-pricing-flag-type-coercion",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [pricing-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "pricing_service_health_signal",
+      "observed_metric": "pricing_http_500_rate_pct",
+      "observed_value": 13.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-42-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "pricing-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before pricing flag type coercion signal.",
+      "attributes": {
+        "request_id": "req-42-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-42-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "pricing-service",
+      "level": "ERROR",
+      "message": "ApplicationFailure: TypeError discount_enabled expected=bool observed=str flag=discount_v2",
+      "attributes": {
+        "request_id": "req-42-incident",
+        "family": "pricing_flag_type_coercion"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-42-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "pricing-service",
+      "metric": "pricing_http_500_rate_pct",
+      "value": 7.15,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-42-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "pricing-service",
+      "metric": "pricing_http_500_rate_pct",
+      "value": 13.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-42-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "pricing-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "000000000000000000000000000000000000002a"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-42-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "pricing-service",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "flag evaluation returned string after config rollout",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000412"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-42-trc-01",
+      "trace_id": "tr-ecom-inc-42-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "pricing-service",
+      "operation": "GET /pricing/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "TypeError discount_enabled expected=bool observed=str flag=discount_v2",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

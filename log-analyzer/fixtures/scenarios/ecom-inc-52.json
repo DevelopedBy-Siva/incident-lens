@@ -1,0 +1,126 @@
+{
+  "scenario_id": "ecom-inc-52",
+  "title": "ledger-service ledger deadlock ordering incident",
+  "description": "Automated alert: ledger-service reported db_deadlocks_per_minute=12 count/min; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "ledger-db",
+    "ledger-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-52",
+    "project_id": "ecom-prod",
+    "source": "ledger-service",
+    "environment": "prod",
+    "signature": "ecom-inc-52-ledger-deadlock-ordering",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [ledger-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "ledger_service_health_signal",
+      "observed_metric": "db_deadlocks_per_minute",
+      "observed_value": 12.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-52-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "ledger-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before ledger deadlock ordering signal.",
+      "attributes": {
+        "request_id": "req-52-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-52-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "ledger-service",
+      "level": "ERROR",
+      "message": "DatabaseDiagnostic: DeadlockDetected tx=tx-822 waits_for=account-9 holds=account-4",
+      "attributes": {
+        "request_id": "req-52-incident",
+        "family": "ledger_deadlock_ordering"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-52-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "ledger-db",
+      "level": "ERROR",
+      "message": "ledger-db diagnostic: Correlated dependency signal for ledger deadlock ordering.",
+      "attributes": {
+        "request_id": "req-52-incident",
+        "correlation_id": "corr-52"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-52-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "ledger-service",
+      "metric": "db_deadlocks_per_minute",
+      "value": 6.6000000000000005,
+      "unit": "count/min",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-52-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "ledger-service",
+      "metric": "db_deadlocks_per_minute",
+      "value": 12.0,
+      "unit": "count/min",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-52-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "ledger-db",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-52"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-52-trc-01",
+      "trace_id": "tr-ecom-inc-52-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "ledger-service",
+      "operation": "GET /ledger/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "transfer.debit waits account-9, transfer.credit waits account-4",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

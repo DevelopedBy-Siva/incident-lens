@@ -1,0 +1,106 @@
+{
+  "scenario_id": "ecom-inc-87",
+  "title": "checkout-service generic 500 without traces incident",
+  "description": "Automated alert: checkout-service reported checkout_http_500_rate_pct=14 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "checkout-service",
+    "orders-db"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-87",
+    "project_id": "ecom-prod",
+    "source": "checkout-service",
+    "environment": "prod",
+    "signature": "ecom-inc-87-generic-500-without-traces",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [checkout-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "checkout_service_health_signal",
+      "observed_metric": "checkout_http_500_rate_pct",
+      "observed_value": 14.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [
+    "traces"
+  ],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-87-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "checkout-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before generic 500 without traces signal.",
+      "attributes": {
+        "request_id": "req-87-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-87-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "level": "WARN",
+      "message": "LimitedTelemetry: HTTP 500 internal error request_id=req-201",
+      "attributes": {
+        "request_id": "req-87-incident",
+        "family": "generic_500_without_traces"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-87-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "orders-db",
+      "level": "WARN",
+      "message": "orders-db diagnostic: Correlated dependency signal for generic 500 without traces.",
+      "attributes": {
+        "request_id": "req-87-incident",
+        "correlation_id": "corr-87"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-87-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "checkout-service",
+      "metric": "checkout_http_500_rate_pct",
+      "value": 7.700000000000001,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-87-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "metric": "checkout_http_500_rate_pct",
+      "value": 14.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-87-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "orders-db",
+      "metric": "dependency_health_conflict_count",
+      "value": 2.0,
+      "unit": "count",
+      "dimensions": {
+        "correlation_id": "corr-87"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": []
+}

@@ -1,0 +1,125 @@
+{
+  "scenario_id": "ecom-inc-57",
+  "title": "identity-service oauth jwks stale cache incident",
+  "description": "Automated alert: identity-service reported jwks_key_miss_rate_pct=28 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "identity-provider",
+    "identity-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-57",
+    "project_id": "ecom-prod",
+    "source": "identity-service",
+    "environment": "prod",
+    "signature": "ecom-inc-57-oauth-jwks-stale-cache",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [identity-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "identity_service_health_signal",
+      "observed_metric": "jwks_key_miss_rate_pct",
+      "observed_value": 28.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-57-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "identity-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before oauth jwks stale cache signal.",
+      "attributes": {
+        "request_id": "req-57-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-57-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "identity-service",
+      "level": "ERROR",
+      "message": "DependencyFailure: JwtSignatureInvalid kid=k-2026-12 cache_kid=k-2026-11 refresh_attempted=false",
+      "attributes": {
+        "request_id": "req-57-incident",
+        "family": "oauth_jwks_stale_cache"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-57-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "identity-provider",
+      "level": "ERROR",
+      "message": "identity-provider diagnostic: Correlated dependency signal for oauth jwks stale cache.",
+      "attributes": {
+        "request_id": "req-57-incident",
+        "correlation_id": "corr-57"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-57-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "identity-service",
+      "metric": "jwks_key_miss_rate_pct",
+      "value": 15.400000000000002,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-57-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "identity-service",
+      "metric": "jwks_key_miss_rate_pct",
+      "value": 28.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-57-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "identity-provider",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-57"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-57-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "identity-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000039"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-57-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "identity-provider",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "identity-provider",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000421"
+    }
+  ],
+  "traces": []
+}

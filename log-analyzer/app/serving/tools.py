@@ -174,6 +174,12 @@ class GetMetricsInput(BaseModel):
     time_range: TimeRange = Field(description="Bounded query window.")
 
 
+class ListMetricsInput(BaseModel):
+    """Arguments for discovering source-provided metric names."""
+
+    service: str = Field(description="In-scope service name.")
+
+
 class GetDeploymentsInput(BaseModel):
     """Arguments for get_deployments."""
 
@@ -186,7 +192,7 @@ class GetTracesInput(BaseModel):
 
     service: str = Field(description="In-scope service name.")
     time_range: TimeRange = Field(description="Bounded query window.")
-    trace_id: str | None = Field(default=None, description="Optional hex trace ID to inspect directly.")
+    trace_id: str | None = Field(default=None, description="Optional source trace identifier to inspect directly.")
 
     @field_validator("trace_id", mode="before")
     @classmethod
@@ -888,6 +894,71 @@ def build_investigation_tools(
             max_output_chars=max_output_chars,
         )
 
+    def list_metrics(service: str) -> dict[str, Any]:
+        args = {"service": service}
+
+        def _execute() -> ToolResult:
+            cleaned_service = service.strip()
+            if cleaned_service not in scenario.allowed_services:
+                return ToolResult(
+                    call_id="pending", tool_name="list_metrics", success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY, error="service is outside allowed scope.",
+                )
+            if scenario.is_source_unavailable("metrics"):
+                return ToolResult(
+                    call_id="pending", tool_name="list_metrics", success=False,
+                    status=ToolOutcomeStatus.UNAVAILABLE,
+                    message="Metric telemetry is unavailable for this scenario.", error="metrics source unavailable",
+                )
+            if hasattr(scenario, "list_metrics"):
+                try:
+                    metric_rows = scenario.list_metrics(service=cleaned_service)
+                except Exception as exc:  # noqa: BLE001 - provider errors are returned as tool outcomes
+                    return ToolResult(
+                        call_id="pending", tool_name="list_metrics", success=False,
+                        status=ToolOutcomeStatus.EXECUTION_FAILURE, error=str(exc),
+                    )
+                return ToolResult(
+                    call_id="pending", tool_name="list_metrics", success=True,
+                    status=ToolOutcomeStatus.OK if metric_rows else ToolOutcomeStatus.EMPTY,
+                    output={"metrics": metric_rows, "count": len(metric_rows)}, evidence_ids=[],
+                )
+
+            # Existing Grafana MCP deployments expose Prometheus query rather
+            # than a catalog endpoint. A scoped series selector exposes actual
+            # metric names from the authorized target without guessed names.
+            now = datetime.now(timezone.utc)
+            window = TimeRange(start=now - timedelta(minutes=5), end=now)
+            remote = _execute_remote_mcp(
+                "get_metrics",
+                {"service": cleaned_service, "metric": "__available_metrics__", "time_range": window.model_dump(mode="json")},
+            )
+            if remote is None:
+                return ToolResult(
+                    call_id="pending", tool_name="list_metrics", success=False,
+                    status=ToolOutcomeStatus.UNAVAILABLE,
+                    message="This telemetry provider does not expose metric catalog discovery.",
+                    error="metric catalog unavailable",
+                )
+            rows = remote.output.get("records", []) if isinstance(remote.output, dict) else []
+            names = sorted({
+                str((row.get("data") or {}).get("metric_name") or "").strip()
+                for row in rows if isinstance(row, dict)
+                if str((row.get("data") or {}).get("metric_name") or "").strip()
+            })
+            remote.tool_name = "list_metrics"
+            remote.output = {"metrics": [{"metric": name} for name in names], "count": len(names)}
+            remote.evidence_ids = []
+            return remote
+
+        return _run_tool(
+            tool_name="list_metrics", validated_args=args,
+            investigation_id=investigation_id, workflow_name=workflow_name,
+            model_name=model_name, execute_fn=_execute, auth_context=auth_context,
+            tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets,
+            max_output_chars=max_output_chars,
+        )
+
     def get_deployments(service: str, time_range: TimeRange) -> dict[str, Any]:
         args = {
             "service": service,
@@ -982,10 +1053,10 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.INVALID_QUERY,
                     error=scope_error,
                 )
-            if trace_id and not re.fullmatch(r"[0-9a-fA-F]{16,64}", trace_id.strip()):
+            if trace_id and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", trace_id.strip()):
                 return ToolResult(
                     call_id="pending", tool_name="get_traces", success=False,
-                    status=ToolOutcomeStatus.INVALID_QUERY, error="trace_id must be a hexadecimal trace identifier.",
+                    status=ToolOutcomeStatus.INVALID_QUERY, error="trace_id must be a bounded identifier token.",
                 )
             mcp_result = _execute_remote_mcp("get_traces", args)
             if mcp_result is not None:
@@ -999,13 +1070,17 @@ def build_investigation_tools(
                     message="Distributed trace telemetry is unavailable for this scenario.",
                     error="traces source unavailable",
                 )
-            records, total = scenario.query_traces(
+            trace_args = dict(
                 service=service.strip(),
                 start=time_range.start,
                 end=time_range.end,
                 limit=MAX_RECORDS_PER_TOOL_CALL,
                 max_content_chars=MAX_CONTENT_CHARS,
             )
+            if trace_id:
+                trace_args["trace_id"] = trace_id.strip()
+            supported_args = inspect.signature(scenario.query_traces).parameters
+            records, total = scenario.query_traces(**{key: value for key, value in trace_args.items() if key in supported_args})
             if not records:
                 return ToolResult(
                     call_id="pending",
@@ -1051,8 +1126,14 @@ def build_investigation_tools(
         StructuredTool.from_function(
             func=get_metrics,
             name="get_metrics",
-            description="Query service metrics, error_rate, request_rate, or latency percentiles (p50, p90, p95, p99) over a bounded window.",
+            description="Query an available metric name or latency percentile (p50, p90, p95, p99) over a bounded window. Call list_metrics first to discover source names.",
             args_schema=GetMetricsInput,
+        ),
+        StructuredTool.from_function(
+            func=list_metrics,
+            name="list_metrics",
+            description="List metric names available for an in-scope service (including units when provided), then query a selected name with get_metrics.",
+            args_schema=ListMetricsInput,
         ),
         StructuredTool.from_function(
             func=get_deployments,
@@ -1078,7 +1159,7 @@ def build_investigation_tools(
         discovered = {str(name) for name in config.get("server_tool_names") or []}
         approved = {str(name) for name in config.get("authorized_mcp_tools") or []}
         supported_capabilities = {
-            capability for capability in ("search_logs", "get_metrics", "get_traces", "get_alert_details")
+            capability for capability in ("search_logs", "get_metrics", "list_metrics", "get_traces", "get_alert_details")
             if select_remote_tool(capability, discovered & approved)
         }
         tools = [tool for tool in tools if tool.name in supported_capabilities]

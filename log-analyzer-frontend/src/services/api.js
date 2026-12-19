@@ -99,22 +99,11 @@ export const safetyPoliciesAPI = {
   remove: (id) => api.delete(`/api/safety-policies/${id}`),
 };
 
-export const scenariosAPI = {
-  list: () => api.get("/scenarios"),
-};
-
-
 export const investigationsAPI = {
   list: (params) => api.get("/investigations", { params }),
-  create: (data) => api.post("/investigations", data).then(persistVisitorSession),
   get: (id) => api.get(`/investigations/${id}`),
-  getSteps: (id) => api.get(`/investigations/${id}/steps`),
   retry: (id) => api.post(`/investigations/${id}/retry`).then(persistVisitorSession),
   submitFeedback: (id, data) => api.post(`/investigations/${id}/feedback`, data),
-};
-
-export const evaluationsAPI = {
-  get: (params) => api.get("/evaluations", { params }),
 };
 
 export const isAuthenticated = () => !!localStorage.getItem("token");

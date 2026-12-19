@@ -1,0 +1,115 @@
+{
+  "scenario_id": "ecom-inc-70",
+  "title": "thumbnail-service thumbnail memory limit incident",
+  "description": "Automated alert: thumbnail-service reported container_memory_used_pct=100 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "thumbnail-service",
+    "worker-node"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-70",
+    "project_id": "ecom-prod",
+    "source": "thumbnail-service",
+    "environment": "prod",
+    "signature": "ecom-inc-70-thumbnail-memory-limit",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [thumbnail-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "thumbnail_service_health_signal",
+      "observed_metric": "container_memory_used_pct",
+      "observed_value": 100.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-70-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "thumbnail-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before thumbnail memory limit signal.",
+      "attributes": {
+        "request_id": "req-70-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-70-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "thumbnail-service",
+      "level": "WARN",
+      "message": "ResourcePressure: OOMKilled container=thumbnail-7 limit_mb=2048 working_set_mb=2051 image_pixels=120000000",
+      "attributes": {
+        "request_id": "req-70-incident",
+        "family": "thumbnail_memory_limit"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-70-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "worker-node",
+      "level": "ERROR",
+      "message": "worker-node diagnostic: Correlated dependency signal for thumbnail memory limit.",
+      "attributes": {
+        "request_id": "req-70-incident",
+        "correlation_id": "corr-70"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-70-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "thumbnail-service",
+      "metric": "container_memory_used_pct",
+      "value": 55.00000000000001,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-70-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "thumbnail-service",
+      "metric": "container_memory_used_pct",
+      "value": 100.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-70-trc-01",
+      "trace_id": "tr-ecom-inc-70-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "thumbnail-service",
+      "operation": "GET /thumbnail/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "image.decode pixels=120000000 allocation_mb=1910",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

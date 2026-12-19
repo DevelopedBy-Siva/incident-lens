@@ -13,6 +13,7 @@ from typing import Annotated, Any, Optional, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
+from app.serving.evidence_aggregation import compact_evidence_record_for_llm
 from app.shared.schemas import (
     EvidenceRecord,
     ExecutionStatus,
@@ -53,11 +54,21 @@ class InvestigationState(TypedDict, total=False):
     consecutive_no_progress_rounds: int
     severity_fallback_rounds: int
     force_final_report: bool
+    investigation_conclusion: str
+    finalization_context: bool
+    report_generation_requested: bool
     pending_tool_calls: list[dict[str, Any]]
     active_tool_names: list[str]
     investigation_plan: dict[str, Any]
     token_calibration_ratio: float
     candidate_output: Optional[ModelInvestigationOutput]
+    candidate_origin: str
+    first_pass_report_success: bool
+    repair_used: bool
+    recovered_report_fields: dict[str, Any]
+    last_model_call_number: int
+    last_output_token_limit: int
+    last_finish_reason: Optional[str]
     unavailable_signals: list[str]
     failed_tool_retries: dict[str, int]
     error_message: Optional[str]
@@ -102,6 +113,9 @@ def create_initial_state(
         consecutive_no_progress_rounds=0,
         severity_fallback_rounds=0,
         force_final_report=False,
+        investigation_conclusion="",
+        finalization_context=False,
+        report_generation_requested=False,
         pending_tool_calls=[],
         active_tool_names=[],
         token_calibration_ratio=1.0,
@@ -112,6 +126,7 @@ def create_initial_state(
             "contradicting_evidence": [],
             "unresolved_questions": [],
             "discovered_schemas": {},
+            "discovered_metrics": {},
             "listed_source_files": [],
             "correlation_ids": {
                 "order_ids": [],
@@ -125,6 +140,13 @@ def create_initial_state(
             "completed_actions": [],
         },
         candidate_output=None,
+        candidate_origin="",
+        first_pass_report_success=False,
+        repair_used=False,
+        recovered_report_fields={},
+        last_model_call_number=0,
+        last_output_token_limit=0,
+        last_finish_reason=None,
         unavailable_signals=[],
         failed_tool_retries={},
         error_message=None,
@@ -225,9 +247,15 @@ def update_investigation_plan(
     contradicting: list[str] = []
     listed_code_files: list[str] = []
     discovered_schemas: dict[str, list[str]] = {}
+    discovered_metrics: dict[str, list[str]] = {}
 
     has_trace_checked = False
     checked_trace_ids: set[str] = set()
+    queried_trace_services: set[str] = set()
+    queried_deploy_services: set[str] = set()
+    queried_metric_services: set[str] = set()
+    queried_metrics_by_service: dict[str, set[str]] = {}
+    unavailable_tool_names: set[str] = set()
     has_db_record = False
     has_db_schema = False
     has_db_lock_check = False
@@ -240,16 +268,23 @@ def update_investigation_plan(
     tx_clue = False
     lock_clue = False
     code_clue = False
+    cache_clue = False
+    db_clue = False
+    auth_clue = False
 
     # Prioritize diagnostic records ahead of routine info HTTP access logs
     def _rec_rank(rec: EvidenceRecord) -> int:
         st = str(rec.source_type or "").lower()
-        if st in {"code", "change", "db_record", "db_diagnostic", "trace", "alert"}:
+        if st in {"code", "change", "db_record", "db_diagnostic", "trace", "alert", "deployment", "deploy"}:
             return 4
         if st in {"metric", "metrics", "get_metrics", "db_schema", "db_advisor", "db_log"}:
-            return 3
+            return 5 if st in {"metric", "metrics", "get_metrics"} else 3
         meta = rec.metadata or {}
-        sev = str(meta.get("severity") or "").lower()
+        sev = str(meta.get("severity") or meta.get("level") or "").lower()
+        if sev == "warning":
+            sev = "warn"
+        elif sev == "fatal":
+            sev = "critical"
         if sev in {"error", "critical"}:
             return 4
         if sev in {"warn", "warning"} or meta.get("error_type") or meta.get("error_code"):
@@ -316,6 +351,18 @@ def update_investigation_plan(
             lock_clue = True
         if any(tok in blob_lower for tok in ("exception", "traceback", "httpstatuserror", "operationalerror", "declined", "reconciliation")):
             code_clue = True
+        if any(tok in blob_lower for tok in ("oom", "maxmemory", "cachelock", "evict", "redis")):
+            cache_clue = True
+        if any(tok in blob_lower for tok in ("connectionacquiretimeout", "connection pool", "db_pool", "poolwait", "orders-primary", "postgres")):
+            db_clue = True
+        if any(tok in blob_lower for tok in ("401", "invalid_client_credential", "invalid_credential", "invalid_api_key", "unauthorized")):
+            auth_clue = True
+        for allowed_svc in allowed_services:
+            svc_low = str(allowed_svc).strip().lower()
+            if svc_low and svc_low != str(incident.source or "").strip().lower() and svc_low in blob_lower and st in {"log", "trace", "alert"}:
+                if _rec_rank(rec) >= 2:
+                    _append_unique(downstreams, allowed_svc, limit=4)
+                    _append_unique(services, allowed_svc, limit=6)
 
         if st == "trace":
             has_trace_checked = True
@@ -352,9 +399,40 @@ def update_investigation_plan(
                 has_code_excerpt = True
 
         if _rec_rank(rec) >= 2:
-            _append_unique(supporting, f"[{rec.evidence_id}] {rec.source}: {rec.summary[:75]}", limit=5)
+            compact_rec = compact_evidence_record_for_llm(rec)
+            detail = compact_rec.get("data") or compact_rec.get("content") or {}
+            support_obj = {
+                "evidence_id": rec.evidence_id,
+                "source_type": rec.source_type,
+                "source": rec.source,
+                "summary": rec.summary[:100],
+                "details": detail,
+            }
+            support_text = json.dumps(support_obj, separators=(",", ":"), default=str)
+            if len(support_text) > 420:
+                support_obj["summary"] = support_obj["summary"][:70]
+                if isinstance(detail, dict):
+                    support_obj["details"] = dict(list(detail.items())[:6])
+                elif isinstance(detail, str):
+                    support_obj["details"] = detail[:180]
+                support_text = json.dumps(support_obj, separators=(",", ":"), default=str)
+            if len(support_text) > 420:
+                support_obj["details"] = str(support_obj.get("details") or "")[:100]
+                support_text = json.dumps(support_obj, separators=(",", ":"), default=str)
+            _append_unique(supporting, support_text, limit=10)
         if _rec_rank(rec) >= 3 and st in {"log", "metric", "trace"}:
             _append_unique(symptoms, f"{rec.source}: {rec.summary[:80]}", limit=4)
+
+    # Map backing infrastructure services mentioned in allowed_services from error clues
+    for allowed_svc in allowed_services:
+        svc_low = str(allowed_svc).strip().lower()
+        if not svc_low:
+            continue
+        if cache_clue and any(tok in svc_low for tok in ("redis", "cache")):
+            _append_unique(downstreams, allowed_svc, limit=4)
+            _append_unique(services, allowed_svc, limit=6)
+        if db_clue and any(tok in svc_low for tok in ("postgres", "db")):
+            _append_unique(services, allowed_svc, limit=6)
 
     completed_actions: list[str] = []
     for entry in tool_query_cache.values():
@@ -362,15 +440,26 @@ def update_investigation_plan(
         n_args = entry.get("norm_args") if isinstance(entry.get("norm_args"), dict) else {}
         status = str(entry.get("status") or "")
         count = int(entry.get("matches_retrieved") or 0)
+        if status == ToolOutcomeStatus.UNAVAILABLE.value and t_name:
+            unavailable_tool_names.add(t_name)
         arg_bits: list[str] = []
         if n_args.get("service"):
-            arg_bits.append(str(n_args["service"]))
+            svc_arg = str(n_args["service"])
+            arg_bits.append(svc_arg)
             if t_name == "search_logs":
-                queried_log_services.add(str(n_args["service"]))
+                queried_log_services.add(svc_arg)
+            elif t_name == "get_traces":
+                queried_trace_services.add(svc_arg)
+            elif t_name == "get_deployments":
+                queried_deploy_services.add(svc_arg)
+            elif t_name in {"list_metrics", "get_metrics"}:
+                queried_metric_services.add(svc_arg)
         if n_args.get("metric"):
             arg_bits.append(str(n_args["metric"]))
             m_low = str(n_args["metric"]).lower()
-            if "error" in m_low or "fail" in m_low or "requests_total" in m_low:
+            if n_args.get("service"):
+                queried_metrics_by_service.setdefault(str(n_args["service"]), set()).add(m_low)
+            if "error" in m_low or "fail" in m_low or "requests_total" in m_low or "500" in m_low:
                 has_matching_metric = True
         if n_args.get("trace_id"):
             arg_bits.append(f"trace={str(n_args['trace_id'])[:10]}")
@@ -395,6 +484,11 @@ def update_investigation_plan(
             has_db_record = True
         if t_name == "inspect_schema" and status == "ok":
             has_db_schema = True
+        elif t_name == "list_metrics" and status == "ok":
+            d_metrics = entry.get("discovered_metrics")
+            svc_arg = str(n_args.get("service") or "").strip()
+            if svc_arg and isinstance(d_metrics, list) and d_metrics:
+                discovered_metrics[svc_arg] = [str(m) for m in d_metrics[:16]]
         arg_desc = ",".join(arg_bits)
         if status == "empty":
             label = f"{t_name}({arg_desc})->empty(0,authorized)"
@@ -405,7 +499,29 @@ def update_investigation_plan(
 
     for res in tool_history:
         if res.status == ToolOutcomeStatus.UNAVAILABLE:
+            unavailable_tool_names.add(res.tool_name)
             _append_unique(contradicting, f"{res.tool_name}: unavailable", limit=4)
+        elif res.tool_name == "list_metrics" and res.status == ToolOutcomeStatus.OK and isinstance(res.output, Mapping):
+            metrics_list = res.output.get("metrics") or []
+            if isinstance(metrics_list, list):
+                names = [
+                    str(m.get("metric") or "").strip()
+                    for m in metrics_list
+                    if isinstance(m, Mapping) and str(m.get("metric") or "").strip()
+                ]
+                if names:
+                    # Infer service from query cache or fallback to incident.source if single service
+                    svc_key = next(
+                        (
+                            str((c.get("norm_args") or {}).get("service") or "")
+                            for c in tool_query_cache.values()
+                            if c.get("tool_name") == "list_metrics" and c.get("status") == "ok"
+                            and (c.get("norm_args") or {}).get("service") not in discovered_metrics
+                        ),
+                        "",
+                    )
+                    if svc_key:
+                        discovered_metrics[svc_key] = names[:16]
 
     if downstreams and error_codes:
         _append_unique(
@@ -427,11 +543,18 @@ def update_investigation_plan(
         )
 
     unresolved: list[str] = []
-    if trace_ids and "get_traces" in authorized_tool_names and not any(t in checked_trace_ids for t in trace_ids):
+    if trace_ids and "get_traces" in authorized_tool_names and "get_traces" not in unavailable_tool_names and not any(t in checked_trace_ids for t in trace_ids):
         _append_unique(
             unresolved,
             f"Trace spans for trace_id={trace_ids[0]} not inspected -> call get_traces(service='{incident.source}', trace_id='{trace_ids[0]}', time_range=...)",
-            limit=4,
+            limit=5,
+        )
+    elif "get_traces" in authorized_tool_names and "get_traces" not in unavailable_tool_names and not has_trace_checked and evidence:
+        trace_target = next((ds for ds in downstreams if ds in allowed_services and "external" not in ds.lower()), incident.source)
+        _append_unique(
+            unresolved,
+            f"Distributed traces not yet checked -> call get_traces(service='{trace_target}', time_range=...) to verify span-level latency/failure path",
+            limit=5,
         )
     if tx_clue and "execute_readonly_sql" in authorized_tool_names and not has_db_record:
         tbl_hint = ", ".join(supabase_allowed_tables[:6]) if supabase_allowed_tables else "authorized tables"
@@ -445,36 +568,80 @@ def update_investigation_plan(
         _append_unique(
             unresolved,
             f"Authoritative DB state{id_hint} not checked -> use execute_readonly_sql on an authorized table [{tbl_hint}]{schema_hint}",
-            limit=4,
+            limit=5,
         )
     if code_clue and "get_file_contents" in authorized_tool_names and not has_code_excerpt:
         if listed_code_files:
             _append_unique(
                 unresolved,
                 f"Implementation code not yet read -> call get_file_contents on relevant file from {listed_code_files[:5]}",
-                limit=4,
+                limit=5,
             )
         else:
             dir_hint = github_source_dirs[0] if github_source_dirs else "authorized source directory"
             _append_unique(
                 unresolved,
                 f"Source implementation not inspected -> call get_file_contents(path='{dir_hint}') to list files, then read target file",
-                limit=4,
-            )
-    if any(tok in (incident.signature or "").lower() for tok in ("error", "fail")) and not has_matching_metric:
-        if "get_metrics" in authorized_tool_names or "get_alert_details" in authorized_tool_names:
-            _append_unique(
-                unresolved,
-                f"Alert-matching error metric not yet measured -> call get_metrics(service='{incident.source}', metric='error_rate') or get_alert_details",
-                limit=4,
+                limit=5,
             )
     for ds in downstreams:
         if ds in allowed_services and ds not in queried_log_services and "search_logs" in authorized_tool_names:
             corr_hint = f", correlation_id='{correlation_ids[0]}'" if correlation_ids else ""
             _append_unique(
                 unresolved,
-                f"Downstream '{ds}' logs not correlated -> call search_logs(service='{ds}'{corr_hint})",
-                limit=4,
+                f"Downstream/backing '{ds}' logs not checked -> call search_logs(service='{ds}'{corr_hint})",
+                limit=5,
+            )
+        if (
+            ds in allowed_services
+            and ds not in queried_deploy_services
+            and "get_deployments" in authorized_tool_names
+            and "get_deployments" not in unavailable_tool_names
+            and not any(tok in ds.lower() for tok in ("external", "postgres", "redis", "gateway"))
+            and (auth_clue or code_clue or ds in services)
+        ):
+            _append_unique(
+                unresolved,
+                f"Recent deployments for failing '{ds}' not checked -> call get_deployments(service='{ds}', time_range=...)",
+                limit=5,
+            )
+        if (
+            ds in allowed_services
+            and ds not in queried_metric_services
+            and "list_metrics" in authorized_tool_names
+            and "list_metrics" not in unavailable_tool_names
+            and "get_metrics" not in unavailable_tool_names
+            and not any(tok in ds.lower() for tok in ("external", "gateway"))
+        ):
+            _append_unique(
+                unresolved,
+                f"Metrics for '{ds}' not checked -> call list_metrics(service='{ds}') then get_metrics on error/utilization metrics",
+                limit=5,
+            )
+    # Surface unqueried demand/capacity/error metrics already discovered via list_metrics
+    if "get_metrics" in authorized_tool_names and "get_metrics" not in unavailable_tool_names:
+        for svc_m, avail_m in discovered_metrics.items():
+            already_q = queried_metrics_by_service.get(svc_m, set())
+            interesting = [
+                m for m in avail_m
+                if m.lower() not in already_q
+                and any(tok in m.lower() for tok in ("request_rate", "concurrent", "401", "oom", "memory", "pool", "500", "error"))
+            ]
+            if interesting:
+                _append_unique(
+                    unresolved,
+                    f"Discovered unqueried metrics for '{svc_m}': {interesting[:3]} -> call get_metrics to check demand/capacity/error correlation",
+                    limit=5,
+                )
+    if any(tok in (incident.signature or "").lower() for tok in ("error", "fail")) and not has_matching_metric:
+        if (
+            ("get_metrics" in authorized_tool_names and "get_metrics" not in unavailable_tool_names)
+            or ("get_alert_details" in authorized_tool_names and "get_alert_details" not in unavailable_tool_names)
+        ):
+            _append_unique(
+                unresolved,
+                f"Alert-matching error metric not yet measured -> call list_metrics(service='{incident.source}') / get_metrics",
+                limit=5,
             )
     if lock_clue:
         live_diag_tools = [t for t in ("get_lock_waits", "get_slow_queries", "get_connection_stats") if t in authorized_tool_names]
@@ -499,6 +666,7 @@ def update_investigation_plan(
         "contradicting_evidence": contradicting,
         "unresolved_questions": unresolved,
         "discovered_schemas": discovered_schemas,
+        "discovered_metrics": discovered_metrics,
         "listed_source_files": listed_code_files if (listed_code_files and not has_code_excerpt) else [],
         "correlation_ids": {
             "order_ids": order_ids,
@@ -513,7 +681,11 @@ def update_investigation_plan(
     }
 
 
-def format_investigation_plan_for_llm(plan: Mapping[str, Any] | None) -> str:
+def format_investigation_plan_for_llm(
+    plan: Mapping[str, Any] | None,
+    *,
+    include_supporting_evidence: bool = True,
+) -> str:
     """Serialize compact investigation state for LLM context preservation across turns."""
     if not isinstance(plan, Mapping):
         return "{}"
@@ -521,7 +693,6 @@ def format_investigation_plan_for_llm(plan: Mapping[str, Any] | None) -> str:
     for key in (
         "symptoms",
         "hypotheses",
-        "supporting_evidence",
         "contradicting_evidence",
         "unresolved_questions",
         "listed_source_files",
@@ -530,6 +701,26 @@ def format_investigation_plan_for_llm(plan: Mapping[str, Any] | None) -> str:
         val = plan.get(key)
         if val:
             compact[key] = val
+    if include_supporting_evidence:
+        supp = plan.get("supporting_evidence")
+        if isinstance(supp, Sequence) and not isinstance(supp, str) and supp:
+            compact_supp: list[str] = []
+            for entry in supp[:8]:
+                if isinstance(entry, str) and entry.startswith("{"):
+                    try:
+                        obj = json.loads(entry)
+                        ev_id = obj.get("evidence_id") or ""
+                        src = obj.get("source") or ""
+                        summ = str(obj.get("summary") or "")[:90]
+                        compact_supp.append(f"[{ev_id}] ({src}) {summ}".strip())
+                        continue
+                    except ValueError:
+                        pass
+                compact_supp.append(str(entry)[:120])
+            compact["supporting_evidence"] = compact_supp
+    disc_metrics = plan.get("discovered_metrics")
+    if isinstance(disc_metrics, Mapping) and disc_metrics:
+        compact["discovered_metrics"] = disc_metrics
     schemas = plan.get("discovered_schemas")
     if isinstance(schemas, Mapping) and schemas:
         compact["discovered_schemas"] = {

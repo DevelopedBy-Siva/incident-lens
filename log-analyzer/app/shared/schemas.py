@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.shared.incident_policy import DISPOSITIONS, SEVERITIES
 
@@ -95,6 +96,22 @@ class EvidenceRecord(BaseModel):
         if not cleaned:
             raise ValueError("evidence_id cannot be blank")
         return cleaned
+
+    @model_validator(mode="after")
+    def _normalize_log_level_metadata(self) -> "EvidenceRecord":
+        if self.source_type.strip().lower() not in {"log", "logs"}:
+            return self
+        raw_level = self.metadata.get("severity") or self.metadata.get("level")
+        if raw_level is None:
+            return self
+        level = str(raw_level).strip().lower()
+        if level == "warning":
+            level = "warn"
+        elif level == "fatal":
+            level = "critical"
+        self.metadata["level"] = level
+        self.metadata["severity"] = level
+        return self
 
 
 class ToolRequest(BaseModel):
@@ -197,7 +214,14 @@ class ModelInvestigationOutput(BaseModel):
     )
     confidence: float = Field(ge=0.0, le=1.0)
     summary: str = Field(min_length=1)
-    root_cause: Optional[str] = None
+    root_cause: Optional[str] = Field(
+        default=None,
+        description=(
+            "For supported or likely diagnoses, state the best evidence-supported failure mechanism here, "
+            "even when the initiating trigger is unknown. Use null only when no failure mechanism is supported; "
+            "put unresolved triggers and alternative causes in uncertainties or hypotheses."
+        ),
+    )
     observed_facts: list[str] = Field(
         default_factory=list,
         description="Directly observed facts from telemetry; each fact must cite [evidence_id].",
@@ -318,3 +342,44 @@ class InvestigationReport(BaseModel):
     @classmethod
     def _check_disposition(cls, value: str) -> DispositionLevel:
         return _normalize_disposition(value)
+
+
+def model_investigation_output_contract() -> str:
+    """Return a compact, complete prompt contract derived from the Pydantic schema."""
+    schema = ModelInvestigationOutput.model_json_schema()
+    definitions = schema.get("$defs") or {}
+
+    def compact(node: Any, depth: int = 0) -> Any:
+        if not isinstance(node, dict) or depth > 5:
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            name = ref.rsplit("/", 1)[-1]
+            resolved = compact(definitions.get(name) or {}, depth + 1)
+            return resolved
+        keys = ("type", "enum", "anyOf", "items", "properties", "required", "minimum", "maximum", "minLength", "additionalProperties")
+        result = {key: node[key] for key in keys if key in node}
+        for key in ("anyOf",):
+            if key in result:
+                result[key] = [compact(value, depth + 1) for value in result[key]]
+        if isinstance(result.get("items"), dict):
+            result["items"] = compact(result["items"], depth + 1)
+        if isinstance(result.get("properties"), dict):
+            result["properties"] = {
+                name: compact(value, depth + 1)
+                for name, value in result["properties"].items()
+            }
+        return result
+
+    properties = schema.get("properties") or {}
+    required = list(schema.get("required") or [])
+    contract = {
+        "required": required,
+        "optional_may_be_omitted": [name for name in properties if name not in set(required)],
+        "json_schema": {
+            "type": schema.get("type", "object"),
+            "required": required,
+            "properties": {name: compact(value) for name, value in properties.items()},
+        },
+    }
+    return json.dumps(contract, separators=(",", ":"))

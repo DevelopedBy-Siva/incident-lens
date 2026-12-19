@@ -1,0 +1,147 @@
+{
+  "scenario_id": "ecom-inc-96",
+  "title": "queue-service scheduled batch queue burst incident",
+  "description": "Automated alert: queue-service reported queue_depth_messages=18000 messages; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "queue-service",
+    "worker-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-96",
+    "project_id": "ecom-prod",
+    "source": "queue-service",
+    "environment": "prod",
+    "signature": "ecom-inc-96-scheduled-batch-queue-burst",
+    "count": 1,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [queue-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "queue_service_health_signal",
+      "observed_metric": "queue_depth_messages",
+      "observed_value": 18000.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-96-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "queue-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before scheduled batch queue burst signal.",
+      "attributes": {
+        "request_id": "req-96-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-96-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "queue-service",
+      "level": "WARN",
+      "message": "TransientSignal: QueueDepth peak=18000 after reconciliation batch started at 12:00",
+      "attributes": {
+        "request_id": "req-96-incident",
+        "family": "scheduled_batch_queue_burst"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-96-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "worker-service",
+      "level": "ERROR",
+      "message": "worker-service diagnostic: Correlated dependency signal for scheduled batch queue burst.",
+      "attributes": {
+        "request_id": "req-96-incident",
+        "correlation_id": "corr-96"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-96-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "queue-service",
+      "metric": "queue_depth_messages",
+      "value": 9900.0,
+      "unit": "messages",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-96-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "queue-service",
+      "metric": "queue_depth_messages",
+      "value": 18000.0,
+      "unit": "messages",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-96-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "worker-service",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-96"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-96-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "queue-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000060"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-96-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "queue-service",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "scheduled reconciliation released 18k jobs at 12:00",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000448"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-96-trc-01",
+      "trace_id": "tr-ecom-inc-96-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "queue-service",
+      "operation": "GET /queue/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "queue.enqueue batch=reconciliation, worker.drain completed",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

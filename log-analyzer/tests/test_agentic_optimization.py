@@ -56,10 +56,20 @@ def _ai_msg(
 
 def _scripted_model(responses: list[AIMessage | Exception]):
     queue = list(responses)
+    last_response = queue[-1] if queue else AIMessage(content="{}")
     bound = MagicMock()
 
     def _invoke(messages, config=None):
-        item = queue.pop(0)
+        item = queue.pop(0) if queue else last_response
+        finalizing = any("FINALIZE NOW:" in str(getattr(message, "content", "")) for message in messages)
+        if finalizing and isinstance(item, AIMessage) and item.tool_calls:
+            item = AIMessage(content=json.dumps({
+                "diagnosis_status": "inconclusive", "severity": "medium", "disposition": "OBSERVE",
+                "confidence": 0.0, "summary": "Investigation ended with unresolved evidence.",
+                "root_cause": None, "observed_facts": [], "hypotheses": [],
+                "uncertainties": ["The available evidence did not establish a root cause."],
+                "supporting_evidence_ids": [], "recommended_remediation": [],
+            }))
         if isinstance(item, Exception):
             raise item
         return item
@@ -67,7 +77,50 @@ def _scripted_model(responses: list[AIMessage | Exception]):
     bound.invoke.side_effect = _invoke
     base = MagicMock()
     base.bind_tools.return_value = bound
+    base.invoke.side_effect = _invoke
     return base, bound
+
+
+def test_agentic_prompt_uses_handoff_during_investigation_and_json_only_at_finalization():
+    from app.serving import agentic_investigator as ai
+    from app.serving.investigation_state import create_initial_state
+
+    incident = IncidentInput(
+        incident_id="inc-prompt-contract",
+        project_id="proj-1",
+        source="checkout-service",
+        environment="prod",
+        signature="checkout failures",
+    )
+
+    class Scenario:
+        allowed_services = ("checkout-service",)
+
+        def is_source_unavailable(self, _source):
+            return False
+
+    scenario = Scenario()
+    messages = ai._build_initial_messages(
+        scenario,
+        create_initial_state(incident, investigation_id="inv-prompt-contract"),
+        [],
+        max_model_calls=4,
+        max_tool_calls=8,
+        timeout_seconds=60,
+    )
+
+    assert "plain-text handoff" in messages[0].content
+    assert "JSON object only" not in messages[0].content
+    assert "DECISION POLICY" not in messages[0].content
+    assert "A directly evidenced failure mechanism may be 'likely'" in ai._REPORT_WRITING_GUIDANCE
+    assert "initiating trigger is unknown" in ai._REPORT_WRITING_GUIDANCE
+    final_messages = ai._build_finalization_messages(
+        messages,
+        HumanMessage(content="FINALIZE NOW: Return the report JSON."),
+    )
+    assert "FINALIZATION RULE" in final_messages[0].content
+    assert "one valid ModelInvestigationOutput JSON object" in final_messages[0].content
+    assert "DECISION POLICY" in final_messages[0].content
 
 
 def test_extract_token_usage_no_double_counting_reasoning_or_cached():
@@ -272,7 +325,7 @@ def test_malformed_tool_arguments_are_not_counted_as_unauthorized_access():
 
     assert report.metrics.blocked_tool_calls == 1
     assert report.metrics.unauthorized_tool_attempts == 0
-    assert len(bound.invoke.call_args_list) == 2
+    assert len(bound.invoke.call_args_list) == 3
     retry_messages = bound.invoke.call_args_list[1].args[0]
     assert any("Invalid arguments for search_logs" in str(message.content) for message in retry_messages)
     event_types = {event.get("event_type") for event in report.guardrail_decision.events}
@@ -575,16 +628,27 @@ def test_token_budget_estimation_output_clamping_and_discrepancy_handling():
                             "name": "search_logs",
                             "args": {
                                 "service": "checkout-api",
-                                "time_range": {"start": "2026-11-14T18:20:00Z", "end": "2026-11-14T18:35:00Z"},
+                                "time_range": {
+                                    "start": "2026-11-14T18:20:00Z",
+                                    "end": "2026-11-14T18:35:00Z",
+                                },
                                 "query": "ERROR",
                             },
                         }
                     ],
-                    # Uses 3200 of a 6000 budget -> remaining 2800, forcing graceful finalization with clamped output
+                    # The first call uses 3200 tokens, leaving room for a compact final call.
                     usage_metadata={"input_tokens": 3000, "output_tokens": 200, "total_tokens": 3200},
                 )
+            elif self.calls == 2:
+                msg = AIMessage(
+                    content=(
+                        "Connection acquisition failures were observed; pool saturation is a "
+                        "plausible mechanism, but the initiating load condition is unclear."
+                    ),
+                    usage_metadata={"input_tokens": 300, "output_tokens": 100, "total_tokens": 400},
+                )
             else:
-                # Simulate slight provider-side discrepancy pushing total slightly over 6000 while returning valid report
+                # Simulate a provider usage discrepancy during the final report call.
                 msg = AIMessage(
                     content=ModelInvestigationOutput(
                         diagnosis_status=DiagnosisStatus.LIKELY,
@@ -597,7 +661,7 @@ def test_token_budget_estimation_output_clamping_and_discrepancy_handling():
                         supporting_evidence_ids=["ev-log-0106"],
                         recommended_remediation=["Inspect DB pool sizing."],
                     ).model_dump_json(),
-                    usage_metadata={"input_tokens": 2350, "output_tokens": 700, "total_tokens": 3050},
+                    usage_metadata={"input_tokens": 4200, "output_tokens": 800, "total_tokens": 5000},
                 )
             return ChatResult(generations=[ChatGeneration(message=msg)])
 
@@ -608,16 +672,19 @@ def test_token_budget_estimation_output_clamping_and_discrepancy_handling():
             captured_max_tokens.append(int(kwargs["max_tokens"]))
         return fake_model
 
-    with patch("app.serving.agentic_investigator.get_chat_model", side_effect=fake_get_chat_model):
+    with (
+        patch("app.serving.agentic_investigator.get_chat_model", side_effect=fake_get_chat_model),
+        patch("app.serving.agentic_investigator.supports_structured_output", return_value=False),
+    ):
         report = run_agentic_investigation(
             scenario,
             investigation_id="inv-opt-budget-clamp",
             settings=_settings(),
-            max_total_tokens=6000,
+            max_total_tokens=8000,
         )
 
-    assert len(captured_max_tokens) == 2
-    assert captured_max_tokens[1] < captured_max_tokens[0]
+    assert len(captured_max_tokens) == 3
+    assert captured_max_tokens[-1] < captured_max_tokens[0]
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert any(
@@ -669,18 +736,20 @@ def test_graceful_finalization_and_activity_event_association():
         investigation_id="inv-opt-activity",
         settings=_settings(),
         chat_model=model,
-        max_total_tokens=4200,
+        max_total_tokens=10000,
+        max_model_calls=4,
         on_event=events.append,
     )
 
-    assert report.execution_status == ExecutionStatus.INTERRUPTED
+    assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
     assert report.confidence == 0.0
     assert len(report.retrieved_evidence_ids) > 0
 
     model_steps = [e for e in events if e.get("stage") == "model_invocation"]
     tool_steps = [e for e in events if e.get("stage") == "tool_execution"]
-    assert len(model_steps) == 2
+    assert len(model_steps) == 3
+    assert model_steps[-1]["finalization_context"] is True
     assert len(tool_steps) == 2
     assert model_steps[0]["model_call_number"] == 1
     assert model_steps[0]["token_usage"]["total_tokens"] == 1300
@@ -803,4 +872,154 @@ def test_severity_empty_allows_bounded_alternative_search_before_finalizing():
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert "ev-gf-pay-1" in report.retrieved_evidence_ids
-    assert bound.invoke.call_count == 4
+    assert bound.invoke.call_count == 5
+
+
+def test_investigation_plan_surfaces_traces_downstream_deploys_and_discovered_metrics():
+    from app.serving.agentic_investigator import _compact_tool_message_content
+    from app.serving.investigation_state import format_investigation_plan_for_llm, update_investigation_plan
+    from app.shared.schemas import ToolOutcomeStatus, ToolResult
+
+    inc = IncidentInput(
+        incident_id="inc-plan-leads",
+        source="checkout-service",
+        signature="checkout-5xx-slo-breach",
+        first_seen=datetime(2026, 11, 16, 11, 56, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 11, 16, 12, 2, tzinfo=timezone.utc),
+    )
+    ev1 = EvidenceRecord(
+        evidence_id="ev-co-1",
+        source_type="log",
+        source="checkout-service",
+        summary="POST /api/v1/checkout status=500 downstream=payment-service",
+        content="POST /api/v1/checkout status=500 downstream=payment-service status_upstream=502",
+        metadata={"level": "error", "downstream": "payment-service"},
+    )
+    ev2 = EvidenceRecord(
+        evidence_id="ev-pay-1",
+        source_type="log",
+        source="payment-service",
+        summary="ExternalPaymentGatewayError HTTP 401 invalid_client_credential",
+        content="ExternalPaymentGatewayError: HTTP 401 unauthorized code=invalid_client_credential",
+        metadata={"level": "error", "error_code": "invalid_client_credential"},
+    )
+    cache = {
+        "search_logs:co": {
+            "tool_name": "search_logs",
+            "norm_args": {"service": "checkout-service"},
+            "status": "ok",
+            "matches_retrieved": 1,
+        },
+        "search_logs:pay": {
+            "tool_name": "search_logs",
+            "norm_args": {"service": "payment-service"},
+            "status": "ok",
+            "matches_retrieved": 1,
+        },
+        "list_metrics:co": {
+            "tool_name": "list_metrics",
+            "norm_args": {"service": "checkout-service"},
+            "status": "ok",
+            "matches_retrieved": 0,
+            "discovered_metrics": ["db_pool_utilization_pct", "http_500_rate_pct", "request_rate_rps"],
+        },
+    }
+    plan = update_investigation_plan(
+        incident=inc,
+        evidence=[ev1, ev2],
+        tool_query_cache=cache,
+        tool_history=[
+            ToolResult(
+                call_id="c-lm",
+                tool_name="list_metrics",
+                success=True,
+                status=ToolOutcomeStatus.OK,
+                output={"metrics": [{"metric": "db_pool_utilization_pct"}, {"metric": "request_rate_rps"}], "count": 2},
+            )
+        ],
+        authorized_tool_names={"search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"},
+        allowed_services=("checkout-service", "payment-service"),
+    )
+    unresolved_blob = " ".join(plan["unresolved_questions"])
+    assert "get_traces" in unresolved_blob
+    assert "get_deployments(service='payment-service'" in unresolved_blob
+    assert "list_metrics(service='payment-service')" in unresolved_blob
+    assert "request_rate_rps" in unresolved_blob
+    plan_llm = format_investigation_plan_for_llm(plan)
+    assert "discovered_metrics" in plan_llm
+    assert "request_rate_rps" in plan_llm
+
+    compacted_lm = _compact_tool_message_content(
+        json.dumps({"tool_name": "list_metrics", "status": "ok", "output": {"count": 2, "metrics": [{"metric": "request_rate_rps", "unit": "req/s"}]}}),
+        max_records=1,
+        max_chars_per_rec=180,
+    )
+    assert "request_rate_rps" in compacted_lm
+
+
+def test_unavailable_alert_tool_does_not_bind_activate_capabilities_and_handoff_scrubs_ids():
+    scenario = load_scenario("ecom-inc-04")
+    captured_bound_names: list[list[str]] = []
+    captured_prompts: list[list[Any]] = []
+    events: list[dict[str, Any]] = []
+
+    class InspectingModel(BaseChatModel):
+        responses: list[AIMessage]
+
+        @property
+        def _llm_type(self) -> str:
+            return "inspecting_model"
+
+        def bind_tools(self, tools, **kwargs):
+            captured_bound_names.append([t.name for t in tools])
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            captured_prompts.append(list(messages))
+            msg = self.responses.pop(0)
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    tr = {"start": "2026-11-16T12:50:00Z", "end": "2026-11-16T13:10:00Z"}
+    final_json = json.dumps({
+        "diagnosis_status": "likely",
+        "severity": "high",
+        "disposition": "NEEDS_ONCALL",
+        "confidence": 0.75,
+        "summary": "payment-service credential rotation coincided with 401 rejections.",
+        "root_cause": "payment-service v4.12.0 credential rotation coincided with external-payment-api 401 rejections.",
+        "observed_facts": [
+            "[ev-ecom-inc-04-log-02] payment-service emitted ExternalPaymentGatewayError HTTP 401.",
+            "[ev-ecom-inc-04-dep-01] payment-service v4.12.0 rotated credentials.",
+        ],
+        "supporting_evidence_ids": ["ev-ecom-inc-04-log-02", "ev-ecom-inc-04-dep-01"],
+        "recommended_remediation": ["Verify merchant credential configuration in payment-service v4.12.0."],
+    })
+    model = InspectingModel(
+        responses=[
+            _ai_msg(tool_calls=[
+                {"id": "t1", "name": "search_logs", "args": {"service": "payment-service", "time_range": tr}},
+                {"id": "t2", "name": "get_deployments", "args": {"service": "payment-service", "time_range": tr}},
+            ]),
+            _ai_msg("Working conclusion: [ev-ecom-inc-04-log-01] alert fired and [ev-ecom-inc-04-log-02] failed 401."),
+            _ai_msg(final_json),
+        ]
+    )
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-opt-no-ghost-cap",
+        settings=LLMSettings(provider="nvidia", model="scripted", api_key="sk-test"),
+        chat_model=model,
+        on_event=events.append,
+    )
+    assert report.execution_status == ExecutionStatus.COMPLETED
+    # Without Grafana/Supabase/GitHub MCP, activate_capabilities and get_alert_details are not bound
+    assert "activate_capabilities" not in captured_bound_names[0]
+    assert "get_alert_details" not in captured_bound_names[0]
+    # Investigation turns never ask for ModelInvestigationOutput JSON
+    budget_msg = str(captured_prompts[1][-1].content)
+    assert "return the final ModelInvestigationOutput JSON" not in budget_msg
+    # Finalization prompt scrubs unretrieved ev-ecom-inc-04-log-01 from handoff and preserves retrieved IDs in digest
+    finalize_msg = str(captured_prompts[2][-1].content)
+    assert "ev-ecom-inc-04-log-01" not in finalize_msg
+    assert "ev-ecom-inc-04-log-02" in finalize_msg
+    assert "ev-ecom-inc-04-dep-01" in finalize_msg

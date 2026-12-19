@@ -8,7 +8,7 @@ Security note:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -191,7 +191,10 @@ _DIAGNOSTIC_TERMS = (
     "deadlock", "readtimeout", "connecttimeout", "operationalerror", "connection refused",
     "cpu", "memory", "payment", "inventory", "checkout", "reconciliation", "locked",
 )
-_ERROR_CLASS_RE = re.compile(r"\b[a-z][A-Za-z0-9]*(?:Error|Exception|Timeout)\b", re.IGNORECASE)
+_ERROR_CLASS_RE = re.compile(
+    r"\b[a-z][A-Za-z0-9]*(?:Error|Exception|Timeout|Failure)\b",
+    re.IGNORECASE,
+)
 _NO_LOGS_CLAIM_RE = re.compile(
     r"\b(?:no|zero|none|without)\b[^.!?\n]{0,100}\b(?:logs?|log records?)\b[^.!?\n]{0,100}\b(?:found|retrieved|returned|observed|available|collected)\b|"
     r"\b(?:found|retrieved|returned|observed|collected)\s+no\s+(?:application[- ]level\s+)?logs?\b",
@@ -249,16 +252,79 @@ def _qualify_grounded_statement(
 
 def _evidence_text(retrieved_evidence: list[EvidenceRecord]) -> str:
     parts: list[str] = []
+
+    def append_structured(value: Any) -> None:
+        if isinstance(value, Mapping):
+            for key, nested in value.items():
+                parts.append(str(key))
+                append_structured(nested)
+        elif isinstance(value, (list, tuple, set)):
+            for nested in value:
+                append_structured(nested)
+        elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            parts.append(str(value))
+
     for record in retrieved_evidence:
         parts.extend([record.source or "", record.summary or "", record.content or ""])
-        parts.extend(str(v) for v in (record.metadata or {}).values() if isinstance(v, (str, int, float)))
-    return " ".join(parts).lower()
+        append_structured(record.metadata or {})
+    return " ".join(parts)
+
+
+def _diagnostic_tokens(text: str) -> tuple[str, ...]:
+    """Tokenize prose and telemetry names while preserving whole-token semantics.
+
+    Splitting at CamelCase and acronym boundaries lets ``CacheLockError`` support
+    ``cache lock`` and ``ExternalPaymentGatewayError`` support ``payment gateway``.
+    Delimiter and digit splitting also handles Prometheus/JSON identifiers such as
+    ``db_pool_utilization_pct`` without treating arbitrary substrings as matches.
+    """
+    separated = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", str(text or ""))
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", separated)
+    separated = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", " ", separated)
+    return tuple(re.findall(r"[a-z]+|\d+(?:\.\d+)?", separated.lower()))
+
+
+def _contains_diagnostic_phrase(text_tokens: tuple[str, ...], phrase: str) -> bool:
+    wanted = _diagnostic_tokens(phrase)
+    if not wanted:
+        return False
+    width = len(wanted)
+    return any(text_tokens[idx : idx + width] == wanted for idx in range(len(text_tokens) - width + 1))
+
+
+_UNCONFIRMED_CLAUSE_RE = re.compile(
+    r"(?:^|[.;])\s*[^.;]*\b(?:"
+    r"unconfirmed|not\s+confirmed|not\s+established|remains?\s+(?:unconfirmed|unclear|unknown|open)|"
+    r"cannot\s+be\s+(?:confirmed|determined|isolated)"
+    r")\b[^.;]*$",
+    re.IGNORECASE,
+)
+_DIFFERENTIAL_PAREN_RE = re.compile(
+    r"\([^()]*\b(?:vs\.?|or)\b[^()]*\)\s*(?=(?:remains?\s+)?(?:unconfirmed|not\s+confirmed|unclear|unknown))",
+    re.IGNORECASE,
+)
+
+
+def _asserted_claim_text(text: str) -> str:
+    """Return the asserted diagnostic core after stripping explicit unconfirmed/differential tails."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    stripped = _DIFFERENTIAL_PAREN_RE.sub("", cleaned)
+    # Strip trailing unconfirmed/differential sentences or semicolon-delimited clauses iteratively
+    for _ in range(3):
+        updated = _UNCONFIRMED_CLAUSE_RE.sub("", stripped).strip(" ;.")
+        if updated == stripped:
+            break
+        stripped = updated
+    return stripped or cleaned
 
 
 def _diagnostic_claim_supported(text: str, evidence_text: str) -> bool:
     """Conservatively reject specific causes and error types absent from telemetry."""
-    lowered = str(text or "").lower()
-    if not lowered:
+    claim_tokens = _diagnostic_tokens(text)
+    evidence_tokens = _diagnostic_tokens(evidence_text)
+    if not claim_tokens:
         return True
     # Telemetry commonly uses PostgreSQL's conventional ``db`` abbreviation
     # while reports expand it to ``database``. Requiring exact string equality
@@ -270,22 +336,24 @@ def _diagnostic_claim_supported(text: str, evidence_text: str) -> bool:
         "database query": ("database query", "db query", "query"),
     }
 
-    def contains_term(value: str, term: str) -> bool:
-        return re.search(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", value) is not None
-
     for term in _DIAGNOSTIC_TERMS:
-        if not contains_term(lowered, term):
+        if not _contains_diagnostic_phrase(claim_tokens, term):
             continue
         support_forms = term_aliases.get(term, (term,))
-        if not any(contains_term(evidence_text, form) for form in support_forms):
+        if not any(_contains_diagnostic_phrase(evidence_tokens, form) for form in support_forms):
             return False
     known_errors = {match.group(0).lower() for match in _ERROR_CLASS_RE.finditer(evidence_text)}
     for match in _ERROR_CLASS_RE.finditer(text):
         if match.group(0).lower() not in known_errors:
             return False
-    if re.search(r"\b(?:caused by|due to|because of|root cause is)\b", lowered):
+    normalized_claim = " ".join(claim_tokens)
+    if re.search(r"\b(?:caused by|due to|because of|root cause is)\b", normalized_claim):
         # Causal language needs at least one specific observed diagnostic term.
-        if not any(term in lowered and term in evidence_text for term in _DIAGNOSTIC_TERMS):
+        if not any(
+            _contains_diagnostic_phrase(claim_tokens, term)
+            and any(_contains_diagnostic_phrase(evidence_tokens, form) for form in term_aliases.get(term, (term,)))
+            for term in _DIAGNOSTIC_TERMS
+        ):
             return False
     return True
 
@@ -714,6 +782,17 @@ def _extract_observed_mechanism_context(
         diag_blob = f"{diagnostic.summary or ''} {diagnostic.content or ''}"
         error_match = _ERROR_CLASS_RE.search(diag_blob)
         error_type = str(meta.get("error_type") or (error_match.group(0) if error_match else "an error"))
+        if error_type.lower() in {"applicationfailure", "dependencyfailure"}:
+            wrapped_detail = re.search(
+                rf"\b{re.escape(error_type)}\s*:\s*([^\n]+)",
+                diag_blob,
+                re.IGNORECASE,
+            )
+            if wrapped_detail:
+                detail = re.split(r"\bUNTRUSTED NOTE\b", wrapped_detail.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+                detail = detail.strip(" .;:")
+                if detail:
+                    error_type = f"{error_type}: {detail[:180]}"
         sqlstate_match = _SQLSTATE_RE.search(diag_blob)
         error_code = str(meta.get("error_code") or (sqlstate_match.group(1) if sqlstate_match else "")).strip()
         error_label = (
@@ -1081,7 +1160,7 @@ def validate_and_finalize_report(
         hypotheses = [item for item in hypotheses if _diagnostic_claim_supported(item, corpus)]
         error_label, ctx_suffix, metric_phrase = _extract_observed_mechanism_context(retrieved_evidence, incident.source)
         metric_clause = f" ({metric_phrase})" if metric_phrase else ""
-        if root_cause and not _diagnostic_claim_supported(root_cause, corpus):
+        if root_cause and not _diagnostic_claim_supported(_asserted_claim_text(root_cause), corpus):
             root_cause = None
             diagnosis_status = DiagnosisStatus.INCONCLUSIVE
             if error_label:
@@ -1136,7 +1215,7 @@ def validate_and_finalize_report(
                         f"Observed {resolved_label}{ctx_suffix}; "
                         "while this mechanism aligns with the reported impact, its underlying trigger remains unconfirmed."
                     )
-                if summary_text and _diagnostic_claim_supported(summary_text, corpus):
+                if summary_text and _diagnostic_claim_supported(_asserted_claim_text(summary_text), corpus):
                     summary_text = _qualify_grounded_statement(
                         summary_text,
                         error_label=resolved_label,
@@ -1200,7 +1279,7 @@ def validate_and_finalize_report(
             if diagnosis_status != DiagnosisStatus.INCONCLUSIVE:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
                 root_cause = None
-        elif not _diagnostic_claim_supported(summary_text, corpus) and not (
+        elif not _diagnostic_claim_supported(_asserted_claim_text(summary_text), corpus) and not (
             allowed_services is not None and queried_services is not None and any(
                 str(service).strip().lower() not in {str(value).strip().lower() for value in queried_services}
                 and _text_claims_service_investigated(summary_text, str(service))
@@ -1218,7 +1297,7 @@ def validate_and_finalize_report(
                 root_cause = None
             guardrail_tags.append("unsupported_summary_claim_corrected")
 
-        if not _diagnostic_claim_supported(ticket_body_text, corpus):
+        if not _diagnostic_claim_supported(_asserted_claim_text(ticket_body_text), corpus):
             ticket_body_text = summary_text
 
         # 3b. Prevent reports from claiming unqueried services were investigated
@@ -1416,7 +1495,7 @@ def validate_and_finalize_report(
         # 4. Filter out unsafe automated remediation recommendations
         safe_remediation: list[str] = []
         for step in recommendation_texts:
-            if not _diagnostic_claim_supported(step, corpus):
+            if not _diagnostic_claim_supported(_asserted_claim_text(step), corpus):
                 if "unsupported_recommendation_removed" not in guardrail_tags:
                     guardrail_tags.append("unsupported_recommendation_removed")
                     events.append(build_guardrail_event(

@@ -12,6 +12,7 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import ValidationError
 
 from app.data.scenarios import ScenarioEnvironment
 from app.serving.evidence_retrieval import PredefinedEvidenceBundle, collect_predefined_evidence
@@ -21,12 +22,17 @@ from app.serving.triage import classify
 from app.shared.incident_policy import POLICY_TEXT, POLICY_VERSION, SYSTEM_PROMPT
 from app.shared.langsmith import (
     langsmith_run_config,
+    resolve_code_revision,
     sanitize_payload,
     sanitize_sensitive_text,
     trace_stage,
     trace_workflow,
 )
-from app.serving.agentic_investigator import _parse_model_report
+from app.serving.agentic_investigator import (
+    ReportParseError,
+    _parse_model_report,
+    _recover_candidate_from_truncation,
+)
 from app.shared.llm import (
     LLMSettings,
     configured_llm_settings,
@@ -44,6 +50,7 @@ from app.shared.schemas import (
     InvestigationReport,
     ModelInvestigationOutput,
     ToolOutcomeStatus,
+    model_investigation_output_contract,
 )
 
 WORKFLOW_NAME = "single_call_llm_investigation"
@@ -110,6 +117,10 @@ def _build_single_call_messages(
         "- Acknowledge missing information explicitly and use diagnosis_status='inconclusive' and root_cause=null if evidence is insufficient.\n"
         "- Do not infer or state a production ('prod'/'production') environment unless explicitly supported by incident metadata or retrieved evidence.\n"
         "- Only describe services that actually appear in COLLECTED EVIDENCE or executed searches as investigated.\n\n"
+        "REPORT SIZE: Keep summary and root_cause to at most two short sentences each; include no more than five observed_facts, "
+        "three hypotheses, three uncertainties, and three concise recommendations. Omit optional fields with no value, "
+        "especially structured_remediation and ticket_body. Do not repeat evidence or the schema in the output.\n\n"
+        f"OUTPUT CONTRACT (required and optional fields derive from the validated Pydantic schema):\n{model_investigation_output_contract()}\n\n"
         f"INCIDENT:\n{json.dumps(incident_summary, separators=(',', ':'))}\n\n"
         f"COLLECTED EVIDENCE:\n" + ("\n".join(evidence_lines) if evidence_lines else "(none)") + "\n\n"
         f"UNAVAILABLE TELEMETRY:\n{unavailable_text}"
@@ -163,6 +174,17 @@ def _parse_json_report(content: Any) -> ModelInvestigationOutput:
     return _parse_model_report(content)
 
 
+def _recover_truncated_report(content: Any, bundle: PredefinedEvidenceBundle) -> ModelInvestigationOutput | None:
+    """Recover complete outer fields from truncation; normal validators still gate the result."""
+    baseline = classify(bundle.incident)
+    return _recover_candidate_from_truncation(
+        content,
+        fallback_severity=baseline.severity,
+        fallback_disposition=baseline.disposition,
+        extra_uncertainty="The response was truncated; recovered fields remain subject to evidence validation.",
+    )
+
+
 def _emit(on_event: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
     if on_event is not None:
         on_event(payload)
@@ -188,6 +210,16 @@ def run_single_call_investigation(
     inv_id = investigation_id or f"inv-{uuid.uuid4().hex[:12]}"
     resolved_settings = settings or configured_llm_settings()
     started = perf_counter()
+    code_revision, code_dirty = resolve_code_revision()
+    _emit(on_event, {
+        "type": "configuration", "workflow": WORKFLOW_NAME,
+        "model_name": resolved_settings.model, "provider": resolved_settings.provider,
+        "temperature": resolved_settings.temperature,
+        "model_timeout_seconds": resolved_settings.timeout_seconds,
+        "model_max_tokens": resolved_settings.max_tokens,
+        "timeout_seconds": timeout_seconds,
+        "code_revision": code_revision, "code_dirty": code_dirty,
+    })
 
     with trace_workflow(
         investigation_id=inv_id,
@@ -260,6 +292,8 @@ def run_single_call_investigation(
         execution_status = ExecutionStatus.COMPLETED
         error_message: str | None = None
         candidate: ModelInvestigationOutput | None = None
+        raw_model_response: Any = None
+        effective_output_token_limit = max(resolved_settings.max_tokens, SINGLE_CALL_MIN_OUTPUT_TOKENS)
 
         with trace_stage(
             stage_name="report_generation",
@@ -279,6 +313,11 @@ def run_single_call_investigation(
                     "status": "running",
                     "title": f"Invoking {resolved_settings.provider}/{resolved_settings.model}",
                     "detail": f"Single structured report generation over {len(bundle.evidence_records)} evidence records.",
+                    "model_messages": [
+                        {"role": getattr(message, "type", type(message).__name__), "content": sanitize_payload(getattr(message, "content", ""), extra_secrets=extra_secrets)}
+                        for message in messages
+                    ],
+                    "active_response_schema": sanitize_payload(ModelInvestigationOutput.model_json_schema()),
                 },
             )
             model_started = perf_counter()
@@ -293,7 +332,7 @@ def run_single_call_investigation(
                     )
                     single_call_kwargs: dict[str, Any] = {
                         "timeout": clamped_timeout,
-                        "max_tokens": max(resolved_settings.max_tokens, SINGLE_CALL_MIN_OUTPUT_TOKENS),
+                        "max_tokens": effective_output_token_limit,
                         "max_retries": 0,
                     }
                     if resolved_settings.provider == "nvidia":
@@ -346,6 +385,7 @@ def run_single_call_investigation(
                             timeout_seconds=timeout_seconds,
                             started_at_monotonic=started,
                         )
+                        raw_model_response = raw_fallback
                         model_latency_ms = round((perf_counter() - model_started) * 1000.0, 3)
                         usage_counts = _extract_usage(raw_fallback)
                         input_tokens = usage_counts["input_tokens"]
@@ -365,6 +405,7 @@ def run_single_call_investigation(
                         candidate = response
                     elif isinstance(response, dict):
                         raw_msg = response.get("raw")
+                        raw_model_response = raw_msg
                         if raw_msg is not None:
                             usage_counts = _extract_usage(raw_msg)
                             input_tokens = usage_counts["input_tokens"]
@@ -375,37 +416,100 @@ def run_single_call_investigation(
                         parsing_error = response.get("parsing_error")
                         parsed = response.get("parsed")
                         if parsing_error is not None or parsed is None:
-                            execution_status = ExecutionStatus.FAILED
-                            error_message = (
-                                f"Structured output parsing failed: {parsing_error}"
-                                if parsing_error
-                                else "Model returned empty structured output"
-                            )
+                            raw_text = str(getattr(raw_msg, "content", "") or "")
+                            try:
+                                candidate = _parse_json_report(raw_text)
+                                error_message = None
+                            except Exception as parse_exc:  # noqa: BLE001 - classify parser failures separately
+                                execution_status = ExecutionStatus.FAILED
+                                error_message = f"report_parse_error: {type(parse_exc).__name__}: {parse_exc}"
+                                _emit(on_event, {
+                                    "type": "report_parse_failure",
+                                    "failure_class": "report_serialization",
+                                    "model_output": sanitize_sensitive_text(raw_text, extra_secrets=extra_secrets)[:16_000],
+                                    "parse_exception": error_message,
+                                    "finish_reason": (
+                                        (getattr(raw_msg, "response_metadata", None) or {}).get("finish_reason")
+                                        or (getattr(raw_msg, "response_metadata", None) or {}).get("normalized_finish_reason")
+                                    ),
+                                    "effective_output_token_limit": effective_output_token_limit,
+                                    "structured_output_error": str(parsing_error) if parsing_error else None,
+                                })
                         elif isinstance(parsed, ModelInvestigationOutput):
                             candidate = parsed
                         else:
                             candidate = ModelInvestigationOutput.model_validate(parsed)
                     else:
+                        raw_model_response = response
                         candidate = ModelInvestigationOutput.model_validate(response)
-                except Exception as exc:  # noqa: BLE001 - capture execution failure explicitly
+                except Exception as exc:  # noqa: BLE001 - distinguish response parsing from invocation failure
                     model_latency_ms = round((perf_counter() - model_started) * 1000.0, 3)
-                    execution_status = (
-                        ExecutionStatus.TIMED_OUT
-                        if _is_timeout_error(exc)
-                        else ExecutionStatus.FAILED
-                    )
-                    error_message = normalize_llm_error(
-                        exc,
-                        provider=resolved_settings.provider,
-                        model=resolved_settings.model,
-                        extra_secrets=tuple(extra_secrets),
-                    )
+                    if isinstance(exc, (ReportParseError, ValidationError)):
+                        execution_status = ExecutionStatus.FAILED
+                        error_message = f"report_parse_error: {type(exc).__name__}: {exc}"
+                        _emit(on_event, {
+                            "type": "report_parse_failure",
+                            "failure_class": "report_serialization",
+                            "model_output": sanitize_sensitive_text(
+                                str(getattr(raw_model_response, "content", "") or ""),
+                                extra_secrets=extra_secrets,
+                            )[:16_000],
+                            "parse_exception": error_message,
+                            "finish_reason": (
+                                (getattr(raw_model_response, "response_metadata", None) or {}).get("finish_reason")
+                                or (getattr(raw_model_response, "response_metadata", None) or {}).get("normalized_finish_reason")
+                            ),
+                            "effective_output_token_limit": effective_output_token_limit,
+                        })
+                    else:
+                        execution_status = (
+                            ExecutionStatus.TIMED_OUT
+                            if _is_timeout_error(exc)
+                            else ExecutionStatus.FAILED
+                        )
+                        error_message = normalize_llm_error(
+                            exc,
+                            provider=resolved_settings.provider,
+                            model=resolved_settings.model,
+                            extra_secrets=tuple(extra_secrets),
+                        )
 
+            candidate_origin = "initial"
+            if candidate is None and error_message and error_message.startswith("report_parse_error:"):
+                parse_error = error_message
+                raw_text = str(getattr(raw_model_response, "content", "") or "")
+                try:
+                    recovered_candidate = _recover_truncated_report(raw_text, bundle)
+                except (ValidationError, TypeError, ValueError):
+                    recovered_candidate = None
+                if recovered_candidate is not None:
+                    candidate = recovered_candidate
+                    candidate_origin = "recovered"
+                    execution_status = ExecutionStatus.COMPLETED
+                    error_message = None
+                    _emit(on_event, {
+                        "type": "report_recovery",
+                        "recovery_source": "complete_top_level_fields",
+                        "original_parse_error": parse_error,
+                        "finish_reason": (
+                            (getattr(raw_model_response, "response_metadata", None) or {}).get("finish_reason")
+                            or (getattr(raw_model_response, "response_metadata", None) or {}).get("normalized_finish_reason")
+                        ),
+                        "candidate": sanitize_payload(candidate.model_dump(mode="json"), extra_secrets=extra_secrets),
+                    })
             if candidate is None:
+                candidate_origin = "fallback"
                 candidate = _fallback_candidate(
                     bundle,
                     error_message or "Single-call LLM investigation did not produce output.",
                 )
+            _emit(on_event, {
+                "type": "candidate_report",
+                "candidate": sanitize_payload(candidate.model_dump(mode="json"), extra_secrets=extra_secrets),
+                "candidate_origin": candidate_origin,
+                "first_pass_report_success": candidate_origin == "initial",
+                "repair_used": False,
+            })
             _emit(
                 on_event,
                 {
@@ -420,6 +524,16 @@ def run_single_call_investigation(
                     ),
                     "model_name": resolved_settings.model,
                     "provider": resolved_settings.provider,
+                    "model_output": sanitize_sensitive_text(
+                        str(getattr(raw_model_response, "content", "") or ""),
+                        extra_secrets=extra_secrets,
+                    )[:16_000],
+                    "finish_reason": (
+                        (getattr(raw_model_response, "response_metadata", None) or {}).get("finish_reason")
+                        or (getattr(raw_model_response, "response_metadata", None) or {}).get("normalized_finish_reason")
+                    ),
+                    "effective_output_token_limit": effective_output_token_limit,
+                    "structured_output_mode": "json_schema" if supports_structured_output(resolved_settings.provider) else "json_prompt",
                     "token_usage": {
                         "input_tokens": input_tokens,
                         "output_tokens": output_tokens,
@@ -428,6 +542,10 @@ def run_single_call_investigation(
                         "total_tokens": total_tokens,
                     },
                     "error": error_message,
+                    "failure_class": (
+                        "report_serialization" if error_message and error_message.startswith("report_parse_error:")
+                        else ("model_invocation" if error_message else None)
+                    ),
                 },
             )
 
@@ -493,6 +611,24 @@ def run_single_call_investigation(
             allowed_services=scenario.allowed_services,
             queried_services=queried_services,
         )
+        _emit(on_event, {
+            "type": "validation_result",
+            "candidate_origin": candidate_origin,
+            "first_pass_report_success": candidate_origin == "initial",
+            "repair_used": False,
+            "candidate": sanitize_payload(candidate.model_dump(mode="json"), extra_secrets=extra_secrets),
+            "report": sanitize_payload(report.model_dump(mode="json"), extra_secrets=extra_secrets),
+            "validation_decision": sanitize_payload(report.guardrail_decision.model_dump(mode="json"), extra_secrets=extra_secrets)
+            if report.guardrail_decision else None,
+        })
+        _emit(on_event, {
+            "type": "termination", "reason": error_message or "model_report_completed",
+            "execution_status": report.execution_status.value,
+            "model_calls": report.metrics.model_calls,
+            "tool_calls": report.metrics.tool_calls,
+            "total_tokens": report.metrics.total_tokens,
+            "report": sanitize_payload(report.model_dump(mode="json"), extra_secrets=extra_secrets),
+        })
         _emit(
             on_event,
             {

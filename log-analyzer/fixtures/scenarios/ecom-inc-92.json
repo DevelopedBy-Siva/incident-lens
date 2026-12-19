@@ -1,0 +1,62 @@
+{
+  "scenario_id": "ecom-inc-92",
+  "title": "api-gateway alert only gateway failure incident",
+  "description": "Automated alert: api-gateway reported gateway_502_rate_pct=23 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "api-gateway"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-92",
+    "project_id": "ecom-prod",
+    "source": "api-gateway",
+    "environment": "prod",
+    "signature": "ecom-inc-92-alert-only-gateway-failure",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [api-gateway] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "api_gateway_health_signal",
+      "observed_metric": "gateway_502_rate_pct",
+      "observed_value": 23.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [
+    "logs",
+    "traces"
+  ],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-92-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "api-gateway",
+      "metric": "gateway_502_rate_pct",
+      "value": 12.65,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-92-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "api-gateway",
+      "metric": "gateway_502_rate_pct",
+      "value": 23.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": []
+}

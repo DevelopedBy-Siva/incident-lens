@@ -1,0 +1,125 @@
+{
+  "scenario_id": "ecom-inc-74",
+  "title": "accounts-service ambiguous auth secret or clock incident",
+  "description": "Automated alert: accounts-service reported login_401_rate_pct=38 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "accounts-service",
+    "identity-provider"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-74",
+    "project_id": "ecom-prod",
+    "source": "accounts-service",
+    "environment": "prod",
+    "signature": "ecom-inc-74-ambiguous-auth-secret-or-clock",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [accounts-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "accounts_service_health_signal",
+      "observed_metric": "login_401_rate_pct",
+      "observed_value": 38.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-74-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "accounts-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before ambiguous auth secret or clock signal.",
+      "attributes": {
+        "request_id": "req-74-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-74-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "accounts-service",
+      "level": "WARN",
+      "message": "CompetingSignals: LoginRejected status=401 cause_detail=redacted secret_rotation=recent clock_sync=unknown",
+      "attributes": {
+        "request_id": "req-74-incident",
+        "family": "ambiguous_auth_secret_or_clock"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-74-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "identity-provider",
+      "level": "WARN",
+      "message": "identity-provider diagnostic: Correlated dependency signal for ambiguous auth secret or clock.",
+      "attributes": {
+        "request_id": "req-74-incident",
+        "correlation_id": "corr-74"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-74-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "accounts-service",
+      "metric": "login_401_rate_pct",
+      "value": 20.900000000000002,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-74-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "accounts-service",
+      "metric": "login_401_rate_pct",
+      "value": 38.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-74-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "identity-provider",
+      "metric": "dependency_health_conflict_count",
+      "value": 2.0,
+      "unit": "count",
+      "dimensions": {
+        "correlation_id": "corr-74"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-74-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "accounts-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "000000000000000000000000000000000000004a"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-74-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "accounts-service",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "client secret rotation metadata only",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000432"
+    }
+  ],
+  "traces": []
+}

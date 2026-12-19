@@ -2,6 +2,8 @@ name: ShopEasy live demo CI
 
 on:
   push:
+  branches:
+    - main
     paths:
       - "log-server/**"
       - "demo-controller/**"

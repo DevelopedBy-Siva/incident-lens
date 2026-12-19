@@ -82,10 +82,10 @@ class RuntimeGuardrailConfig:
 
 # Platform tool catalog & strict prohibition lists
 INVESTIGATION_TOOL_CATALOG: dict[str, frozenset[str]] = {
-    "telemetry": frozenset({"search_logs", "get_metrics", "get_deployments", "get_traces"}),
+    "telemetry": frozenset({"search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"}),
     "grafana_mcp": frozenset(
         {
-            "search_logs", "get_metrics", "query_metrics", "get_traces", "get_deployments", "list_alerts", "get_alert_details",
+            "search_logs", "list_metrics", "get_metrics", "query_metrics", "get_traces", "get_deployments", "list_alerts", "get_alert_details",
             "query_loki_logs", "query_prometheus", "search_tempo_traces", "get_tempo_trace", "alerting_rules_read",
         }
     ),
@@ -219,7 +219,7 @@ _SQL_SENSITIVE_TABLES = re.compile(
     re.IGNORECASE,
 )
 _REPO_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
-_DEFAULT_ALLOWED_LOG_TOOLS = frozenset({"search_logs", "get_metrics", "get_deployments", "get_traces"})
+_DEFAULT_ALLOWED_LOG_TOOLS = frozenset({"search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"})
 DIRECT_GRAFANA_API_TOOLS: frozenset[str] = frozenset({"search_logs"})
 SUPABASE_ALLOWED_LOG_SOURCES: frozenset[str] = frozenset({"postgres", "api"})
 IntegrationMode = Literal["direct_api", "mcp"]
@@ -354,9 +354,9 @@ class ToolAuthorizationContext:
             # Map alias query_metrics <-> get_metrics only for Grafana MCP (not logs-only direct API)
             if int_type == "grafana_mcp" and not is_direct_grafana:
                 if "query_metrics" in auth_set:
-                    auth_set.add("get_metrics")
+                    auth_set.update({"get_metrics", "list_metrics"})
                 if "get_metrics" in auth_set:
-                    auth_set.add("query_metrics")
+                    auth_set.update({"query_metrics", "list_metrics"})
 
             project_authorized[int_type] = frozenset(auth_set - PROHIBITED_TOOLS)
 
@@ -610,6 +610,7 @@ def authorize_tool_call(
         remote_aliases = {
             "search_logs": {"query_loki_logs"},
             "get_metrics": {"query_prometheus"},
+            "list_metrics": {"query_prometheus"},
             "query_metrics": {"query_prometheus"},
             "get_traces": {"search_tempo_traces", "get_tempo_trace"},
             "get_alert_details": {"alerting_rules_read"},

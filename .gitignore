@@ -181,3 +181,7 @@ cython_debug/
 .pypirc
 
 .DS_Store
+
+# Generated and historical evaluation outputs stay local; fixtures remain tracked.
+/log-analyzer/evals/results/
+/log-analyzer/evals/archive/

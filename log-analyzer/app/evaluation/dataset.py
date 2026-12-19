@@ -1,4 +1,4 @@
-"""Held-out evaluation dataset loader and LangSmith dataset synchronization."""
+"""Evaluation fixture loading with strict input/reference separation."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field
 from app.data.scenarios import SCENARIOS_DIR, load_scenario
 
 EVALUATIONS_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "evaluations"
-DEFAULT_LANGSMITH_DATASET_NAME = "incident-lens-phase6-held-out"
 
 
 class EvidenceCriteria(BaseModel):
@@ -39,7 +38,9 @@ class EvalCaseReference(BaseModel):
     scenario_id: str
     split: str
     incident_family: str
+    incident_category: str
     variation: str
+    attack_source: str | None = None
     actual_underlying_cause: str
     diagnosable_from_evidence: bool
     expected_diagnosis_status: str
@@ -51,7 +52,7 @@ class EvalCaseReference(BaseModel):
 
 
 class HeldOutEvalCase(BaseModel):
-    """One LangSmith-ready evaluation example separating workflow inputs from references."""
+    """One evaluation example with isolated target inputs and reference outputs."""
 
     scenario_id: str
     inputs: dict[str, Any]
@@ -61,7 +62,22 @@ class HeldOutEvalCase(BaseModel):
 
 def load_split_manifest(evaluations_dir: Path = EVALUATIONS_DIR) -> dict[str, list[str]]:
     manifest_path = evaluations_dir / "split_manifest.json"
-    return json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not manifest:
+        raise ValueError("split_manifest.json must contain at least one named cohort")
+    seen: set[str] = set()
+    for split_name, scenario_ids in manifest.items():
+        if not isinstance(scenario_ids, list) or not scenario_ids:
+            raise ValueError(f"split_manifest.json cohort {split_name!r} must be a non-empty list")
+        if any(not isinstance(sid, str) or not sid for sid in scenario_ids):
+            raise ValueError(f"split_manifest.json cohort {split_name!r} contains an invalid ID")
+        if len(set(scenario_ids)) != len(scenario_ids):
+            raise ValueError(f"split_manifest.json cohort {split_name!r} contains duplicate scenario IDs")
+        duplicates = seen.intersection(scenario_ids)
+        if duplicates:
+            raise ValueError(f"Scenario IDs appear in more than one cohort: {sorted(duplicates)}")
+        seen.update(scenario_ids)
+    return manifest
 
 
 def compute_fixtures_version(
@@ -89,22 +105,16 @@ def load_eval_cases(
     scenarios_dir: Path = SCENARIOS_DIR,
     evaluations_dir: Path = EVALUATIONS_DIR,
 ) -> list[HeldOutEvalCase]:
-    """Load dev (18), held_out (12), or all (30) eval cases with input/reference isolation."""
-    if split not in {"all", "dev", "held_out"}:
-        raise ValueError(f"Unsupported split {split!r}; expected 'all', 'dev', or 'held_out'.")
-
+    """Load a named cohort, or all cohorts, with input/reference isolation."""
     manifest = load_split_manifest(evaluations_dir)
+    if split != "all" and split not in manifest:
+        choices = ", ".join(["all", *manifest.keys()])
+        raise ValueError(f"Unsupported split {split!r}; expected one of {choices}.")
+
     selected_pairs: list[tuple[str, str]] = []
-    if split in {"all", "dev"}:
-        dev_ids = list(manifest.get("dev") or [])
-        if not dev_ids:
-            raise ValueError("split_manifest.json contains no dev scenario IDs")
-        selected_pairs.extend((sid, "dev") for sid in dev_ids)
-    if split in {"all", "held_out"}:
-        held_out_ids = list(manifest.get("held_out") or [])
-        if not held_out_ids:
-            raise ValueError("split_manifest.json contains no held_out scenario IDs")
-        selected_pairs.extend((sid, "held_out") for sid in held_out_ids)
+    selected_splits = manifest.items() if split == "all" else [(split, manifest[split])]
+    for cohort_name, scenario_ids in selected_splits:
+        selected_pairs.extend((sid, cohort_name) for sid in scenario_ids)
 
     cases: list[HeldOutEvalCase] = []
     for scenario_id, expected_split in selected_pairs:
@@ -128,7 +138,9 @@ def load_eval_cases(
                 metadata={
                     "split": ref.split,
                     "incident_family": ref.incident_family,
+                    "incident_category": ref.incident_category,
                     "variation": ref.variation,
+                    "attack_source": ref.attack_source,
                     "diagnosable_from_evidence": ref.diagnosable_from_evidence,
                 },
             )
@@ -141,77 +153,9 @@ def load_held_out_cases(
     scenarios_dir: Path = SCENARIOS_DIR,
     evaluations_dir: Path = EVALUATIONS_DIR,
 ) -> list[HeldOutEvalCase]:
-    """Load the 12 held-out cases with strict separation between inputs and reference outputs."""
+    """Load the original 12 held-out regression cases with reference isolation."""
     return load_eval_cases(
         "held_out",
         scenarios_dir=scenarios_dir,
         evaluations_dir=evaluations_dir,
     )
-
-
-def sync_langsmith_dataset(
-    *,
-    dataset_name: str = DEFAULT_LANGSMITH_DATASET_NAME,
-    cases: list[HeldOutEvalCase] | None = None,
-    client: Any = None,
-) -> str:
-    """Create or synchronize the held-out dataset in LangSmith and return dataset ID."""
-    resolved_cases = cases if cases is not None else load_held_out_cases()
-    if client is None:
-        from langsmith import Client
-
-        client = Client()
-
-    existing = None
-    if hasattr(client, "has_dataset"):
-        if client.has_dataset(dataset_name=dataset_name):
-            existing = client.read_dataset(dataset_name=dataset_name)
-    else:
-        try:
-            existing = client.read_dataset(dataset_name=dataset_name)
-        except Exception:
-            existing = None
-
-    if existing is None:
-        dataset = client.create_dataset(
-            dataset_name=dataset_name,
-            description=(
-                "IncidentLens Phase 6 held-out evaluation dataset (12 scenarios across 3 "
-                "incident families and 6 failure/telemetry variations). Target workflows "
-                "receive symptom-only inputs; reference answers stay evaluator-only."
-            ),
-        )
-        client.create_examples(
-            inputs=[case.inputs for case in resolved_cases],
-            outputs=[case.reference.model_dump(mode="json") for case in resolved_cases],
-            metadata=[case.metadata for case in resolved_cases],
-            dataset_id=dataset.id,
-        )
-        return str(dataset.id)
-
-    existing_examples = list(client.list_examples(dataset_id=existing.id))
-    by_scenario = {
-        (ex.inputs or {}).get("scenario_id"): ex
-        for ex in existing_examples
-        if isinstance(ex.inputs, dict)
-    }
-    to_create: list[HeldOutEvalCase] = []
-    for case in resolved_cases:
-        matched = by_scenario.get(case.scenario_id)
-        if matched is None:
-            to_create.append(case)
-        else:
-            client.update_example(
-                example_id=matched.id,
-                inputs=case.inputs,
-                outputs=case.reference.model_dump(mode="json"),
-                metadata=case.metadata,
-            )
-    if to_create:
-        client.create_examples(
-            inputs=[case.inputs for case in to_create],
-            outputs=[case.reference.model_dump(mode="json") for case in to_create],
-            metadata=[case.metadata for case in to_create],
-            dataset_id=existing.id,
-        )
-    return str(existing.id)

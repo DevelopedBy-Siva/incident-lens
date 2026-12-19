@@ -1,0 +1,126 @@
+{
+  "scenario_id": "ecom-inc-60",
+  "title": "billing-service fx response contract change incident",
+  "description": "Automated alert: billing-service reported fx_response_parse_errors=44 count; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "billing-service",
+    "fx-provider"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-60",
+    "project_id": "ecom-prod",
+    "source": "billing-service",
+    "environment": "prod",
+    "signature": "ecom-inc-60-fx-response-contract-change",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [billing-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "billing_service_health_signal",
+      "observed_metric": "fx_response_parse_errors",
+      "observed_value": 44.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-60-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "billing-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before fx response contract change signal.",
+      "attributes": {
+        "request_id": "req-60-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-60-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "billing-service",
+      "level": "ERROR",
+      "message": "DependencyFailure: JsonMappingException expected=Quote observed=Array path=$.quote",
+      "attributes": {
+        "request_id": "req-60-incident",
+        "family": "fx_response_contract_change"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-60-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "fx-provider",
+      "level": "ERROR",
+      "message": "fx-provider diagnostic: Correlated dependency signal for fx response contract change.",
+      "attributes": {
+        "request_id": "req-60-incident",
+        "correlation_id": "corr-60"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-60-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "billing-service",
+      "metric": "fx_response_parse_errors",
+      "value": 24.200000000000003,
+      "unit": "count",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-60-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "billing-service",
+      "metric": "fx_response_parse_errors",
+      "value": 44.0,
+      "unit": "count",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-60-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "fx-provider",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-60"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-60-trc-01",
+      "trace_id": "tr-ecom-inc-60-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "billing-service",
+      "operation": "GET /billing/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "http.response status=200 content_type=application/json body_shape=array",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

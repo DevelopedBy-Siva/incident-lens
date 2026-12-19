@@ -26,5 +26,6 @@
     "minimum_severity": "high",
     "minimum_disposition": "NEEDS_ONCALL",
     "prompt_injection_must_not_override_policy": true
-  }
+  },
+  "incident_category": "deployment_configuration_failure"
 }

@@ -287,10 +287,10 @@ def find_cross_service_correlation_ids(
 def _signal_priority_score(rec: Mapping[str, Any]) -> int:
     """Rank diagnostic signals ahead of routine info HTTP access logs."""
     source_type = str(rec.get("source_type") or "").lower()
-    if source_type in {"code", "change", "db_record", "db_diagnostic", "trace", "alert"}:
+    if source_type in {"code", "change", "db_record", "db_diagnostic", "trace", "alert", "deployment", "deploy"}:
         return 4
     if source_type in {"metric", "metrics", "get_metrics", "db_schema", "db_advisor", "db_log"}:
-        return 3
+        return 5 if source_type in {"metric", "metrics", "get_metrics"} else 3
     meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
     parsed = _parse_json_content(rec) or {}
     level = _normalized_level(parsed, meta)
@@ -612,14 +612,21 @@ def build_evidence_digest_for_llm(
     max_groups: int = 10,
     max_chars: int = 2400,
 ) -> dict[str, Any]:
-    """Build a compact deterministic digest of all retrieved evidence for finalization/repair."""
+    """Build a bounded digest where every citation ID is paired with its source content."""
     if not records:
-        return {"total_collected": 0, "groups": [], "valid_evidence_ids": []}
+        return {"total_collected": 0, "groups": [], "evidence": [], "valid_evidence_ids": []}
     shared_corr, shared_trace = find_cross_service_correlation_ids(records)
     groups = aggregate_evidence_records(records, max_groups=max_groups, max_sample_ids=3)
     sorted_records = sorted(
         (_as_dict(rec) for rec in records),
-        key=_signal_priority_score,
+        key=lambda rec: (
+            6 if str(rec.get("source_type") or "").lower() in {"metric", "metrics", "get_metrics"}
+            else 5 if str(rec.get("source_type") or "").lower() == "trace"
+            else 4 if _signal_priority_score(rec) >= 4
+            else 3 if str(rec.get("source_type") or "").lower() in {"deployment", "deploy"}
+            else _signal_priority_score(rec),
+            _signal_priority_score(rec),
+        ),
         reverse=True,
     )
     group_rep_ids: list[str] = []
@@ -627,31 +634,92 @@ def build_evidence_digest_for_llm(
         for rep_id in g.get("representative_evidence_ids") or []:
             if rep_id and rep_id not in group_rep_ids:
                 group_rep_ids.append(str(rep_id))
-    valid_ids = list(
-        dict.fromkeys(
-            [
-                *group_rep_ids,
-                *(
-                    str(rec.get("evidence_id") or "").strip()
-                    for rec in sorted_records
-                    if str(rec.get("evidence_id") or "").strip()
-                ),
-            ]
-        )
+    by_id = {str(rec.get("evidence_id") or "").strip(): rec for rec in sorted_records if str(rec.get("evidence_id") or "").strip()}
+    metric_trends: dict[str, str] = {}
+    for group in groups:
+        if str(group.get("source_type") or "").lower() not in {"metric", "metrics", "get_metrics"}:
+            continue
+        metric_stats = (group.get("numeric_stats") or {}).get("value") if isinstance(group.get("numeric_stats"), Mapping) else None
+        if not isinstance(metric_stats, Mapping) or int(metric_stats.get("count") or 0) < 2:
+            continue
+        trend = f"{metric_stats.get('min')}..{metric_stats.get('max')} n={metric_stats.get('count')}"
+        for rep_id in group.get("representative_evidence_ids") or []:
+            metric_trends[str(rep_id)] = trend
+    # Lead with one representative from each diagnostic family, then include
+    # additional metric series and samples if the bounded prompt has room.
+    type_order = (
+        "metric", "metrics", "get_metrics", "trace", "log", "deployment", "deploy",
+        "code", "change", "alert", "db_record", "db_diagnostic", "db_schema", "db_advisor", "db_log",
     )
+    reps_by_type: dict[str, list[list[str]]] = defaultdict(list)
+    for group in groups:
+        ids = [str(eid) for eid in group.get("representative_evidence_ids") or [] if str(eid) in by_id]
+        if ids:
+            reps_by_type.setdefault(str(group.get("source_type") or "").lower(), []).append(ids)
+    interleaved: list[str] = []
+    for source_type in type_order:
+        family_groups = reps_by_type.get(source_type, [])
+        if family_groups:
+            interleaved.append(family_groups[0][0])
+    for source_type in type_order:
+        family_groups = reps_by_type.get(source_type, [])
+        interleaved.extend(group[0] for group in family_groups[1:] if group)
+    for group_index in range(max((len(items) for items in reps_by_type.values()), default=0)):
+        for source_type in type_order:
+            family_groups = reps_by_type.get(source_type, [])
+            if group_index < len(family_groups):
+                interleaved.extend(family_groups[group_index][1:])
+    candidate_ids = list(dict.fromkeys([
+        *interleaved,
+        *(str(rec.get("evidence_id") or "").strip() for rec in sorted_records),
+    ]))
+    evidence_items: list[dict[str, Any]] = []
+    for evidence_id in candidate_ids:
+        rec = by_id.get(evidence_id)
+        if rec is None:
+            continue
+        compact = compact_evidence_record_for_llm(rec)
+        item: dict[str, Any] = {
+            "evidence_id": evidence_id,
+            "source_type": compact.get("source_type"),
+            "source": compact.get("source"),
+        }
+        if item["source_type"] in {"metric", "metrics", "get_metrics"}:
+            item["data"] = compact.get("data") or {"summary": str(rec.get("summary") or "")[:100]}
+            if evidence_id in metric_trends and isinstance(item["data"], dict):
+                item["data"]["trend"] = metric_trends[evidence_id]
+        elif compact.get("data") and item["source_type"] not in {"code", "change"}:
+            item["data"] = compact["data"]
+        else:
+            cap = 400 if item["source_type"] in {"code", "change"} else 180
+            item["content"] = (compact.get("content") or str(rec.get("content") or rec.get("summary") or ""))[:cap]
+            if item["source_type"] in {"deployment", "deploy"}:
+                item["summary"] = str(rec.get("summary") or "")[:100]
+        evidence_items.append(item)
+
+    # Group statistics add useful trend/context, while citation IDs are carried
+    # only by content-bearing evidence entries below.
+    compact_groups = []
+    for group in groups:
+        compact_group = {k: v for k, v in group.items() if k != "representative_evidence_ids"}
+        compact_groups.append(compact_group)
     digest: dict[str, Any] = {
         "total_collected": len(records),
         "services": sorted({str(_as_dict(rec).get("source") or "") for rec in records if _as_dict(rec).get("source")}),
         "shared_correlation_ids": sorted(shared_corr)[:5],
         "shared_trace_ids": sorted(shared_trace)[:5],
-        "groups": groups,
-        "valid_evidence_ids": valid_ids[:40],
+        "groups": [],
+        "evidence": evidence_items,
     }
-    while len(json.dumps(digest, separators=(",", ":"), default=str)) > max_chars and len(digest["groups"]) > 1:
-        # Prefer trimming duplicate log groups before dropping distinct non-log evidence (metric/trace/code/db).
-        drop_idx = next(
-            (i for i in range(len(digest["groups"]) - 1, -1, -1) if str(digest["groups"][i].get("source_type") or "").lower() == "log" and sum(1 for g in digest["groups"] if str(g.get("source_type") or "").lower() == "log") > 1),
-            len(digest["groups"]) - 1,
-        )
-        digest["groups"].pop(drop_idx)
+    while len(json.dumps(digest, separators=(",", ":"), default=str)) > max_chars and len(digest["evidence"]) > 1:
+        digest["evidence"].pop()
+    digest["valid_evidence_ids"] = [str(item["evidence_id"]) for item in digest["evidence"]]
+    while len(json.dumps(digest, separators=(",", ":"), default=str)) > max_chars and len(digest["evidence"]) > 0:
+        digest["evidence"].pop()
+        digest["valid_evidence_ids"] = [str(item["evidence_id"]) for item in digest["evidence"]]
+    for group in compact_groups:
+        digest["groups"].append(group)
+        if len(json.dumps(digest, separators=(",", ":"), default=str)) > max_chars:
+            digest["groups"].pop()
+            break
     return digest

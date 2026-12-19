@@ -21,7 +21,7 @@ from app.api import (
     routes_integrations,
     routes_investigation,
     routes_monitors,
-    routes_phase7,
+    routes_investigations,
 )
 from app.control.maintenance import cleanup_all_data
 from app.serving.scenario_runner import (
@@ -164,11 +164,11 @@ app.include_router(routes_incidents.router, prefix="/api", tags=["incidents"])
 app.include_router(routes_investigation.router, prefix="/api", tags=["investigation"])
 app.include_router(routes_integrations.router, prefix="/api", tags=["integrations"])
 app.include_router(routes_monitors.router, prefix="/api", tags=["monitors-and-rules"])
-app.include_router(routes_phase7.router, tags=["scenarios-investigations-evaluations"])
+app.include_router(routes_investigations.router, tags=["scenarios-investigations"])
 app.include_router(
-    routes_phase7.router,
+    routes_investigations.router,
     prefix="/api",
-    tags=["scenarios-investigations-evaluations"],
+    tags=["scenarios-investigations"],
     include_in_schema=False,
 )
 

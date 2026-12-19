@@ -1,0 +1,103 @@
+{
+  "scenario_id": "ecom-inc-44",
+  "title": "auth-service auth refresh rotation race incident",
+  "description": "Automated alert: auth-service reported refresh_token_rejection_pct=19.0 percent; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "auth-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-44",
+    "project_id": "ecom-prod",
+    "source": "auth-service",
+    "environment": "prod",
+    "signature": "ecom-inc-44-auth-refresh-rotation-race",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [auth-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "auth_service_health_signal",
+      "observed_metric": "refresh_token_rejection_pct",
+      "observed_value": 19.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-44-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "auth-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before auth refresh rotation race signal.",
+      "attributes": {
+        "request_id": "req-44-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-44-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "auth-service",
+      "level": "ERROR",
+      "message": "ApplicationFailure: RefreshTokenReuse session=s-282 old_token_hash=redacted concurrent_requests=2",
+      "attributes": {
+        "request_id": "req-44-incident",
+        "family": "auth_refresh_rotation_race"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-44-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "auth-service",
+      "metric": "refresh_token_rejection_pct",
+      "value": 10.450000000000001,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-44-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "auth-service",
+      "metric": "refresh_token_rejection_pct",
+      "value": 19.0,
+      "unit": "percent",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-44-trc-01",
+      "trace_id": "tr-ecom-inc-44-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "auth-service",
+      "operation": "GET /auth/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "refresh.rotate status=conflict",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

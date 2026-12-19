@@ -619,6 +619,45 @@ class _LiveInvestigationEventAdapter:
                 "estimated_input_tokens",
                 "requested_tool_call_ids",
                 "tool_call_ids",
+                "model_messages",
+                "active_tool_schemas",
+                "active_response_schema",
+                "finalization_context",
+                "model_output",
+                "finish_reason",
+                "effective_output_token_limit",
+                "structured_output_mode",
+                "structured_parsing_error",
+                "parse_exception",
+                "repair_input",
+                "repair_output",
+                "recovered_top_level_fields",
+                "candidate_origin",
+                "first_pass_report_success",
+                "repair_used",
+                "candidate",
+                "report",
+                "validation_decision",
+                "reason",
+                "execution_status",
+                "model_calls",
+                "tool_calls",
+                "total_tokens",
+                "activated_capabilities",
+                "failed_tool_retries",
+                "workflow",
+                "model_name",
+                "provider",
+                "temperature",
+                "model_timeout_seconds",
+                "model_max_tokens",
+                "investigation_max_total_tokens",
+                "max_model_calls",
+                "max_tool_calls",
+                "timeout_seconds",
+                "tool_timeout_seconds",
+                "code_revision",
+                "code_dirty",
             ):
                 if extra.get(key) is not None:
                     step_entry[key] = sanitize_payload(extra[key], extra_secrets=self._extra_secrets)
@@ -761,6 +800,36 @@ class _LiveInvestigationEventAdapter:
                     title=str(event.get("title") or "Execution error"),
                     detail=err_msg or "",
                     now=now,
+                )
+            elif ev_type in {"candidate_report", "validation_result", "termination", "report_parse_failure", "report_repair"}:
+                title = {
+                    "candidate_report": "Pre-validation candidate report",
+                    "validation_result": "Report validation result",
+                    "termination": "Investigation termination",
+                    "report_parse_failure": "Report parsing failed",
+                    "report_repair": "Report repair",
+                }[ev_type]
+                detail = (
+                    str(event.get("reason") or "")
+                    if ev_type == "termination"
+                    else ("Candidate and validation decision captured" if ev_type == "validation_result" else "Candidate captured before validation")
+                )
+                self._append_step(
+                    stage=ev_type,
+                    status="completed",
+                    title=title,
+                    detail=detail,
+                    now=now,
+                    extra=event,
+                )
+            elif ev_type == "configuration":
+                self._append_step(
+                    stage="configuration",
+                    status="completed",
+                    title="Effective investigation configuration",
+                    detail=f"{event.get('provider')}/{event.get('model_name')} at revision {event.get('code_revision')}",
+                    now=now,
+                    extra=event,
                 )
 
             self.row.steps_json = list(self.steps_log)

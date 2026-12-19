@@ -528,7 +528,7 @@ def invoke_with_backoff(
             raise
 
 
-# Backward-compatible alias used by Phase 1 tests/callers.
+# Keep the established helper name available to callers.
 invoke_with_tpm_backoff = invoke_with_backoff
 
 

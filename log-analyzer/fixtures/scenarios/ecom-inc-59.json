@@ -1,0 +1,126 @@
+{
+  "scenario_id": "ecom-inc-59",
+  "title": "notification-service email provider tls expiry incident",
+  "description": "Automated alert: notification-service reported mail_tls_handshake_errors=91 count; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "mail-provider",
+    "notification-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-59",
+    "project_id": "ecom-prod",
+    "source": "notification-service",
+    "environment": "prod",
+    "signature": "ecom-inc-59-email-provider-tls-expiry",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [notification-service] ERROR incident signal."
+    ],
+    "metadata": {
+      "alert_name": "notification_service_health_signal",
+      "observed_metric": "mail_tls_handshake_errors",
+      "observed_value": 91.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-59-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "notification-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before email provider tls expiry signal.",
+      "attributes": {
+        "request_id": "req-59-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-59-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "notification-service",
+      "level": "ERROR",
+      "message": "DependencyFailure: TLSHandshakeException certificate_expired not_after=2026-12-10T11:55Z peer=mail-provider",
+      "attributes": {
+        "request_id": "req-59-incident",
+        "family": "email_provider_tls_expiry"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-59-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "mail-provider",
+      "level": "ERROR",
+      "message": "mail-provider diagnostic: TLSHandshakeException certificate_expired not_after=2026-12-10T11:55Z peer=mail-provider",
+      "attributes": {
+        "request_id": "req-59-incident",
+        "correlation_id": "corr-59"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-59-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "notification-service",
+      "metric": "mail_tls_handshake_errors",
+      "value": 50.050000000000004,
+      "unit": "count",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-59-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "notification-service",
+      "metric": "mail_tls_handshake_errors",
+      "value": 91.0,
+      "unit": "count",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-59-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "mail-provider",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-59"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-59-trc-01",
+      "trace_id": "tr-ecom-inc-59-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "notification-service",
+      "operation": "GET /notification/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "tls.handshake peer=mail-provider error=certificate_expired",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Re-export shared pricing utilities for Phase 6 evaluation."""
+"""Re-export shared model pricing utilities for evaluation reports."""
 
 from app.shared.pricing import (
     DEFAULT_MODEL_PRICING_USD_PER_1M,

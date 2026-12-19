@@ -116,8 +116,8 @@ def test_dynamic_tool_exposure_reduces_initial_schema_context_and_supports_activ
         mcp_runtime=pool,
         mcp_integrations=integrations,
     )
-    # 11 tools total (4 grafana + 7 supabase)
-    assert len(all_tools) == 11
+    # 12 tools total (5 grafana capabilities + 7 supabase)
+    assert len(all_tools) == 12
     full_schema_tokens = _estimate_tool_schemas_tokens(all_tools)
 
     catalog_text = _build_compact_capability_catalog(all_tools, scenario)
@@ -180,7 +180,7 @@ def test_dynamic_tool_exposure_reduces_initial_schema_context_and_supports_activ
     turn1_names = [t.name for t in turn1_bound]
     turn2_names = [t.name for t in turn2_bound]
 
-    # Turn 1 exposes only relevant initial observability tools + activate_capabilities (not all 11!)
+    # Turn 1 exposes authorized observability tools + activate_capabilities, while DB remains on demand.
     assert "search_logs" in turn1_names
     assert "get_metrics" in turn1_names
     assert ACTIVATE_CAPABILITIES_TOOL_NAME in turn1_names

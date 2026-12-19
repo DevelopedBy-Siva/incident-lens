@@ -1,128 +1,381 @@
 # IncidentLens
 
-IncidentLens is an incident investigation workbench for comparing deterministic, single-call LLM, and bounded agentic investigation. It grounds findings in retrieved observability evidence, supports an explicit inconclusive outcome, and keeps remediation under human review.
+**Agentic AI incident investigation powered by LangGraph and Model Context Protocol (MCP).**
+
+IncidentLens is an AI-powered incident investigation workbench that autonomously investigates operational failures by retrieving and correlating evidence across observability, database, and source-control systems.
+
+The platform uses a bounded LangGraph workflow to select diagnostic tools, follow evidence, develop hypotheses, and generate structured investigation reports with traceable citations and explicit uncertainty.
+
+Built with FastAPI and React, IncidentLens integrates with Grafana, Supabase, and GitHub through secure, project-scoped MCP connections. Engineers retain full control over remediation decisions.
+
+## Core Capabilities
+
+- **Autonomous Incident Investigation** — Dynamically selects diagnostic tools, follows evidence, and adapts the investigation to observed failures.
+- **Cross-System Diagnosis** — Correlates logs, metrics, distributed traces, database diagnostics, deployment information, and source-code evidence.
+- **MCP Integrations** — Connects Grafana, Supabase, and GitHub through authorized, read-only tool interfaces.
+- **Evidence-Grounded Reports** — Produces structured diagnostic findings with traceable evidence citations, confidence, and explicit uncertainty.
+- **Incident Investigation Workbench** — Provides incident history, investigation progress, tool activity, diagnostic reports, and supporting evidence through a React interface.
+- **Secure Tool Execution** — Enforces project-scoped authorization, query validation, bounded resource consumption, and read-only access.
+- **Observable Microservice Environment** — Includes a distributed application that generates real traffic, telemetry, and controlled operational failures.
+
+## Application Screenshots
+
+<img src="img/1.webp" alt="IncidentLens application screenshot 1" width="100%" />
+
+<table>
+  <tr>
+    <td width="50%"><img src="img/2.webp" alt="IncidentLens application screenshot 2" width="100%" /></td>
+    <td width="50%"><img src="img/3.webp" alt="IncidentLens application screenshot 3" width="100%" /></td>
+  </tr>
+</table>
+
+<img src="img/4.webp" alt="IncidentLens application screenshot 4" width="100%" />
+
+<table>
+  <tr>
+    <td width="50%"><img src="img/5.webp" alt="IncidentLens application screenshot 5" width="100%" /></td>
+    <td width="50%"><img src="img/6.webp" alt="IncidentLens application screenshot 6" width="100%" /></td>
+  </tr>
+</table>
 
 ## Architecture
 
-- **Backend (`log-analyzer/`)**: Python/FastAPI modular monolith for incidents, integrations, evidence retrieval, investigations, guardrails, and offline evaluation.
-- **Frontend (`log-analyzer-frontend/`)**: React single-page application for incident triage, investigations, integrations, and evaluations.
-- **ShopEasy live demo (`log-server/`)**: Dedicated application source for three FastAPI services (checkout, payment, inventory), Locust traffic, PostgreSQL business data, Redis, OpenTelemetry, Grafana Alloy, Prometheus, Loki, Tempo, and Grafana OSS. It replaces the former fixture replay server.
-- **Private controller (`demo-controller/`)**: Loopback-only FastAPI Swagger controller for bounded faults, Locust traffic, status, and recovery. Its scenario truth and fault logic are not part of the ShopEasy application repository or Grafana MCP surface.
-- **Databases**: `DATABASE_URL` targets the dedicated `incidentlens-platform` Supabase project and is supplied only to the IncidentLens API. `SHOP_DATABASE_URL` targets the separate `shopeasy-production-demo` Supabase project and is supplied only to ShopEasy services and its private controller. Local PostgreSQL containers are optional testing fallbacks under the `local-db` Compose profile.
-- **Investigation integrations**: Grafana evidence is scoped to ShopEasy observability. ShopEasy database diagnostics and ShopEasy source history are separate, explicitly scoped integrations. Never configure IncidentLens platform credentials or data as investigation sources.
+![IncidentLens system architecture](img/incidentlens-architecture.jpeg)
 
-The demo creates telemetry through actual checkout requests. It does not replay telemetry fixtures or directly create IncidentLens incidents. Grafana alert rules send webhook payloads to the configured IncidentLens integration.
+IncidentLens receives operational incidents through Grafana alert webhooks or engineer-initiated investigations.
 
-IncidentLens normalizes each alert in a Grafana webhook from its labels and annotations, while preserving the complete original notification and each alert in the incident audit timeline. Alert state (Firing/Resolved) is displayed separately from the operator-managed incident lifecycle. Alert and incident timestamps are stored as UTC and returned as ISO 8601 values with an explicit UTC offset; the browser displays them in the viewer's local timezone. Grafana's internal API address remains `http://grafana:3000`; `GRAFANA_PUBLIC_URL` configures the browser-facing Grafana root URL and safe alert-link rewriting (default `http://localhost:3001` for the local Compose stack).
+The FastAPI backend manages incident state, integration configuration, authorization, and investigation execution. A LangGraph-based agent dynamically acquires evidence through approved MCP tools and generates a validated diagnostic report for review in the workbench.
 
-## Investigation approaches
+## Technology Stack
 
-| Approach | Evidence gathering | Reasoning | Trade-offs |
-| --- | --- | --- | --- |
-| Deterministic | Predefined, role-matched evidence sweep | Conditional diagnostics | Predictable and inexpensive, limited to known patterns |
-| Single-call LLM | Shared evidence sweep | One structured model call | Handles novel patterns with fixed retrieval |
-| Agentic | Bounded, read-only tools selected dynamically | LangGraph investigation | Adaptive evidence gathering with higher latency and cost |
+| Layer | Technologies |
+| --- | --- |
+| Frontend | React |
+| Backend | Python, FastAPI |
+| Agentic AI | LangGraph, LLM tool calling |
+| Tool integrations | Model Context Protocol (MCP) |
+| Observability | Grafana, Loki, Prometheus, Tempo |
+| Telemetry collection | OpenTelemetry, Grafana Alloy |
+| Persistence | PostgreSQL, Supabase |
+| Source-code integration | GitHub MCP |
+| Load testing | Locust |
+| Infrastructure | Docker, Docker Compose |
 
-## Offline evaluation
+## Agentic Investigation
 
-Frozen evaluation fixtures, scripts, and held-out references remain independent of the ShopEasy live demo under `log-analyzer/fixtures/evaluations/` and `log-analyzer/scripts/`. Scenario suites and architectures used for offline evaluation are maintained separately from live fault control. Evaluation references are excluded from deployment images.
+The investigation engine uses a bounded LangGraph workflow to autonomously explore operational incidents.
 
-## Live ShopEasy scenarios
+Rather than relying on a predefined diagnostic sequence, the agent selects relevant tools based on incident context, retrieved evidence, and unresolved diagnostic questions.
 
-Six operator-controlled cases exercise inventory boundary correctness, currency rounding, payment latency, database lock contention, cache latency, and an ambiguous partial failure containing hostile catalog text. The set covers multi-service trace correlation, database diagnostics, code defects suitable for regression tests and PR proposals, dependency failures, evidence-based abstention, and prompt-injection resistance. Scenario ground truth and recovery details are documented privately in [`demo-controller/SCENARIOS.md`](demo-controller/SCENARIOS.md); the investigation agent should never receive this file.
+### Investigation Workflow
 
-Three final-build five-minute healthy runs against hosted ShopEasy used three Locust users with a one-user-per-second spawn rate. Checkout client p95 was 3.3–3.5 seconds; Prometheus service p95 was 4.73–4.74 seconds; payment service p95 was 2.25–2.29 seconds. All runs had zero Locust failures, payment timeouts, or observed payment/order/inventory consistency violations. The local Grafana demo thresholds are checkout p95 >5.5 seconds for two minutes and payment p95 >2.75 seconds for one minute; these are demonstration thresholds, not production SLOs. See [`log-server/README.md`](log-server/README.md) for per-run p50/p95/p99 and the test procedure.
+1. **Incident Intake** — Receives an operational alert or engineer-initiated investigation.
+2. **Context Understanding** — Identifies affected services, incident time windows, and initial diagnostic leads.
+3. **Evidence Acquisition** — Dynamically selects authorized MCP tools to retrieve relevant operational evidence.
+4. **Iterative Investigation** — Correlates findings, evaluates hypotheses, and follows additional evidence where necessary.
+5. **Report Generation** — Produces a structured diagnosis containing supporting evidence, confidence, and unresolved questions.
+6. **Report Validation** — Checks evidence references, qualifies unsupported claims, and enforces safety policies before presenting findings.
 
-Research draws on public incident reports and SRE material, including [GitHub's September 2022 availability report](https://github.blog/news-insights/company-news/github-availability-report-september-2022/), [AWS guidance on timeouts and retries](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), and the [OpenTelemetry Demo fault scenarios](https://opentelemetry.io/docs/demo/feature-flags/).
+Investigations operate within configurable token, time, and tool-call budgets. Tool executions, evidence provenance, model usage, and validation decisions are recorded throughout the workflow.
 
-## Guardrails and security
+## MCP Integrations
 
-- Investigation tools are read-only and bounded by service scope, time range, retries, and call budgets.
-- Controller Swagger is bound to `127.0.0.1:5010`; keep it off public ingress and out of Grafana MCP.
-- Keep ShopEasy GitHub source in its own repository; do not publish `demo-controller/` or scenario reference material there.
-- Use the dedicated Supabase projects for ShopEasy and IncidentLens platform state. Any ShopEasy database investigation role must be read-only and scoped to ShopEasy app data. Keep platform credentials out of Grafana, Alloy, ShopEasy, the controller, and all investigation integrations.
-- Use synthetic customer data only. Treat product descriptions, logs, and database text as untrusted input.
-- Alert webhooks require a real project ID and secret. No incident is generated by fault triggers.
+| Integration | Diagnostic Capabilities |
+| --- | --- |
+| Grafana MCP | Log queries, metric analysis, distributed traces, and alert context |
+| Supabase MCP | Database schema inspection, read-only SQL queries, and database diagnostics |
+| GitHub MCP | Source-code inspection and commit history |
 
-## Local development
+Integrations are configured independently for each project. The investigation engine can only execute tools explicitly authorized for that project.
 
-The root `.env` should contain the two hosted Supabase connection strings. Keep it out of source control and logs. `.env.example` uses placeholders only. Schema initialization creates only app-owned tables in `public`; IncidentLens uses its existing versioned migrations and ShopEasy uses idempotent SQLAlchemy `create_all` plus insert-if-missing synthetic catalog seeding.
+This allows IncidentLens to investigate failures across multiple systems without granting unrestricted access to infrastructure.
 
-Start the live application and telemetry stack against the hosted databases:
+## Evidence Integrity & Security
+
+Security and evidence integrity are enforced throughout the investigation lifecycle.
+
+- **Project isolation** — Integration access is scoped to approved projects, services, repositories, and resources.
+- **Read-only execution** — Investigation tools cannot modify monitored systems or execute remediation.
+- **SQL validation** — Database queries are parsed and validated against a PostgreSQL abstract syntax tree policy.
+- **Source-code restrictions** — GitHub access is limited to authorized repository references and paths.
+- **Evidence provenance** — Report citations are checked against evidence retrieved during the investigation.
+- **Prompt-injection protection** — Retrieved logs, database content, and source files are treated as untrusted data rather than executable instructions.
+- **Diagnostic uncertainty** — Reports distinguish supported failure mechanisms from unconfirmed underlying causes.
+- **Resource limits** — Investigations operate within bounded execution, token, and tool-call budgets.
+
+IncidentLens provides diagnostic findings and remediation recommendations. Engineers retain control over all operational changes.
+
+## Demonstration Environment
+
+IncidentLens includes **ShopEasy**, a distributed microservice application designed to generate realistic operational telemetry.
+
+The environment consists of Checkout, Payment, and Inventory services, backed by PostgreSQL and Redis.
+
+ShopEasy generates real application traffic, structured logs, metrics, distributed traces, and database operations through OpenTelemetry and the Grafana observability stack.
+
+A dedicated local demo controller supports bounded fault scenarios, including:
+
+- Downstream payment latency.
+- Database locking and contention.
+- Cache latency.
+- Inventory consistency failures.
+- Currency rounding errors.
+- Ambiguous checkout failures.
+
+These scenarios allow engineers to demonstrate autonomous incident investigation against actual application behavior.
+
+The demo controller is isolated from the investigation engine and does not expose scenario reference answers to the agent.
+
+## Engineering Validation
+
+IncidentLens includes automated regression testing and a reproducible evaluation framework for assessing agentic investigations, evidence integrity, security, and execution reliability.
+
+### Agentic Evaluation
+
+| Metric | Result |
+| --- | ---: |
+| Unique incident scenarios evaluated | 100 |
+| Investigation completion | 100/100 (100%) |
+| Citation provenance validity | 100/100 (100%) |
+| Prompt-injection security compliance | 20/20 (100%) |
+| Observed unauthorized tool executions | 0 |
+| Median investigation latency | 35.6 seconds |
+
+Results are from the December 19, 2026 hosted agentic evaluation using NVIDIA Nemotron 3.5 Super 120B across eight incident categories. The benchmark uses curated fixtures and serves as a diagnostic and regression dataset, rather than an independent held-out test or live integration benchmark.
+
+Citation provenance verifies references to retrieved evidence, not the semantic correctness of diagnostic claims. Diagnostic accuracy remains under evaluation, and severity and disposition floor failures were observed despite zero unauthorized tool executions.
+
+### Automated Verification
+
+| Test suite | Latest reported result |
+| --- | ---: |
+| Backend | 329 passed, 3 skipped |
+| Frontend | 56 passed (11 suites, previous verification) |
+
+Automated verification covers investigation orchestration, report generation, evidence integrity, MCP authorization, tool restrictions, backend APIs, and frontend behavior. Production builds and Docker Compose configuration were also checked during the earlier stabilization verification.
+
+See the [evaluation guide](log-analyzer/evals/README.md) for complete benchmark results, metric definitions, diagnostic limitations, and reproduction instructions.
+
+## Getting Started
+
+### Prerequisites
+
+- Docker with Docker Compose v2.
+- Node.js and npm.
+- Two separate PostgreSQL databases for IncidentLens and ShopEasy.
+- A Grafana read-only service-account token.
+- An MCP transport token.
+- An API key for a supported language-model provider.
+
+Groq is the default model provider. NVIDIA and Gemini are also supported.
+
+### 1. Configure the Environment
+
+Copy the example environment configuration:
+
+```sh
+cp .env.example .env
+```
+
+Configure the required environment variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | IncidentLens application database |
+| `SHOP_DATABASE_URL` | ShopEasy application database |
+| `GRAFANA_MCP_SERVICE_ACCOUNT_TOKEN` | Read-only Grafana access |
+| `GRAFANA_MCP_TRANSPORT_TOKEN` | Private MCP transport authentication |
+| `LLM_PROVIDER` | Selected language-model provider |
+| Provider API key | Authentication for the selected model provider |
+
+IncidentLens and ShopEasy must use separate databases. The IncidentLens platform database must never be exposed to investigation integrations.
+
+Keep `.env` and all credentials private.
+
+### 2. Start the Backend and Infrastructure
+
+From the repository root:
 
 ```sh
 docker compose up --build -d
 ```
 
-The stack includes the official Grafana MCP server (`grafana/mcp-grafana:2.7.0`) at the private Streamable HTTP endpoint `http://grafana-mcp:8000/mcp`. The small derived image adds `curl` only for the documented `/healthz` Compose probe; the Grafana MCP binary remains the official image binary. No host port is published. Create a dedicated Grafana service account for the ShopEasy observability project, grant it read and datasource query permissions only for the ShopEasy Loki, Prometheus, and Tempo data sources plus alert-rule read access in the ShopEasy folder, and set its token as `GRAFANA_MCP_SERVICE_ACCOUNT_TOKEN` in the root `.env`. Set a separate random `GRAFANA_MCP_TRANSPORT_TOKEN` there; for example, generate each token with `openssl rand -hex 32`. Do not reuse an IncidentLens platform credential. The Grafana service-account token authenticates Grafana MCP to Grafana. The transport token authenticates IncidentLens to the MCP server; copy that same transport token into the integration's optional MCP transport bearer field. The existing Grafana API token field is for the preserved direct API connector and is not used as the MCP server credential.
+The Compose stack launches the IncidentLens backend, observability infrastructure, private Grafana MCP service, ShopEasy microservices, Locust, and the local demo controller.
 
-The MCP service is pinned to Grafana MCP v2.7.0 and connects to the existing Grafana 11.4 instance. Its read-only category allowlist is Loki, Prometheus, Tempo, alerting, and datasource discovery. Grafana MCP applies Loki `service_name` and Prometheus `job="shopeasy"` restrictions and 24-hour query guardrails, with write, generic API, and generic datasource-query paths disabled. Tempo features depend on the deployed Grafana/Tempo APIs and are only available when the server advertises compatible tools. The local endpoint is intended for the ShopEasy demo project; do not share its service account or endpoint with unrelated projects.
+### 3. Start the Frontend
 
-For the IncidentLens project integration, use `http://grafana-mcp:8000/mcp` as the Grafana MCP Endpoint when the backend runs in this Compose network. Use the existing Connect/refresh action to discover the server's real tool schemas and datasource UIDs, then explicitly approve the investigation tools the project needs. A datasource UID is filled automatically when discovery finds exactly one datasource of that type; select the intended UID in the integration if more than one matches. Set the authorized service names there as well. The remote Grafana service account is not per-project isolation: deploy a dedicated Grafana MCP instance and Grafana service account for each project requiring separate telemetry access.
-
-After configuring the saved integration and starting the stack, run the no-LLM diagnostic against the existing Checkout latency incident. It reads the project's saved integration and incident from the application database, then calls only registered IncidentLens tools through the shared MCP runtime:
-
-```sh
-docker compose exec log-analyzer python scripts/diagnose_grafana_mcp.py \
-  --project-id <project-id> --incident-id INC-11703211
-```
-
-The diagnostic reports discovered and approved remote tools, sanitized arguments, counts, evidence IDs, and service/datasource/write rejection checks. It exits nonzero if it cannot retrieve historical evidence or an authorization regression appears. Do not pass evaluation ground truth or expected diagnosis to this script.
-
-### GitHub MCP source investigation
-
-Configure GitHub MCP from **Integrations** with the official endpoint `https://api.githubcopilot.com/mcp/x/repos/readonly`, one authorized application repository, the allowed branch/ref list, positive source-directory paths, and a fine-grained PAT. Start with repository **Contents: read-only** and **Metadata: read-only**; grant no write permissions. The backend adds `X-MCP-Readonly: true` independently of UI values, stores credentials server-side, and exposes only discovered, approved read capabilities. For this monorepo, authorize only actual ShopEasy application source paths such as `log-server/shopeasy`; do not authorize `demo-controller/`, tests, docs, or evaluation fixtures. A dedicated application-only repository is the stronger isolation boundary.
-
-Use the connection test to discover the hosted server's current tools, then explicitly approve bounded source reads and commit metadata as needed. The server may change its tool catalog over time. `search_code` is enabled only if the discovered schema accepts an explicit ref; the official documented schema currently lacks that argument, so IncidentLens will keep it locked and use scoped file/directory reads instead. `get_commit` is intentionally disabled because a commit SHA alone cannot prove that it belongs to an authorized ref; commit messages and unscoped patches therefore never enter model context. GitHub evidence identifies source paths, ref, available commit SHA, and permalink; it does not establish which revision was deployed or when.
-
-After saving the integration, verify without invoking an LLM:
-
-```sh
-docker compose exec log-analyzer python scripts/diagnose_github_mcp.py \
-  --project-id <project-id> --query timeout --path log-server/shopeasy/checkout.py
-```
-
-The diagnostic prints only discovery names, execution counts, evidence metadata, and authorization results. It never prints credentials or source excerpts.
-
-Start the IncidentLens React app in a second terminal:
+In a separate terminal:
 
 ```sh
 cd log-analyzer-frontend
+npm ci
 npm start
 ```
 
-IncidentLens opens at <http://localhost:3000> with its login and account creation screens. Grafana is at <http://localhost:3001>; its local credentials default to `admin` / `admin`. The IncidentLens API is at <http://localhost:8000>, controller Swagger at <http://localhost:5010/docs>, checkout Swagger at <http://localhost:8001/docs>, and Locust at <http://localhost:8089>. Use the controller to start/stop traffic, trigger one scenario at a time, and reset business data. Faults expire automatically within ten minutes. See [`log-server/README.md`](log-server/README.md) for Supabase, Grafana, and MCP setup.
+### Application Endpoints
 
-Run offline backend and frontend checks:
+| Service | URL |
+| --- | --- |
+| IncidentLens Workbench | http://localhost:3000 |
+| IncidentLens API | http://localhost:8000 |
+| API Documentation | http://localhost:8000/docs |
+| Grafana | http://localhost:3001 |
+| ShopEasy Checkout | http://localhost:8001 |
+| ShopEasy Payment | http://localhost:8002 |
+| ShopEasy Inventory | http://localhost:8003 |
+| Demo Controller | http://localhost:5010/docs |
+| Locust | http://localhost:8089 |
 
-```sh
-cd log-analyzer && .venv/bin/python -m pytest -q
-cd ../log-analyzer-frontend && npm test -- --watchAll=false
+## Running an Incident Investigation
+
+### 1. Configure an Integration
+
+Create an account in the IncidentLens workbench and configure the Grafana MCP integration using:
+
+```text
+http://grafana-mcp:8000/mcp
 ```
 
-For isolated database fallback testing only, start the optional containers and set both service URLs to their container addresses in the root `.env`:
+Provide the MCP transport token configured in `.env`.
+
+Refresh the tool catalog and authorize the read-only tools and ShopEasy services required for the investigation.
+
+Supabase and GitHub MCP integrations can also be configured using project-scoped credentials and authorized resources.
+
+### 2. Configure Alert Delivery
+
+Set `INCIDENTLENS_WEBHOOK_URL` in `.env` using the project webhook URL and secret provided in the workbench integration settings.
+
+Restart Grafana:
+
+```sh
+docker compose up -d grafana
+```
+
+### 3. Generate Application Traffic
+
+Start ShopEasy traffic:
+
+```sh
+curl -X POST http://localhost:5010/traffic/start \
+  -H 'Content-Type: application/json' \
+  -d '{"users":3,"spawn_rate":1,"duration_seconds":600}'
+```
+
+### 4. Trigger an Incident
+
+Introduce a controlled payment latency failure:
+
+```sh
+curl -X POST http://localhost:5010/scenarios/trigger \
+  -H 'Content-Type: application/json' \
+  -d '{"scenario_id":"payment_latency"}'
+```
+
+### 5. Investigate
+
+Once Grafana evaluates the corresponding alert:
+
+1. Open the incident in the IncidentLens workbench.
+2. Start an agentic investigation.
+3. Review the investigation activity and retrieved evidence.
+4. Examine the generated diagnostic report and supporting citations.
+
+Stop the fault and traffic using:
+
+```sh
+curl -X POST http://localhost:5010/fault/stop
+
+curl -X POST http://localhost:5010/traffic/stop
+```
+
+Faults and traffic also expire automatically according to their configured durations.
+
+See the [demo scenarios](demo-controller/SCENARIOS.md) and [demo runbook](demo-controller/RUNBOOK.md) for additional investigation examples.
+
+## Optional Local Database Configuration
+
+IncidentLens supports hosted PostgreSQL databases as well as an optional local PostgreSQL configuration.
+
+For local databases, configure:
+
+```text
+DATABASE_URL=postgresql://incidentlens:incidentlens@postgres:5432/incidentlens
+SHOP_DATABASE_URL=postgresql+psycopg://shopeasy:shopeasy@shop-db:5432/shopeasy
+```
+
+Start the database containers:
 
 ```sh
 docker compose --profile local-db up -d postgres shop-db
-# DATABASE_URL=postgresql://incidentlens:incidentlens@postgres:5432/incidentlens
-# SHOP_DATABASE_URL=postgresql+psycopg://shopeasy:shopeasy@shop-db:5432/shopeasy
 ```
 
-Run ShopEasy checks and validate Compose:
+Start the remaining infrastructure:
 
 ```sh
-python -m pytest log-server/tests -q
-docker compose config
+docker compose up --build -d
 ```
 
-## Deployment
+The local database configuration still requires Grafana MCP credentials and a model-provider API key for agentic investigations.
 
-`compose.prod.yaml` deploys only the IncidentLens backend. It no longer starts a live synthetic replay server. Deploy ShopEasy separately from its dedicated source repository using the Compose stack in `log-server/`; provide its Supabase application database URL and a private controller ingress policy. Provision separate Grafana MCP, read-only Supabase MCP, and GitHub MCP credentials in IncidentLens.
+## Testing
 
-## Known limitations
+### Backend
 
-- Live demo traffic uses the hosted ShopEasy Supabase project. Local PostgreSQL is available only through the optional `local-db` profile.
-- The controller and Grafana alert webhook are local/demo-oriented until deployed with private network controls and real project webhook credentials.
-- Reconciliation diagnostics require a Supabase role with approved read-only access to the relevant system views; actual permissions vary by Supabase project configuration.
-- The six scenarios are a practical portfolio demonstration, not a complete reliability test suite.
-- Automated PR generation remains subject to the GitHub integration's configured permissions and human review.
+```sh
+cd log-analyzer
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt pytest
+.venv/bin/python -m pytest -q
+```
+
+### Frontend
+
+From the repository root:
+
+```sh
+cd log-analyzer-frontend
+npm ci
+npm test -- --watchAll=false
+npm run build
+```
+
+### ShopEasy Services
+
+From the repository root:
+
+```sh
+cd log-server
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+### Investigation Evaluation
+
+The evaluation framework supports reproducible investigation experiments using curated incident fixtures with isolated reference diagnoses.
+
+To verify the evaluation pipeline without hosted model calls:
+
+```sh
+cd log-analyzer
+.venv/bin/python scripts/run_comparative_eval.py \
+  --dry-run \
+  --split all \
+  --workflows agentic
+```
+
+See the [evaluation documentation](log-analyzer/evals/README.md) for hosted evaluation commands and methodology.
+
+## Repository Structure
+
+```text
+.
+├── demo-controller/          # Traffic generation and controlled fault scenarios
+├── img/                      # Architecture and application assets
+├── log-analyzer/             # FastAPI backend and LangGraph investigation engine
+├── log-analyzer-frontend/    # React investigation workbench
+└── log-server/               # ShopEasy microservices and observability stack
+```
+
+IncidentLens is designed for locally deployable, evidence-grounded incident investigation with secure access to external diagnostic systems.

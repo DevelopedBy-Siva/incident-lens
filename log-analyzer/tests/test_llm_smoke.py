@@ -1,9 +1,8 @@
-"""Optional live smoke test for hosted LLM + LangSmith integration.
-
-Skipped automatically unless hosted LLM credentials are configured.
-"""
+"""Explicitly opt-in live smoke checks for hosted LLM + LangSmith integration."""
 
 from __future__ import annotations
+
+import os
 
 import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -21,8 +20,8 @@ from app.shared.schemas import ExecutionStatus, InvestigationReport, ModelInvest
 
 
 @pytest.mark.skipif(
-    not has_llm_credentials(),
-    reason="Hosted LLM credentials not configured; skipping live smoke test.",
+    os.getenv("RUN_LIVE_LLM_SMOKE", "").strip() != "1" or not has_llm_credentials(),
+    reason="Set RUN_LIVE_LLM_SMOKE=1 and configure a provider to run hosted smoke tests.",
 )
 def test_hosted_llm_structured_smoke_call():
     settings = configured_llm_settings()
@@ -30,7 +29,7 @@ def test_hosted_llm_structured_smoke_call():
     runnable = get_structured_chat_model(ModelInvestigationOutput, settings=settings)
     config = langsmith_run_config(
         investigation_id=investigation_id,
-        workflow_name="phase1_llm_smoke",
+        workflow_name="llm_smoke",
         model_name=settings.model,
         model_provider=settings.provider,
         prompt_version=POLICY_VERSION,
@@ -50,7 +49,7 @@ def test_hosted_llm_structured_smoke_call():
 
     with trace_workflow(
         investigation_id=investigation_id,
-        workflow_name="phase1_llm_smoke",
+        workflow_name="llm_smoke",
         model_name=settings.model,
         model_provider=settings.provider,
         prompt_version=POLICY_VERSION,
@@ -64,8 +63,8 @@ def test_hosted_llm_structured_smoke_call():
 
 
 @pytest.mark.skipif(
-    not has_llm_credentials(),
-    reason="Hosted LLM credentials not configured; skipping live agentic e2e test.",
+    os.getenv("RUN_LIVE_LLM_SMOKE", "").strip() != "1" or not has_llm_credentials(),
+    reason="Set RUN_LIVE_LLM_SMOKE=1 and configure a provider to run hosted smoke tests.",
 )
 def test_agentic_investigation_live_e2e():
     scenario = load_scenario("ecom-checkout-500-01")

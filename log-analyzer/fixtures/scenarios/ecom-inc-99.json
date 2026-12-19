@@ -1,0 +1,124 @@
+{
+  "scenario_id": "ecom-inc-99",
+  "title": "media-service synthetic payload latency incident",
+  "description": "Automated alert: media-service reported media_latency_p95_ms=240 ms; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "media-service"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-99",
+    "project_id": "ecom-prod",
+    "source": "media-service",
+    "environment": "prod",
+    "signature": "ecom-inc-99-synthetic-payload-latency",
+    "count": 1,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [media-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "media_service_health_signal",
+      "observed_metric": "media_latency_p95_ms",
+      "observed_value": 240.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-99-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "media-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before synthetic payload latency signal.",
+      "attributes": {
+        "request_id": "req-99-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-99-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "media-service",
+      "level": "WARN",
+      "message": "TransientSignal: SyntheticProbe payload_bytes=52428800 duration_ms=6200 customer_p95_ms=240",
+      "attributes": {
+        "request_id": "req-99-incident",
+        "family": "synthetic_payload_latency"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-99-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "media-service",
+      "metric": "media_latency_p95_ms",
+      "value": 132.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-99-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "media-service",
+      "metric": "media_latency_p95_ms",
+      "value": 240.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "incident"
+      }
+    }
+  ],
+  "deployments": [
+    {
+      "evidence_id": "ev-ecom-inc-99-dep-01",
+      "timestamp": "2026-12-09T10:00:00Z",
+      "service": "media-service",
+      "version": "v5.1.8",
+      "status": "succeeded",
+      "summary": "Routine maintenance release; no incident-linked change.",
+      "author": "release-bot",
+      "commit": "0000000000000000000000000000000000000063"
+    },
+    {
+      "evidence_id": "ev-ecom-inc-99-dep-02",
+      "timestamp": "2026-12-10T11:48:00Z",
+      "service": "media-service",
+      "version": "v5.2.0",
+      "status": "succeeded",
+      "summary": "Synthetic monitor used oversized test payload at 12:00",
+      "author": "release-bot",
+      "commit": "000000000000000000000000000000000000044b"
+    }
+  ],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-99-trc-01",
+      "trace_id": "tr-ecom-inc-99-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "media-service",
+      "operation": "GET /media/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "probe.upload duration=6200ms payload=50MB",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}

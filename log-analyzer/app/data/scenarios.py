@@ -147,6 +147,18 @@ class ScenarioEnvironment:
             return True
         return metric in self.unavailable_metrics.get(service, frozenset())
 
+    def list_metrics(self, *, service: str) -> list[dict[str, Any]]:
+        """Return metric names and units actually present for an authorized service."""
+        self.raise_if_tool_failing("list_metrics")
+        if service not in self.allowed_services:
+            raise ValueError(f"service {service!r} is outside the scenario's allowed scope")
+        metrics: dict[str, str] = {}
+        unavailable = self.unavailable_metrics.get(service, frozenset())
+        for entry in self._fixture.metrics:
+            if entry.service == service and entry.metric not in unavailable:
+                metrics.setdefault(entry.metric, entry.unit)
+        return [{"metric": name, "unit": unit} for name, unit in sorted(metrics.items())]
+
     def query_logs(
         self,
         *,
@@ -280,6 +292,7 @@ class ScenarioEnvironment:
         self,
         *,
         service: str,
+        trace_id: str | None = None,
         start: datetime,
         end: datetime,
         limit: int,
@@ -291,7 +304,11 @@ class ScenarioEnvironment:
         matches: list[EvidenceRecord] = []
         for entry in sorted(self._fixture.traces, key=lambda item: _utc(item.timestamp)):
             ts = _utc(entry.timestamp)
-            if entry.service != service or not (start_utc <= ts <= end_utc):
+            if (
+                entry.service != service
+                or (trace_id and entry.trace_id != trace_id)
+                or not (start_utc <= ts <= end_utc)
+            ):
                 continue
             span_summary = ", ".join(
                 f"{sp.get('name', 'span')}={sp.get('duration_ms', '?')}ms({sp.get('status', '?')})"

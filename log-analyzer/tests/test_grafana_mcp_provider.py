@@ -264,7 +264,8 @@ def test_real_loki_mcp_envelope_preserves_structured_diagnostic_fields():
     assert record.source_type == "log"
     assert record.summary == log["message"]
     assert {key: content[key] for key in log} == log
-    assert record.metadata["severity"] == "WARNING"
+    assert record.metadata["severity"] == "warn"
+    assert record.metadata["level"] == "warn"
     assert record.metadata["error_type"] == "ReadTimeout"
     assert record.metadata["event_name"] == "payment.outcome.unknown"
     assert record.metadata["downstream"] == "payment"

@@ -1,0 +1,126 @@
+{
+  "scenario_id": "ecom-inc-81",
+  "title": "checkout-service ambiguous checkout vendor or cpu incident",
+  "description": "Automated alert: checkout-service reported payment_call_p95_ms=7900 ms; investigate the incident using authorized read-only telemetry.",
+  "allowed_services": [
+    "checkout-service",
+    "external-payment-api"
+  ],
+  "incident": {
+    "incident_id": "inc-ecom-inc-81",
+    "project_id": "ecom-prod",
+    "source": "checkout-service",
+    "environment": "prod",
+    "signature": "ecom-inc-81-ambiguous-checkout-vendor-or-cpu",
+    "count": 24,
+    "first_seen": "2026-12-10T12:00:00Z",
+    "last_seen": "2026-12-10T12:05:00Z",
+    "sample_lines": [
+      "2026-12-10T12:00:00Z ALERT [checkout-service] WARN incident signal."
+    ],
+    "metadata": {
+      "alert_name": "checkout_service_health_signal",
+      "observed_metric": "payment_call_p95_ms",
+      "observed_value": 7900.0,
+      "region": "us-west-2",
+      "annotation": null
+    },
+    "related_incidents": []
+  },
+  "unavailable_sources": [],
+  "unavailable_metrics": {},
+  "failing_tools": {},
+  "logs": [
+    {
+      "evidence_id": "ev-ecom-inc-81-log-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "checkout-service",
+      "level": "INFO",
+      "message": "Baseline request handling healthy before ambiguous checkout vendor or cpu signal.",
+      "attributes": {
+        "request_id": "req-81-baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-81-log-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "level": "WARN",
+      "message": "CompetingSignals: PaymentSpan duration_ms=7900 provider_wait_ms=7600 checkout_cpu_pct=37",
+      "attributes": {
+        "request_id": "req-81-incident",
+        "family": "ambiguous_checkout_vendor_or_cpu"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-81-log-03",
+      "timestamp": "2026-12-10T12:04:10Z",
+      "service": "external-payment-api",
+      "level": "ERROR",
+      "message": "external-payment-api diagnostic: Correlated dependency signal for ambiguous checkout vendor or cpu.",
+      "attributes": {
+        "request_id": "req-81-incident",
+        "correlation_id": "corr-81"
+      }
+    }
+  ],
+  "metrics": [
+    {
+      "evidence_id": "ev-ecom-inc-81-met-01",
+      "timestamp": "2026-12-10T12:01:00Z",
+      "service": "checkout-service",
+      "metric": "payment_call_p95_ms",
+      "value": 4345.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "baseline"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-81-met-02",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "metric": "payment_call_p95_ms",
+      "value": 7900.0,
+      "unit": "ms",
+      "dimensions": {
+        "phase": "incident"
+      }
+    },
+    {
+      "evidence_id": "ev-ecom-inc-81-met-03",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "external-payment-api",
+      "metric": "dependency_error_rate_pct",
+      "value": 32.0,
+      "unit": "percent",
+      "dimensions": {
+        "correlation_id": "corr-81"
+      }
+    }
+  ],
+  "deployments": [],
+  "traces": [
+    {
+      "evidence_id": "ev-ecom-inc-81-trc-01",
+      "trace_id": "tr-ecom-inc-81-incident",
+      "timestamp": "2026-12-10T12:04:00Z",
+      "service": "checkout-service",
+      "operation": "GET /checkout/incident-path",
+      "status": "error",
+      "duration_ms": 820.0,
+      "spans": [
+        {
+          "name": "http.request",
+          "duration_ms": 820.0,
+          "status": "error"
+        },
+        {
+          "name": "http.client external-payment-api duration=7600ms",
+          "duration_ms": 720.0,
+          "status": "error"
+        }
+      ]
+    }
+  ]
+}
