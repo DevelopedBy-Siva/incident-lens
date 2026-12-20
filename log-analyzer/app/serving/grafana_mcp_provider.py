@@ -54,18 +54,18 @@ DATASOURCE_CONFIG_KEYS = {
 # Prometheus scrape target labels in the local ShopEasy stack. The global
 # Grafana MCP policy additionally enforces job="shopeasy".
 PROMETHEUS_SERVICE_INSTANCES = {
-    "checkout": "checkout:8001",
-    "payment": "payment:8002",
-    "inventory": "inventory:8003",
+    "shopeasy": "shopeasy:8001",
+    # Legacy fixture labels resolve to the same single monolith target.
+    "checkout": "shopeasy:8001",
+    "checkout-service": "shopeasy:8001",
 }
 
 PROMETHEUS_LATENCY_BUCKETS = {
-    "checkout": "shopeasy_checkout_duration_seconds_bucket",
-    "payment": "shopeasy_payment_duration_seconds_bucket",
+    "shopeasy": "shopeasy_checkout_duration_seconds_bucket",
 }
 
 PROMETHEUS_SEMANTIC_METRICS: dict[str, dict[str, tuple[str, str]]] = {
-    "checkout": {
+    "shopeasy": {
         "error_rate": (
             '(sum(rate(shopeasy_checkout_requests_total{{instance={inst},result=~"dependency_error|error"}}[5m])) or vector(0)) '
             '/ clamp_min((sum(rate(shopeasy_checkout_requests_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
@@ -80,21 +80,17 @@ PROMETHEUS_SEMANTIC_METRICS: dict[str, dict[str, tuple[str, str]]] = {
             'sum(rate(shopeasy_checkout_requests_total{{instance={inst}}}[5m]))',
             "req/s",
         ),
-    },
-    "payment": {
-        "error_rate": (
-            '(sum(rate(shopeasy_payment_charges_total{{instance={inst},result=~"declined|order_not_found|state_conflict|order_not_chargeable|amount_mismatch|reservation_missing"}}[5m])) or vector(0)) '
-            '/ clamp_min((sum(rate(shopeasy_payment_charges_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
+        "payment_latency_p95": (
+            'histogram_quantile(0.95, sum by (le) (rate(shopeasy_payment_duration_seconds_bucket{{instance={inst}}}[5m])))',
+            "seconds",
+        ),
+        "pool_utilization": (
+            '(shopeasy_database_pool_checked_out{{instance={inst}}} / clamp_min(shopeasy_database_pool_size{{instance={inst}}}, 1))',
             "ratio",
         ),
-        "failure_rate": (
-            '(sum(rate(shopeasy_payment_charges_total{{instance={inst},result=~"declined|order_not_found|state_conflict|order_not_chargeable|amount_mismatch|reservation_missing"}}[5m])) or vector(0)) '
-            '/ clamp_min((sum(rate(shopeasy_payment_charges_total{{instance={inst}}}[5m])) or vector(0)), 0.001)',
-            "ratio",
-        ),
-        "request_rate": (
-            'sum(rate(shopeasy_payment_charges_total{{instance={inst}}}[5m]))',
-            "req/s",
+        "search_latency_p95": (
+            'histogram_quantile(0.95, sum by (le) (rate(shopeasy_inventory_database_operation_duration_seconds_bucket{{instance={inst},operation="search_products"}}[5m])))',
+            "seconds",
         ),
     },
 }
@@ -149,6 +145,14 @@ def _schema_time_value(name: str, value: str, properties: Mapping[str, Any]) -> 
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return int(parsed.timestamp())
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return value
+    if parsed.microsecond:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
     return value
 
 
@@ -252,13 +256,14 @@ def build_remote_arguments(
         instance = PROMETHEUS_SERVICE_INSTANCES.get(service)
         if not instance:
             raise GrafanaMCPMappingError("No authorized Prometheus target mapping exists for this service.")
+        semantic_service = "shopeasy" if service in {"checkout", "checkout-service"} else service
         if metric == "__available_metrics__":
             args[qkey] = f"{{instance={json.dumps(instance)}}}"
         else:
-            semantic_entry = PROMETHEUS_SEMANTIC_METRICS.get(service, {}).get(metric.lower())
+            semantic_entry = PROMETHEUS_SEMANTIC_METRICS.get(semantic_service, {}).get(metric.lower())
             percentile_match = re.fullmatch(r"(?:latency_)?p(50|90|95|99)", metric.lower())
             if percentile_match:
-                bucket = PROMETHEUS_LATENCY_BUCKETS.get(service)
+                bucket = PROMETHEUS_LATENCY_BUCKETS.get(semantic_service)
                 if not bucket:
                     raise GrafanaMCPMappingError("Latency percentiles are not configured for this service.")
                 percentile = int(percentile_match.group(1)) / 100

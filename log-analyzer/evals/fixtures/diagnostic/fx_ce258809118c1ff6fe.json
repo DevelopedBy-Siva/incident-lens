@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_ce258809118c1ff6fe",
+  "incident": {
+    "incident_id": "replay-118c1ff6fe",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order write returns errors for selected customers",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "SQLSTATE 23503 foreign key violation orders_customer_id_fkey"
+  },
+  "metrics": {
+    "text": "errors concentrated on customer 999; other requests normal",
+    "numeric_samples": [
+      999.0
+    ]
+  },
+  "traces": {
+    "text": "INSERT orders fails in 8ms",
+    "duration_ms": 8.0
+  },
+  "database": {
+    "text": "orders.customer_id references customers.id; customer 999 absent; customer 10 present"
+  },
+  "alert": {
+    "title": "Order write returns errors for selected customers",
+    "state": "firing"
+  }
+}

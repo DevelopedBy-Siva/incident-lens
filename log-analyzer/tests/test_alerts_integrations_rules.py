@@ -154,7 +154,7 @@ def test_integrations_crud_and_mcp_tool_exposure():
         body = res.json()
         assert body["observability_provider"] == "grafana"
         keys = [item["key"] for item in body["integrations"]]
-        assert keys == ["grafana_mcp", "supabase_mcp", "github_mcp", "langsmith"]
+        assert keys == ["grafana_mcp", "supabase_mcp", "langsmith"]
 
         # Configure Supabase MCP with custom tool exposure
         with patch(
@@ -199,42 +199,6 @@ def test_integrations_crud_and_mcp_tool_exposure():
         assert v_sb.status_code == 200
         assert v_sb.json()["valid"] is True
 
-        # Configure GitHub MCP & disconnect
-        with (
-            patch(
-                "app.api.routes_integrations.discover_mcp_tools",
-                return_value=[{
-                    "name": "list_commits",
-                    "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}}},
-                }],
-            ),
-            patch(
-                "app.api.routes_integrations.endpoint_for_integration",
-                return_value="https://api.githubcopilot.com/mcp/x/repos/readonly",
-            ),
-        ):
-            gh = client.put(
-                "/api/integrations/github_mcp",
-                json={
-                    "enabled": True,
-                    "config": {
-                        "server_url": "https://api.githubcopilot.com/mcp/x/repos/readonly",
-                        "repository_owner": "shopeasy",
-                        "repository_name": "checkout-service",
-                        "authorized_ref": "main",
-                        "authorized_refs": ["main"],
-                        "source_directories": ["app"],
-                        "repositories": ["shopeasy/checkout-service"],
-                        "auth_token": "ghp_secret123",
-                    },
-                },
-            )
-        assert gh.status_code == 200
-        assert gh.json()["integration"]["connected"] is True
-
-        disc = client.delete("/api/integrations/github_mcp")
-        assert disc.status_code == 200
-        assert disc.json()["disconnected"] is True
     finally:
         app.dependency_overrides.clear()
         engine.dispose()

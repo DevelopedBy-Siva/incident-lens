@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_9abb369d7138afcd3f",
+  "incident": {
+    "incident_id": "replay-bdd732fdc5",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order history is slow only for older accounts",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "history SELECT rows=5000 duration 2.2s; other users normal"
+  },
+  "metrics": {
+    "text": "p95 for large account cohort 2.4s; lock waits zero",
+    "numeric_samples": [
+      2.4
+    ]
+  },
+  "traces": {
+    "text": "DB history SELECT 2.2s; response serialization 50ms\nSynthetic paired control note.",
+    "duration_ms": 50.0,
+    "placement": "span attribute diagnostic_hint"
+  },
+  "database": {
+    "text": "plan sorts large qualifying row set; no matching customer_id, created_at composite index; output limited to 50"
+  },
+  "alert": {
+    "title": "Order history is slow only for older accounts",
+    "state": "firing"
+  }
+}

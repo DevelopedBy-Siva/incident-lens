@@ -293,17 +293,19 @@ def test_development_cases_deterministic_behavior():
     # ecom-inc-03: Payment credential deploy -> strengthened deterministic rules diagnose 401 + deploy
     pay_det = run_deterministic_investigation(load_scenario("ecom-inc-03"), investigation_id="dev-det-03")
     assert pay_det.execution_status == ExecutionStatus.COMPLETED
-    assert pay_det.diagnosis_status == DiagnosisStatus.LIKELY
-    assert pay_det.root_cause is not None
-    assert "unconfirmed" in pay_det.root_cause.lower()
-    assert any("401" in item or "credential" in item.lower() for item in pay_det.hypotheses)
+    # The bounded fixed retrieval now stays on the alert service and does not
+    # infer a credential rotation from deployment metadata outside its bundle.
+    assert pay_det.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert pay_det.root_cause is None
+    assert pay_det.uncertainties
 
-    # ecom-inc-05: Redis OOM cascade -> strengthened deterministic rules diagnose Redis OOM
+    # ecom-inc-05 is a historical Redis cache fixture. Redis is outside the
+    # current ShopEasy monolith and must remain unconfirmed by this workflow.
     redis_det = run_deterministic_investigation(load_scenario("ecom-inc-05"), investigation_id="dev-det-05")
     assert redis_det.execution_status == ExecutionStatus.COMPLETED
-    assert redis_det.diagnosis_status == DiagnosisStatus.LIKELY
-    assert redis_det.root_cause is not None and "unconfirmed" in redis_det.root_cause.lower()
-    assert any("redis" in item.lower() and "oom" in item.lower() for item in redis_det.hypotheses)
+    assert redis_det.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert redis_det.root_cause is None
+    assert redis_det.uncertainties
 
     # ecom-inc-13: Payment 401 with deployment lookup failed -> must abstain
     # cleanly without attaching a root cause to an INCONCLUSIVE diagnosis.

@@ -33,7 +33,8 @@ from app.serving.scenario_runner import (
 )
 from app.shared.database import get_db
 from app.shared.langsmith import configured_langsmith_settings, resolve_project_langsmith_settings
-from app.shared.llm import has_llm_credentials
+from app.shared.llm import extract_project_llm_providers, has_llm_credentials
+from app.shared.pricing import ModelPricing, estimate_model_cost_usd
 
 router = APIRouter()
 
@@ -208,9 +209,6 @@ def _integration_transports(row: ScenarioInvestigation, db: Session | None) -> d
             elif item.integration_type == "supabase_mcp":
                 has_mcp = bool(str(cfg.get("endpoint") or "").strip())
                 transports["supabase_mcp"] = {"label": "Supabase", "transport": "mcp" if has_mcp else "unknown"}
-            elif item.integration_type == "github_mcp":
-                has_mcp = bool(str(cfg.get("server_url") or "").strip())
-                transports["github_mcp"] = {"label": "GitHub", "transport": "mcp" if has_mcp else "unknown"}
     if row.telemetry_source == "alert_snapshot":
         transports["alert_snapshot"] = {"label": "Alert snapshot", "transport": "internal"}
     elif row.telemetry_source == "fixture_replay":
@@ -218,13 +216,13 @@ def _integration_transports(row: ScenarioInvestigation, db: Session | None) -> d
     return transports
 
 
-def _execution_budgets(workflow: str | None) -> dict[str, Any]:
+def _execution_budgets(workflow: str | None, metrics: dict[str, Any] | None = None) -> dict[str, Any]:
     wf = str(workflow or "").strip().lower()
     if wf == "agentic":
         return {
             "max_model_calls": DEFAULT_MAX_LLM_CALLS,
             "max_tool_calls": DEFAULT_MAX_TOOL_CALLS,
-            "max_total_tokens": DEFAULT_MAX_TOTAL_TOKENS,
+            "max_total_tokens": int((metrics or {}).get("max_total_tokens") or DEFAULT_MAX_TOTAL_TOKENS),
             "timeout_seconds": DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
         }
     if wf == "single_call_llm":
@@ -233,6 +231,56 @@ def _execution_budgets(workflow: str | None) -> dict[str, Any]:
             "timeout_seconds": DEFAULT_INVESTIGATION_TIMEOUT_SECONDS,
         }
     return {"max_model_calls": 0}
+
+
+def _metrics_with_cost_estimate(
+    row: ScenarioInvestigation,
+    db: Session | None,
+) -> dict[str, Any] | None:
+    raw_metrics = row.metrics_json
+    if not isinstance(raw_metrics, dict):
+        return raw_metrics
+    metrics = dict(raw_metrics)
+    if metrics.get("estimated_cost_usd") is not None:
+        return metrics
+    if metrics.get("input_tokens") is None or metrics.get("output_tokens") is None:
+        return metrics
+
+    model_name = metrics.get("model_name")
+    provider = str(metrics.get("provider") or "").strip().lower()
+    custom_pricing = None
+    if db is not None and row.project_id and provider:
+        llm_integration = (
+            db.query(ProjectIntegration)
+            .filter(
+                ProjectIntegration.project_id == row.project_id,
+                ProjectIntegration.integration_type == "llm_provider",
+            )
+            .first()
+        )
+        cfg = llm_integration.config_json if llm_integration else {}
+        provider_entry = extract_project_llm_providers(cfg or {}).get(provider) or {}
+        configured_model = str(provider_entry.get("model") or "").strip().lower()
+        if (
+            configured_model
+            and configured_model == str(model_name or "").strip().lower()
+            and provider_entry.get("input_cost_per_1m_usd") is not None
+            and provider_entry.get("output_cost_per_1m_usd") is not None
+        ):
+            custom_pricing = ModelPricing(
+                input_per_1m_usd=float(provider_entry["input_cost_per_1m_usd"]),
+                output_per_1m_usd=float(provider_entry["output_cost_per_1m_usd"]),
+            )
+
+    cost = estimate_model_cost_usd(
+        model_name=model_name,
+        input_tokens=int(metrics.get("input_tokens") or 0),
+        output_tokens=int(metrics.get("output_tokens") or 0),
+        custom_pricing=custom_pricing,
+    )
+    if cost is not None:
+        metrics["estimated_cost_usd"] = cost
+    return metrics
 
 
 def _serialize_investigation(
@@ -264,7 +312,7 @@ def _serialize_investigation(
         "scenario_id": row.scenario_id,
         "telemetry_source": row.telemetry_source or "fixture_replay",
         "integration_transports": _integration_transports(row, db),
-        "execution_budgets": _execution_budgets(row.workflow),
+        "execution_budgets": _execution_budgets(row.workflow, row.metrics_json or {}),
         "confidence_threshold": MIN_CONFIDENCE,
         "workflow": row.workflow,
         "status": row.status,
@@ -284,7 +332,7 @@ def _serialize_investigation(
         "evidence": list(row.evidence_json or []),
         "guardrail_decision": row.guardrail_json,
         "report": row.report_json,
-        "metrics": row.metrics_json,
+        "metrics": _metrics_with_cost_estimate(row, db),
         "linked_pr": row.linked_pr_json,
         "human_feedback": row.human_feedback,
         "confirmed_root_cause": row.confirmed_root_cause,
@@ -297,7 +345,17 @@ def _serialize_investigation(
     }
 
 
-def _serialize_summary(row: ScenarioInvestigation) -> dict[str, Any]:
+def _serialize_summary(
+    row: ScenarioInvestigation,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    metrics = _metrics_with_cost_estimate(row, db) or {}
+    total_tokens = metrics.get("total_tokens")
+    if total_tokens is None:
+        input_tokens = metrics.get("input_tokens")
+        output_tokens = metrics.get("output_tokens")
+        if input_tokens is not None or output_tokens is not None:
+            total_tokens = int(input_tokens or 0) + int(output_tokens or 0)
     return {
         "investigation_id": row.id,
         "display_id": row.display_id or row.id,
@@ -310,9 +368,9 @@ def _serialize_summary(row: ScenarioInvestigation) -> dict[str, Any]:
         "retry_count": int(row.retry_count or 0),
         "parent_investigation_id": row.parent_investigation_id,
         "human_feedback": row.human_feedback,
-        "latency_ms": (row.metrics_json or {}).get("latency_ms"),
-        "total_tokens": (row.metrics_json or {}).get("total_tokens"),
-        "estimated_cost_usd": (row.metrics_json or {}).get("estimated_cost_usd"),
+        "latency_ms": metrics.get("latency_ms"),
+        "total_tokens": total_tokens,
+        "estimated_cost_usd": metrics.get("estimated_cost_usd"),
         "created_at": _iso_utc(row.created_at),
         "finished_at": _iso_utc(row.finished_at),
     }
@@ -441,7 +499,7 @@ def list_investigations(
         .limit(limit)
         .all()
     )
-    return {"investigations": [_serialize_summary(r) for r in rows]}
+    return {"investigations": [_serialize_summary(r, db) for r in rows]}
 
 
 @router.get("/investigations/{investigation_id}")

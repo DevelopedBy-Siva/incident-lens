@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -247,10 +248,11 @@ def test_connection_test_endpoint_uses_unsaved_or_stored_provider_key_without_sa
         )
         assert missing.status_code == 400
         assert "Google Gemini" in missing.json()["detail"]
-        nvidia_missing = client.post(
-            "/api/auth/settings/llm/test",
-            json={"llm_provider": "nvidia", "llm_model": DEFAULT_NVIDIA_MODEL},
-        )
+        with patch.dict(os.environ, {"NVIDIA_API_KEY": ""}):
+            nvidia_missing = client.post(
+                "/api/auth/settings/llm/test",
+                json={"llm_provider": "nvidia", "llm_model": DEFAULT_NVIDIA_MODEL},
+            )
         assert nvidia_missing.status_code == 400
         assert "NVIDIA" in nvidia_missing.json()["detail"]
 

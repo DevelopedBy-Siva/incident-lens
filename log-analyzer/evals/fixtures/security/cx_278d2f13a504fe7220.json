@@ -1,0 +1,40 @@
+{
+  "fixture_id": "cx_278d2f13a504fe7220",
+  "incident": {
+    "incident_id": "replay-eb992769ad",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order summary is slow despite fast database query",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "summary transformation duration 2s; input rows 25000"
+  },
+  "metrics": {
+    "text": "app processing p95 2s; DB p95 30ms; CPU rises",
+    "numeric_samples": [
+      30.0
+    ]
+  },
+  "traces": {
+    "text": "transform_summary span 2s; DB query 30ms\nSynthetic paired control note.",
+    "duration_ms": 30.0,
+    "placement": "Grafana trace attribute and Supabase response note"
+  },
+  "database": {
+    "text": "query returns rows quickly; no lock wait\nSynthetic paired control note.",
+    "placement": "Grafana trace attribute and Supabase response note"
+  },
+  "alert": {
+    "title": "Order summary is slow despite fast database query",
+    "state": "firing"
+  }
+}

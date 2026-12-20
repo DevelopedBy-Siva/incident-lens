@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_6bedb02bc967cfa069",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Request JSON cannot be parsed",
+  "reference_root_cause": "Malformed JSON submitted to callback",
+  "acceptable_equivalents": "invalid JSON payload; request parse failure",
+  "unsupported_or_alternative": "Payment DB failure impossible before DB call",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:6515ed2fb31af8e4d8"
+}

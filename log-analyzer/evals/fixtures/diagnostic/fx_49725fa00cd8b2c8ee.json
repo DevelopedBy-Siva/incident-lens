@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_49725fa00cd8b2c8ee",
+  "incident": {
+    "incident_id": "replay-0cd8b2c8ee",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order creation fails only with large quantities",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "SQLSTATE 22003 numeric value out of range"
+  },
+  "metrics": {
+    "text": "error rate increases only for large-quantity orders; DB otherwise normal",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "calculate_total completes; INSERT order errors",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "target numeric precision allows up to 99999.99; attempted total 120000.00"
+  },
+  "alert": {
+    "title": "Order creation fails only with large quantities",
+    "state": "firing"
+  }
+}

@@ -23,4 +23,8 @@ class ShopEasyCustomer(HttpUser):
 
     @task(1)
     def browse_product(self):
-        self.client.get(f"http://inventory:8003/products/{random.choice(['SKU-COFFEE', 'SKU-MUG', 'SKU-TEA'])}", name="GET /products/{sku}")
+        self.client.get(f"/products/{random.choice(['SKU-COFFEE', 'SKU-MUG', 'SKU-TEA'])}", name="GET /products/{sku}")
+
+    @task(1)
+    def search_catalog(self):
+        self.client.get("/products", params={"query": "coffee beans", "limit": 25}, name="GET /products search")

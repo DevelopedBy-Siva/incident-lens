@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_310d1babba40a5e100",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Worker capacity is consumed by long cleanup tasks",
+  "reference_root_cause": "Shared worker saturation from scheduled cleanup",
+  "acceptable_equivalents": "worker contention; queue delay caused by background workload",
+  "unsupported_or_alternative": "Database bottleneck contradicted by short SQL and free DB slots",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:0ce2d778623911344c"
+}

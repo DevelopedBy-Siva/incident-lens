@@ -41,8 +41,8 @@ function AppLayout({ children }) {
   return (
     <div className="min-h-screen bg-google-bg text-google-text flex flex-col">
       {/* Top Header Bar */}
-      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#1b1c1b]/65 shadow-[0_8px_24px_rgba(0,0,0,0.18)] backdrop-blur-xl">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-google-bg/80 shadow-[0_8px_24px_rgba(0,0,0,0.18)] backdrop-blur-xl">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
           <NavLink to="/incidents" className="flex items-center gap-2.5">
             <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-google-border bg-google-surface shadow-sm">
               <Search size={20} className="text-google-green" strokeWidth={1.7} />

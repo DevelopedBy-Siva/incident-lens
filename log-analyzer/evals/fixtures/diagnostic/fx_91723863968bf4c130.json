@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_91723863968bf4c130",
+  "incident": {
+    "incident_id": "replay-968bf4c130",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Product upload requests are rejected",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "request body exceeds configured maximum 1MiB; HTTP 413"
+  },
+  "metrics": {
+    "text": "upload 413 count rises; size 2MiB; CPU normal",
+    "numeric_samples": [
+      2.0
+    ]
+  },
+  "traces": {
+    "text": "request rejected before application handler",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "no matching DB activity"
+  },
+  "alert": {
+    "title": "Product upload requests are rejected",
+    "state": "firing"
+  }
+}

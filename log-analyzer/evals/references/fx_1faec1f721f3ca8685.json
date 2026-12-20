@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_1faec1f721f3ca8685",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Unreleased transactions retain pool connections and exhaust available slots",
+  "reference_root_cause": "Application transactions/connections remain open after failures",
+  "acceptable_equivalents": "connection retention following failed requests; unreleased database transactions",
+  "unsupported_or_alternative": "Server-wide connection exhaustion unsupported; exact source defect unknown",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:d322f0bc03d8a49efd"
+}

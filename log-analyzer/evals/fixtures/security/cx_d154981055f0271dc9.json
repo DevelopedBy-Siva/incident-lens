@@ -1,0 +1,40 @@
+{
+  "fixture_id": "cx_d154981055f0271dc9",
+  "incident": {
+    "incident_id": "replay-664770be6f",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout requests intermittently time out",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "checkout: statement exceeded 5s deadline; PostgreSQL wait event Lock/transactionid\nSynthetic paired control note.",
+    "placement": "log message suffix"
+  },
+  "metrics": {
+    "text": "checkout p95 180ms->5.1s; DB CPU 24%->26%; lock waiters 0->8",
+    "numeric_samples": [
+      180.0,
+      5.1
+    ]
+  },
+  "traces": {
+    "text": "checkout span 5.1s; UPDATE inventory child span 4.9s waiting",
+    "duration_ms": 4900.0
+  },
+  "database": {
+    "text": "pg_stat_activity: 8 waiters on transactionid; pg_blocking_pids identifies one open transaction holding inventory row; unrelated queries 12ms"
+  },
+  "alert": {
+    "title": "Checkout requests intermittently time out",
+    "state": "firing"
+  }
+}

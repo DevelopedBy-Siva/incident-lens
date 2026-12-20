@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_80f6541ef69ee66302",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Handler dereferences missing order result",
+  "reference_root_cause": "Missing-record handling failure",
+  "acceptable_equivalents": "null dereference after missing order lookup",
+  "unsupported_or_alternative": "Database outage unsupported",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:be78b340120a032f93"
+}

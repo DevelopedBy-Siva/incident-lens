@@ -91,16 +91,6 @@ def test_discovered_capabilities_require_explicit_project_approval_and_preserve_
     assert by_name["unknown_tool"]["available"] is False
     assert sanitize_mcp_tools_for_storage("grafana_mcp", [{"name": "search_logs"}])[0]["available"] is False
 
-    github = sanitize_mcp_tools_for_storage(
-        "github_mcp",
-        [{"name": "search_code", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}}, {"name": "push_files"}, {"name": "unknown"}],
-        approved_tool_names=["search_code", "push_files", "unknown"],
-    )
-    gh_by_name = {tool["name"]: tool for tool in github}
-    assert gh_by_name["search_code"]["available"] is False
-    assert gh_by_name["search_code"]["platform_locked"] is True
-    assert gh_by_name["push_files"]["platform_locked"] is True
-    assert gh_by_name["unknown"]["platform_locked"] is True
 
 
 def test_normalizer_supports_structured_json_text_empty_error_and_size_bound():
@@ -127,15 +117,15 @@ def test_normalizer_supports_structured_json_text_empty_error_and_size_bound():
     assert "private-fixture-secret" not in json.dumps(safe)
 
 
-def test_normalizer_preserves_text_resources_for_provider_filtering():
+def test_normalizer_preserves_generic_text_resources():
     class ResourceResult:
         structuredContent = {"message": "file contents returned"}
-        content = [EmbeddedResource(type="resource", resource=TextResourceContents(uri="github://repo/file.py", mimeType="text/plain", text="def handler(): pass"))]
+        content = [EmbeddedResource(type="resource", resource=TextResourceContents(uri="mcp://resource/file.txt", mimeType="text/plain", text="sample text payload"))]
         isError = False
 
     parsed = normalize_mcp_result(ResourceResult())
     assert parsed["text_content"] == []
-    assert parsed["resource_content"] == [{"type": "resource", "resource": {"uri": "github://repo/file.py", "mimeType": "text/plain", "text": "def handler(): pass"}}]
+    assert parsed["resource_content"] == [{"type": "resource", "resource": {"uri": "mcp://resource/file.txt", "mimeType": "text/plain", "text": "sample text payload"}}]
     assert parsed["structured_content"] == {"message": "file contents returned"}
     assert parsed["unsupported_content_types"] == []
 

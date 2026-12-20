@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_1bf44d89872ce2b91a",
+  "incident": {
+    "incident_id": "replay-872ce2b91a",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Inventory endpoint returns conflict for stock that appears available",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "reservation rejected: available=0; catalog reports on_hand=10"
+  },
+  "metrics": {
+    "text": "409s for SKU A; reads healthy",
+    "numeric_samples": [
+      409.0
+    ]
+  },
+  "traces": {
+    "text": "availability calculation subtracts existing reservations",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "inventory on_hand=10; active reservations total 10; none expired at evaluation time"
+  },
+  "alert": {
+    "title": "Inventory endpoint returns conflict for stock that appears available",
+    "state": "firing"
+  }
+}

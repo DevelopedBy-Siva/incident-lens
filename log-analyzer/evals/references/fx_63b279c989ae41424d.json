@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_63b279c989ae41424d",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Application pool wait dominates failed requests",
+  "reference_root_cause": "Application connection pool exhaustion rather than payment degradation",
+  "acceptable_equivalents": "pool saturation is primary cause; unrelated payment warnings",
+  "unsupported_or_alternative": "Payment latency distractor predates incident",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:c84c25255941c5aebc"
+}

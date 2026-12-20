@@ -26,7 +26,7 @@ module.exports = {
           "blue-dark": "#2563eb",
           red: "#f87171",
           yellow: "#fbbf24",
-          green: "#38a878",
+          green: "#34d399",
         },
       },
       boxShadow: {

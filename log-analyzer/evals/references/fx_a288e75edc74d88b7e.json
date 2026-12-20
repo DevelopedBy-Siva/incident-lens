@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_a288e75edc74d88b7e",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Arithmetic attempts to use missing price",
+  "reference_root_cause": "Null product price causes checkout calculation exception",
+  "acceptable_equivalents": "None/null value in price calculation",
+  "unsupported_or_alternative": "DB connectivity contradicted by successful read",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:b06e32d712c1d639f3"
+}

@@ -17,7 +17,7 @@ from app.serving.single_call_investigator import _recover_truncated_report, run_
 from app.data.scenarios import load_scenario
 from app.serving.evidence_retrieval import collect_predefined_evidence
 from app.serving.report_validator import _diagnostic_claim_supported
-from app.shared.schemas import DiagnosisStatus, ModelInvestigationOutput, model_investigation_output_contract
+from app.shared.schemas import DiagnosisStatus, EvidenceRecord, ModelInvestigationOutput, model_investigation_output_contract
 from app.shared.llm import LLMSettings, supports_structured_output
 from langchain_core.messages import AIMessage
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -173,6 +173,13 @@ def test_scripted_agentic_repair_preserves_original_diagnosis_and_records_proven
         investigation_id="inv-scripted-repair",
         settings=LLMSettings(provider="nvidia", model="scripted", api_key="sk-test"),
         chat_model=model,
+        initial_evidence=[EvidenceRecord(
+            evidence_id="ev-log-captured",
+            source_type="log",
+            source="checkout-api",
+            summary="CacheLockError emitted.",
+            content="CacheLockError emitted by checkout-api during checkout.",
+        )],
         on_event=events.append,
     )
     validation = next(event for event in events if event.get("type") == "validation_result")
@@ -296,6 +303,13 @@ def test_ordinary_completion_converges_on_report_stage_and_preserves_handoff():
         investigation_id="inv-scripted-handoff",
         settings=LLMSettings(provider="nvidia", model="scripted", api_key="sk-test"),
         chat_model=model,
+        initial_evidence=[EvidenceRecord(
+            evidence_id="ev-handoff-log",
+            source_type="log",
+            source="checkout-api",
+            summary="A checkout HTTP 500 was observed.",
+            content="A checkout HTTP 500 was observed; the available evidence does not establish a cause.",
+        )],
         max_model_calls=4,
         on_event=events.append,
     )

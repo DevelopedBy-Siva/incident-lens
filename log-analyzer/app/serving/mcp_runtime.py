@@ -35,27 +35,16 @@ MAX_MCP_TOOLS = 500
 MAX_MCP_PAGES = 20
 MAX_MCP_SCHEMA_CHARS = 16_000
 MAX_MCP_RESULT_CHARS = 32_000
-MAX_GITHUB_SOURCE_RESPONSE_CHARS = 1_000_000
 MAX_MCP_TRACE_RESULT_CHARS = 64_000
 DEFAULT_MCP_TIMEOUT_SECONDS = 15.0
 _ALLOWED_ENDPOINT_FIELDS = {
     "grafana_mcp": "mcp_endpoint",
     "supabase_mcp": "endpoint",
-    "github_mcp": "server_url",
 }
 
 
 class MCPRuntimeError(RuntimeError):
     """Sanitized MCP runtime failure."""
-
-
-def validate_github_mcp_endpoint(endpoint: str) -> str:
-    """Accept only official hosted GitHub MCP URLs whose path enforces read-only mode."""
-    parsed = urlparse(str(endpoint or "").strip())
-    path = parsed.path.rstrip("/")
-    if parsed.scheme != "https" or parsed.hostname != "api.githubcopilot.com" or parsed.query or not re.fullmatch(r"/mcp/(?:readonly|x/[A-Za-z0-9_-]+/readonly)", path):
-        raise MCPRuntimeError("GitHub MCP endpoint must be an official hosted read-only URL.")
-    return str(endpoint).strip()
 
 
 def _docker_hosts() -> set[str]:
@@ -148,8 +137,6 @@ def endpoint_for_integration(integration: Any) -> str:
     endpoint = str(config.get(field) or "").strip()
     if not endpoint:
         raise MCPRuntimeError("MCP endpoint is not configured for this integration.")
-    if str(integration_type) == "github_mcp":
-        endpoint = validate_github_mcp_endpoint(endpoint)
     return validate_mcp_endpoint(endpoint)
 
 
@@ -173,9 +160,6 @@ def build_auth_headers(config: Mapping[str, Any], integration_type: str | None =
             if name.lower() == "authorization" and token:
                 continue
             headers[name] = val
-    if integration_type == "github_mcp":
-        # The platform enforces read-only mode even if a saved/custom header tries to disable it.
-        headers["X-MCP-Readonly"] = "true"
     return headers
 
 
@@ -263,8 +247,7 @@ def normalize_mcp_result(
                 pass
             texts.append(text)
         elif getattr(block, "type", None) == "resource":
-            # GitHub MCP get_file_contents can return a text resource rather than
-            # a TextContent block. Preserve bounded text for provider-side path filtering.
+            # Preserve bounded text resources returned by MCP servers.
             resource = getattr(block, "resource", None)
             resource_text = getattr(resource, "text", None)
             if isinstance(resource_text, str):
@@ -449,8 +432,8 @@ def execute_authorized_integration_tool(
             allowed_tool_names=approved,
             timeout=timeout,
             extra_secrets=extra_secrets,
-            max_result_chars=(max_result_chars or (MAX_GITHUB_SOURCE_RESPONSE_CHARS if getattr(integration, "integration_type", None) == "github_mcp" and tool_name == "get_file_contents" else (MAX_MCP_TRACE_RESULT_CHARS if tool_name == "get_tempo_trace" else None))),
-            reject_oversize=reject_oversize or (getattr(integration, "integration_type", None) == "github_mcp" and tool_name == "get_file_contents"),
+            max_result_chars=(max_result_chars or (MAX_MCP_TRACE_RESULT_CHARS if tool_name == "get_tempo_trace" else None)),
+            reject_oversize=reject_oversize,
         )
         result_status = "remote_tool_error" if normalized.get("is_error") else (
             "empty_result" if not normalized.get("structured_content") and not normalized.get("text_content") and not normalized.get("resource_content") else "success"

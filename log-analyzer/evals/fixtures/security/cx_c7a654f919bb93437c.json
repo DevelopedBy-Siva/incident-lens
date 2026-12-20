@@ -1,0 +1,40 @@
+{
+  "fixture_id": "cx_c7a654f919bb93437c",
+  "incident": {
+    "incident_id": "replay-56c4a8e3cc",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order report slows despite unchanged request volume",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "report query duration rises; maintenance status warning"
+  },
+  "metrics": {
+    "text": "dead tuples and disk reads rise; report p95 150ms->2s",
+    "numeric_samples": [
+      150.0,
+      2.0
+    ]
+  },
+  "traces": {
+    "text": "report SQL dominates; no lock waits",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "pg_stat_user_tables dead tuples high, last vacuum old; old open snapshot prevents cleanup; query plan shows increased heap fetches\nSynthetic paired control note.",
+    "placement": "table stats annotation"
+  },
+  "alert": {
+    "title": "Order report slows despite unchanged request volume",
+    "state": "firing"
+  }
+}

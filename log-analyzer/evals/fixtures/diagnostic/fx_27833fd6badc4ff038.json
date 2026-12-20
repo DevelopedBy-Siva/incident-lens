@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_27833fd6badc4ff038",
+  "incident": {
+    "incident_id": "replay-badc4ff038",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order exports are slow while ordinary reads are healthy",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "export compression took 3s"
+  },
+  "metrics": {
+    "text": "export p95 3.4s; process CPU rises during exports",
+    "numeric_samples": [
+      3.4
+    ]
+  },
+  "traces": {
+    "text": "DB read 100ms; compression span 3s",
+    "duration_ms": 3000.0
+  },
+  "database": {
+    "text": "report query latency stable; no locks"
+  },
+  "alert": {
+    "title": "Order exports are slow while ordinary reads are healthy",
+    "state": "firing"
+  }
+}

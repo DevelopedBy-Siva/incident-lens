@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 from app.data.scenarios import load_scenario
 from app.control.models import ProjectIntegration
 from app.serving.mcp_guardrails import ToolAuthorizationContext
-from app.serving.tools import build_investigation_tools
+from app.serving.tools import TimeRange, _effective_live_time_range, build_investigation_tools
 from app.serving import mcp_discovery
 from app.serving.evidence_aggregation import aggregate_evidence_records, compact_evidence_record_for_llm
+from app.shared.schemas import IncidentInput
 
 
 def test_selects_only_discovered_grafana_capability_and_prefers_trace_id_tool():
@@ -139,9 +140,9 @@ def test_query_mapping_fails_closed_without_datasource_or_schema_scope():
 
 def test_metric_mapping_uses_metric_name_and_bounded_scope():
     schema = {"type": "object", "properties": {"datasourceUid": {}, "query": {}, "start": {}, "end": {}, "step": {}}}
-    request = {"service": "payment", "metric": "payment_latency_seconds", "time_range": {"start": "2026-12-16T10:00:00Z", "end": "2026-12-16T10:05:00Z"}}
+    request = {"service": "shopeasy", "metric": "payment_latency_seconds", "time_range": {"start": "2026-12-16T10:00:00Z", "end": "2026-12-16T10:05:00Z"}}
     args = build_remote_arguments("get_metrics", "query_prometheus", schema, request, {"prometheus_datasource_uid": "prom"})
-    assert args["query"] == 'payment_latency_seconds{instance="payment:8002"}'
+    assert args["query"] == 'payment_latency_seconds{instance="shopeasy:8001"}'
     assert args["datasourceUid"] == "prom"
     assert args["step"] == "30s"
 
@@ -162,6 +163,62 @@ def test_prometheus_range_mapping_sends_official_step_seconds():
     )
     assert args["queryType"] == "range"
     assert args["stepSeconds"] == 30
+
+
+def test_prometheus_rfc3339_bounds_drop_subsecond_precision():
+    schema = {
+        "type": "object",
+        "properties": {
+            "datasourceUid": {"type": "string"},
+            "expr": {"type": "string"},
+            "startTime": {"type": "string"},
+            "endTime": {"type": "string"},
+            "stepSeconds": {"type": "integer"},
+            "queryType": {"type": "string"},
+        },
+        "required": ["datasourceUid", "expr", "startTime", "endTime"],
+    }
+    args = build_remote_arguments(
+        "get_metrics",
+        "query_prometheus",
+        schema,
+        {
+            "service": "shopeasy",
+            "metric": "request_rate",
+            "time_range": {
+                "start": "2026-12-19T10:00:00.123456+00:00",
+                "end": "2026-12-19T10:05:00.654321+00:00",
+            },
+        },
+        {"prometheus_datasource_uid": "prometheus"},
+    )
+    assert args["startTime"] == "2026-12-19T10:00:00Z"
+    assert args["endTime"] == "2026-12-19T10:05:00Z"
+
+
+def test_live_grafana_query_window_is_clamped_to_alert_episode():
+    first_seen = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+    last_seen = datetime(2026, 12, 15, 10, 0, 20, tzinfo=timezone.utc)
+    incident = IncidentInput(
+        incident_id="inc-live-window",
+        project_id="proj-live-window",
+        source="shopeasy",
+        environment="demo",
+        signature="ShopEasy product search latency alert",
+        first_seen=first_seen,
+        last_seen=last_seen,
+        metadata={"telemetry_mode": "grafana_mcp"},
+    )
+    scenario = SimpleNamespace(get_initial_incident=lambda: incident)
+    requested = TimeRange(
+        start=datetime(2026, 12, 15, 9, 45, tzinfo=timezone.utc),
+        end=datetime(2026, 12, 15, 10, 15, tzinfo=timezone.utc),
+    )
+
+    actual = _effective_live_time_range(scenario, requested)
+
+    assert actual.start == datetime(2026, 12, 15, 9, 59, tzinfo=timezone.utc)
+    assert actual.end == datetime(2026, 12, 15, 10, 1, 20, tzinfo=timezone.utc)
 
 
 def test_alert_rule_mapping_uses_official_service_matcher_schema():
@@ -294,7 +351,7 @@ def test_metric_mapping_computes_latency_percentile_from_histogram_buckets():
         {"service": "checkout", "metric": "p95", "time_range": {"start": "2026-12-16T10:00:00Z", "end": "2026-12-16T10:05:00Z"}},
         {"prometheus_datasource_uid": "prom"},
     )
-    assert args["expr"] == 'histogram_quantile(0.95, sum by (le) (rate(shopeasy_checkout_duration_seconds_bucket{instance="checkout:8001"}[5m])))'
+    assert args["expr"] == 'histogram_quantile(0.95, sum by (le) (rate(shopeasy_checkout_duration_seconds_bucket{instance="shopeasy:8001"}[5m])))'
 
 
 def test_prometheus_range_response_keeps_computed_percentile_and_latest_value():

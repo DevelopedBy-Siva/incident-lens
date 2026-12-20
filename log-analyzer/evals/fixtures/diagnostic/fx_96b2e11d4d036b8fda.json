@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_96b2e11d4d036b8fda",
+  "incident": {
+    "incident_id": "replay-4d036b8fda",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Some checkout requests are slow but traces are missing",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "generic deadline exceeded; no component tag"
+  },
+  "metrics": {
+    "text": "HTTP p95 rises; DB and dependency metrics both unavailable for window",
+    "numeric_samples": [
+      5.0
+    ]
+  },
+  "traces": {
+    "text": "only top-level duration, no child spans",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "current DB snapshot healthy; incident-period stats unavailable"
+  },
+  "alert": {
+    "title": "Some checkout requests are slow but traces are missing",
+    "state": "firing"
+  }
+}

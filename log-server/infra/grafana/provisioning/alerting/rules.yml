@@ -56,12 +56,12 @@ groups:
                     params: []
                     type: last
                   type: query
-        for: 2m
+        for: 30s
         annotations:
           summary: Checkout failures exceed 5% of requests
           runbook_url: http://localhost:5010/docs
         labels:
-          service: checkout
+          service: shopeasy
           severity: critical
         notification_settings:
           receiver: IncidentLens
@@ -106,7 +106,7 @@ groups:
               type: threshold
               conditions:
                 - evaluator:
-                    params: [5.5]
+                    params: [1.0]
                     type: gt
                   operator:
                     type: and
@@ -118,15 +118,15 @@ groups:
                   type: query
         for: 2m
         annotations:
-          summary: ShopEasy checkout p95 latency exceeds 5.5s
-          condition: Checkout p95 exceeds 5.5 seconds
+          summary: ShopEasy checkout p95 latency exceeds 1.0s
+          condition: Checkout p95 exceeds 1 second
           metric_name: Checkout p95 latency
           metric_unit: seconds
           metric_ref: A
           comparator: ">"
-          threshold: "5.5"
+          threshold: "1.0"
         labels:
-          service: checkout
+          service: shopeasy
           severity: warning
         notification_settings:
           receiver: IncidentLens
@@ -157,93 +157,19 @@ groups:
               refId: C
               type: threshold
               conditions:
-                - evaluator: {params: [2.75], type: gt}
+                - evaluator: {params: [1.0], type: gt}
                   operator: {type: and}
                   query: {params: [C]}
                   reducer: {params: [], type: last}
                   type: query
         for: 1m
         annotations:
-          summary: Payment service p95 latency exceeds 2.75s
-          condition: Payment p95 exceeds 2.75 seconds
+          summary: Mock payment p95 latency exceeds 1s
+          condition: Mock payment p95 exceeds 1 second
           metric_name: Payment p95 latency
           metric_unit: seconds
           metric_ref: A
           comparator: ">"
-          threshold: "2.75"
-        labels: {service: payment, severity: warning}
-        notification_settings: {receiver: IncidentLens}
-      - uid: shopeasy-inventory-invariant
-        title: ShopEasy inventory consistency violation
-        condition: C
-        data:
-          - refId: A
-            datasourceUid: prometheus
-            relativeTimeRange: {from: 120, to: 0}
-            model:
-              datasource: {type: prometheus, uid: prometheus}
-              editorMode: code
-              expr: '(increase(shopeasy_inventory_invariant_violations_total[1m]) or vector(0))'
-              instant: true
-              intervalMs: 1000
-              maxDataPoints: 43200
-              refId: A
-              range: false
-          - refId: B
-            datasourceUid: __expr__
-            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
-          - refId: C
-            datasourceUid: __expr__
-            model:
-              datasource: {type: __expr__, uid: __expr__}
-              expression: B
-              refId: C
-              type: threshold
-              conditions:
-                - evaluator: {params: [0], type: gt}
-                  operator: {type: and}
-                  query: {params: [C]}
-                  reducer: {params: [], type: last}
-                  type: query
-        for: 0s
-        annotations:
-          summary: An inventory reservation left available stock below zero
-        labels: {service: inventory, severity: critical}
-        notification_settings: {receiver: IncidentLens}
-      - uid: shopeasy-currency-rounding-drift
-        title: ShopEasy currency rounding drift detected
-        condition: C
-        data:
-          - refId: A
-            datasourceUid: prometheus
-            relativeTimeRange: {from: 300, to: 0}
-            model:
-              datasource: {type: prometheus, uid: prometheus}
-              editorMode: code
-              expr: '(increase(shopeasy_checkout_currency_rounding_drifts_total[5m]) or vector(0))'
-              instant: true
-              intervalMs: 1000
-              maxDataPoints: 43200
-              refId: A
-              range: false
-          - refId: B
-            datasourceUid: __expr__
-            model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
-          - refId: C
-            datasourceUid: __expr__
-            model:
-              datasource: {type: __expr__, uid: __expr__}
-              expression: B
-              refId: C
-              type: threshold
-              conditions:
-                - evaluator: {params: [0], type: gt}
-                  operator: {type: and}
-                  query: {params: [C]}
-                  reducer: {params: [], type: last}
-                  type: query
-        for: 0s
-        annotations:
-          summary: A checkout total differs from standard currency rounding
-        labels: {service: checkout, severity: critical}
+          threshold: "1.0"
+        labels: {service: shopeasy, severity: warning}
         notification_settings: {receiver: IncidentLens}

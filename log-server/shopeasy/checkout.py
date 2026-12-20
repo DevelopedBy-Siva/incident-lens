@@ -1,66 +1,55 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from prometheus_client import Counter, Histogram, Info, make_asgi_app
+from prometheus_client import Counter, Gauge, Histogram, Info, make_asgi_app
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from opentelemetry import trace
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
 
 from shopeasy.common import (
-    RequestContextMiddleware, Session, cache, configure_logging, context_headers,
-    dependency_health, fault_is, initialize_database, maybe_delay, new_id,
+    DATABASE_POOL_SIZE, RequestContextMiddleware, Session, configure_logging, engine,
+    dependency_health, fault_is, initialize_database, new_id,
     timeout_seconds, version,
 )
 from shopeasy.models import Order
 from shopeasy.telemetry import configure as configure_telemetry
 
-configure_telemetry("checkout")
-configure_logging("checkout")
+configure_telemetry("shopeasy")
+configure_logging("shopeasy")
+from shopeasy import inventory as inventory_service
+from shopeasy import payment as payment_service
+
 log = logging.getLogger("shopeasy.checkout")
-app = FastAPI(title="ShopEasy Checkout", version=version())
+app = FastAPI(title="ShopEasy Monolith", version=version())
 app.add_middleware(RequestContextMiddleware)
+app.include_router(inventory_service.router)
+app.include_router(payment_service.router)
 requests = Counter("shopeasy_checkout_requests_total", "Checkout requests", ["result"])
-CACHE_REQUESTS = Counter("shopeasy_checkout_cache_requests_total", "Checkout advisory cache lookups", ["result"])
-ROUNDING_DRIFTS = Counter("shopeasy_checkout_currency_rounding_drifts_total", "Checkout totals that differ from the normal half-up tax calculation")
 RECONCILIATIONS = Counter("shopeasy_checkout_payment_reconciliations_total", "Payment outcomes reconciled", ["result"])
 duration = Histogram("shopeasy_checkout_duration_seconds", "Checkout duration")
 DB_DURATION = Histogram("shopeasy_checkout_database_operation_duration_seconds", "Checkout database operation duration", ["operation"])
+DB_POOL_CHECKED_OUT = Gauge("shopeasy_database_pool_checked_out", "ShopEasy database connections currently checked out")
+DB_POOL_CHECKED_OUT.set_function(lambda: engine.pool.checkedout())
+DB_POOL_SIZE = Gauge("shopeasy_database_pool_size", "Configured ShopEasy database connection pool size")
+DB_POOL_SIZE.set(DATABASE_POOL_SIZE)
 app.mount("/metrics", make_asgi_app())
 APP_INFO = Info("shopeasy_checkout_build", "Checkout service build metadata")
 APP_INFO.info({"version": version()})
 FastAPIInstrumentor.instrument_app(app)
-HTTPXClientInstrumentor().instrument()
-
-PAYMENT_TIMEOUT = httpx.Timeout(
-    connect=timeout_seconds("SHOP_PAYMENT_CONNECT_TIMEOUT_SECONDS", 2.0),
-    read=timeout_seconds("SHOP_PAYMENT_READ_TIMEOUT_SECONDS", 3.0),
-    write=timeout_seconds("SHOP_PAYMENT_WRITE_TIMEOUT_SECONDS", 2.0),
-    pool=timeout_seconds("SHOP_PAYMENT_POOL_TIMEOUT_SECONDS", 1.0),
-)
-INVENTORY_TIMEOUT = httpx.Timeout(
-    connect=timeout_seconds("SHOP_INVENTORY_CONNECT_TIMEOUT_SECONDS", 2.0),
-    read=timeout_seconds("SHOP_INVENTORY_READ_TIMEOUT_SECONDS", 4.0),
-    write=timeout_seconds("SHOP_INVENTORY_WRITE_TIMEOUT_SECONDS", 2.0),
-    pool=timeout_seconds("SHOP_INVENTORY_POOL_TIMEOUT_SECONDS", 1.0),
-)
 PAYMENT_RECONCILIATION_GRACE = timeout_seconds("SHOP_PAYMENT_RECONCILIATION_GRACE_SECONDS", 45.0, maximum=600.0)
 PAYMENT_RECONCILIATION_POLL = timeout_seconds("SHOP_PAYMENT_RECONCILIATION_POLL_SECONDS", 2.0, maximum=60.0)
-INTERNAL_CLIENT = httpx.Client(
-    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0)
-)
 _reconciler_stop = threading.Event()
 _reconciler_thread: threading.Thread | None = None
+tracer = trace.get_tracer("shopeasy.checkout")
 
 
 class CheckoutRequest(BaseModel):
@@ -68,36 +57,12 @@ class CheckoutRequest(BaseModel):
     quantity: int = Field(gt=0, le=10)
 
 
-def calculate_total(unit_price: float, quantity: int, *, injected_rounding_defect: bool = False) -> Decimal:
+def calculate_total(unit_price: float, quantity: int) -> Decimal:
     subtotal = Decimal(str(unit_price)) * quantity
     rounded_subtotal = subtotal.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     tax = (rounded_subtotal * Decimal("0.0875")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = rounded_subtotal + tax
-    if injected_rounding_defect:
-        unit_tax = (Decimal(str(unit_price)) * Decimal("0.0875")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        total = subtotal + unit_tax * quantity
     return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
-def _timeout_phase(exc: Exception) -> str:
-    if isinstance(exc, httpx.PoolTimeout):
-        return "pool"
-    if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
-        return "connect"
-    if isinstance(exc, httpx.WriteTimeout):
-        return "write"
-    if isinstance(exc, httpx.ReadTimeout):
-        return "read"
-    return "request"
-
-
-def _timeout_budget(exc: Exception, configured: httpx.Timeout) -> float:
-    return {
-        "pool": configured.pool,
-        "connect": configured.connect,
-        "write": configured.write,
-        "read": configured.read,
-    }.get(_timeout_phase(exc), configured.read) or configured.read
 
 
 def _checkout_success(order_id: str, body: CheckoutRequest, total: Decimal, payment_id: str | None):
@@ -115,28 +80,31 @@ def _mark_inventory_failed(order_id: str) -> None:
 
 
 def release_reservation(order_id: str, sku: str, quantity: int) -> bool:
-    """Ask Inventory to release once; its durable reservation row enforces idempotency."""
+    """Release stock in-process; the durable reservation row enforces idempotency."""
     try:
-        response = INTERNAL_CLIENT.post(
-            os.getenv("INVENTORY_URL", "http://inventory:8003") + "/release",
-            json={"sku": sku, "quantity": quantity, "order_id": order_id},
-            headers=context_headers(), timeout=INVENTORY_TIMEOUT,
+        response = inventory_service.release(
+            inventory_service.Reservation(sku=sku, quantity=quantity, order_id=order_id)
         )
-        if response.status_code == 409:
+        return bool(response.get("released"))
+    except HTTPException as exc:
+        if exc.status_code == 409:
             log.error("inventory compensation was rejected", extra={
                 "event_name": "inventory.compensation.failed", "order_id": order_id,
                 "sku": sku, "quantity": quantity, "downstream": "inventory",
-                "error_type": "HTTPStatusError", "error_code": "409",
+                "error_type": "HTTPException", "error_code": "409",
             })
             return False
-        response.raise_for_status()
-        return bool(response.json().get("released"))
-    except httpx.HTTPError as exc:
+        log.error("inventory compensation failed", extra={
+            "event_name": "inventory.compensation.failed", "order_id": order_id,
+            "sku": sku, "quantity": quantity, "downstream": "inventory",
+            "error_type": "HTTPException", "error_code": str(exc.status_code),
+        })
+        return False
+    except Exception as exc:
         log.error("inventory compensation request failed", extra={
             "event_name": "inventory.compensation.failed", "order_id": order_id,
             "sku": sku, "quantity": quantity, "downstream": "inventory",
-            "error_type": type(exc).__name__, "timeout_phase": _timeout_phase(exc),
-            "configured_timeout_ms": round(_timeout_budget(exc, INVENTORY_TIMEOUT) * 1000, 1),
+            "error_type": type(exc).__name__,
         })
         return False
 
@@ -249,33 +217,24 @@ def startup() -> None:
 @app.on_event("shutdown")
 def shutdown() -> None:
     _reconciler_stop.set()
-    INTERNAL_CLIENT.close()
 
 
 @app.get("/health")
 def health():
-    return dependency_health("checkout")
+    return dependency_health("shopeasy")
 
 
 @app.post("/checkout")
 def checkout(body: CheckoutRequest):
-    with duration.time():
+    with tracer.start_as_current_span("checkout.process"), duration.time():
         order_id = new_id()
         try:
-            # Advisory cache work happens outside the short database transaction.
-            try:
-                if fault_is("redis_latency"):
-                    maybe_delay(0.45)
-                CACHE_REQUESTS.labels("hit" if cache.get(f"inventory:{body.sku}") else "miss").inc()
-            except Exception as exc:
-                CACHE_REQUESTS.labels("error").inc()
-                log.warning("inventory cache unavailable", extra={"sku": body.sku, "error_type": type(exc).__name__})
-
+            if fault_is("checkout_exception"):
+                raise RuntimeError("controlled checkout failure")
             db_started = time.monotonic()
             with Session.begin() as db:
                 try:
-                    # Bound table-lock waits during the database_lock demo and real contention.
-                    db.execute(text("SET LOCAL lock_timeout = '3s'"))
+                    db.execute(text("SET LOCAL lock_timeout = '5s'"))
                     item = db.execute(text("SELECT sku,unit_price FROM inventory WHERE sku=:sku"), {"sku": body.sku}).mappings().first()
                 except SQLAlchemyError as exc:
                     elapsed = time.monotonic() - db_started
@@ -288,72 +247,62 @@ def checkout(body: CheckoutRequest):
                 DB_DURATION.labels("select_inventory").observe(elapsed)
                 if item is None:
                     raise HTTPException(404, "Product not found")
-                defective = fault_is("rounding_regression")
-                total = calculate_total(item["unit_price"], body.quantity, injected_rounding_defect=defective)
-                expected_total = calculate_total(item["unit_price"], body.quantity)
-                if defective and total != expected_total:
-                    ROUNDING_DRIFTS.inc()
-                    log.warning("checkout total differs from standard currency rounding", extra={"event_name": "checkout.currency.rounding_drift", "sku": body.sku, "quantity": body.quantity, "amount": float(total), "error_code": "rounding_drift"})
+                total = calculate_total(item["unit_price"], body.quantity)
                 db.add(Order(id=order_id, sku=body.sku, quantity=body.quantity, total=float(total), status="pending"))
 
             inventory_started = time.monotonic()
             try:
-                inventory_response = INTERNAL_CLIENT.post(
-                    os.getenv("INVENTORY_URL", "http://inventory:8003") + "/reserve",
-                    json={"sku": body.sku, "quantity": body.quantity, "order_id": order_id},
-                    headers=context_headers(), timeout=INVENTORY_TIMEOUT,
-                )
-            except httpx.HTTPError as exc:
+                with tracer.start_as_current_span("inventory.reserve"):
+                    inventory_service.reserve(
+                        inventory_service.Reservation(sku=body.sku, quantity=body.quantity, order_id=order_id)
+                    )
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    _mark_inventory_failed(order_id)
+                    requests.labels("out_of_stock").inc()
+                    raise
                 _mark_inventory_failed(order_id)
                 release_reservation(order_id, body.sku, body.quantity)
-                log.error("inventory dependency request failed", extra={"event_name": "inventory.dependency.failed", "order_id": order_id, "sku": body.sku, "downstream": "inventory", "error_type": type(exc).__name__, "timeout_phase": _timeout_phase(exc), "configured_timeout_ms": round(_timeout_budget(exc, INVENTORY_TIMEOUT) * 1000, 1), "elapsed_ms": round((time.monotonic() - inventory_started) * 1000, 2)})
+                log.error("inventory operation failed", extra={"event_name": "inventory.operation.failed", "order_id": order_id, "sku": body.sku, "downstream": "inventory", "error_type": "HTTPException", "error_code": str(exc.status_code), "elapsed_ms": round((time.monotonic() - inventory_started) * 1000, 2)})
                 requests.labels("dependency_error").inc()
-                raise HTTPException(503, "Inventory is temporarily unavailable") from exc
-            if inventory_response.status_code == 409:
-                _mark_inventory_failed(order_id)
-                requests.labels("out_of_stock").inc()
-                raise HTTPException(409, "Insufficient inventory")
-            if inventory_response.status_code >= 400:
+                raise HTTPException(503, "Inventory operation failed") from exc
+            except Exception as exc:
                 _mark_inventory_failed(order_id)
                 release_reservation(order_id, body.sku, body.quantity)
-                log.error("inventory dependency returned an error", extra={"event_name": "inventory.dependency.failed", "order_id": order_id, "sku": body.sku, "downstream": "inventory", "error_type": "HTTPStatusError", "error_code": str(inventory_response.status_code), "elapsed_ms": round((time.monotonic() - inventory_started) * 1000, 2)})
+                log.error("inventory operation failed", extra={"event_name": "inventory.operation.failed", "order_id": order_id, "sku": body.sku, "downstream": "inventory", "error_type": type(exc).__name__, "elapsed_ms": round((time.monotonic() - inventory_started) * 1000, 2)})
                 requests.labels("dependency_error").inc()
-                raise HTTPException(503, "Inventory is temporarily unavailable")
+                raise HTTPException(503, "Inventory operation failed") from exc
 
             payment_started = time.monotonic()
             try:
-                response = INTERNAL_CLIENT.post(
-                    os.getenv("PAYMENT_URL", "http://payment:8002") + "/charge",
-                    json={"order_id": order_id, "amount": float(total)},
-                    headers=context_headers(), timeout=PAYMENT_TIMEOUT,
-                )
-            except httpx.HTTPError as exc:
-                state, payment_id = reconcile_payment_state(order_id)
+                with tracer.start_as_current_span("payment.authorize"):
+                    payload = payment_service.charge(
+                        payment_service.Charge(order_id=order_id, amount=float(total))
+                    )
+            except HTTPException as exc:
+                state, payment_id = reconcile_payment_state(order_id, definitive_failure=exc.status_code in {404, 409, 422, 502})
                 elapsed_ms = round((time.monotonic() - payment_started) * 1000, 2)
                 if state == "paid":
                     return _checkout_success(order_id, body, total, payment_id)
                 if state in {"payment_failed", "cancelled", "inventory_failed"}:
                     release_reservation(order_id, body.sku, body.quantity)
-                    log.error("payment definitively failed", extra={"event_name": "payment.dependency.failed", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": type(exc).__name__, "timeout_phase": _timeout_phase(exc), "configured_timeout_ms": round(_timeout_budget(exc, PAYMENT_TIMEOUT) * 1000, 1), "elapsed_ms": elapsed_ms, "payment_status": state})
+                    log.error("payment operation failed", extra={"event_name": "payment.operation.failed", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": "HTTPException", "error_code": str(exc.status_code), "elapsed_ms": elapsed_ms, "payment_status": state})
                     requests.labels("dependency_error").inc()
-                    raise HTTPException(503, "Payment is temporarily unavailable") from exc
-                log.warning("payment outcome requires reconciliation", extra={"event_name": "payment.outcome.unknown", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": type(exc).__name__, "timeout_phase": _timeout_phase(exc), "configured_timeout_ms": round(_timeout_budget(exc, PAYMENT_TIMEOUT) * 1000, 1), "elapsed_ms": elapsed_ms, "payment_status": state})
+                    raise HTTPException(503, "Payment operation failed") from exc
+                log.warning("payment outcome requires reconciliation", extra={"event_name": "payment.outcome.unknown", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": "HTTPException", "error_code": str(exc.status_code), "elapsed_ms": elapsed_ms, "payment_status": state})
                 requests.labels("reconciliation_pending").inc()
                 return JSONResponse(status_code=202, content={"order_id": order_id, "amount": float(total), "status": "awaiting_reconciliation"})
-
-            if response.status_code >= 400:
-                state, payment_id = reconcile_payment_state(order_id, definitive_failure=response.status_code in {404, 409, 422, 502})
+            except Exception as exc:
+                state, payment_id = reconcile_payment_state(order_id)
                 if state == "paid":
                     return _checkout_success(order_id, body, total, payment_id)
+                log.error("payment operation outcome is uncertain", extra={"event_name": "payment.outcome.unknown", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": type(exc).__name__, "elapsed_ms": round((time.monotonic() - payment_started) * 1000, 2), "payment_status": state})
                 if state in {"payment_failed", "cancelled", "inventory_failed"}:
                     release_reservation(order_id, body.sku, body.quantity)
-                    log.error("payment dependency returned a definitive failure", extra={"event_name": "payment.dependency.failed", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": "HTTPStatusError", "error_code": str(response.status_code), "elapsed_ms": round((time.monotonic() - payment_started) * 1000, 2), "payment_status": state})
                     requests.labels("dependency_error").inc()
-                    raise HTTPException(503, "Payment is temporarily unavailable")
-                log.warning("payment response could not be reconciled yet", extra={"event_name": "payment.outcome.unknown", "order_id": order_id, "sku": body.sku, "downstream": "payment", "error_type": "HTTPStatusError", "error_code": str(response.status_code), "elapsed_ms": round((time.monotonic() - payment_started) * 1000, 2), "payment_status": state})
+                    raise HTTPException(503, "Payment operation failed") from exc
                 requests.labels("reconciliation_pending").inc()
                 return JSONResponse(status_code=202, content={"order_id": order_id, "amount": float(total), "status": "awaiting_reconciliation"})
-            payload = response.json()
             if payload.get("status") != "succeeded":
                 state, payment_id = reconcile_payment_state(order_id)
                 if state == "paid":

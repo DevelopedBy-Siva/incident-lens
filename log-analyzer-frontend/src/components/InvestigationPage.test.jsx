@@ -58,14 +58,6 @@ function buildInv028Payload() {
     diagnosis_status: "supported",
     telemetry_source: "grafana_mcp",
     langsmith_trace_url: "https://smith.langchain.com/o/demo/projects/p/shopeasy/r/trace-028",
-    linked_pr: {
-      pr_number: 42,
-      title: "Release checkout DB session on exception",
-      repo: "shopeasy/checkout-service",
-      status: "Draft",
-      tests_status: "Unit tests passed (18/18)",
-      url: "https://github.com/shopeasy/checkout-service/pull/42",
-    },
     metrics: {
       provider: "groq",
       model_name: "openai/gpt-oss-120b",
@@ -180,18 +172,13 @@ describe("InvestigationPage tabs, blocked SQL audit, and LangSmith trace", () =>
     );
   });
 
-  test("renders Remediation tab with linked draft PR details", async () => {
+  test("renders recommendations and does not surface legacy pull request metadata", async () => {
     render(<InvestigationPage />);
 
     expect(await screen.findByText(/INC-1042 \/ INV-028/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Remediation" }));
-    expect(screen.getByText("Recommended resolution")).toBeInTheDocument();
-    expect(
-      screen.getByText(/Draft PR #42 — Release checkout DB session on exception/i)
-    ).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Review on GitHub/i })).toHaveAttribute(
-      "href",
-      "https://github.com/shopeasy/checkout-service/pull/42"
-    );
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
+    expect(screen.getByText("Recommended next steps")).toBeInTheDocument();
+    expect(screen.queryByText(/Draft PR/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Review on GitHub/i })).not.toBeInTheDocument();
   });
 });

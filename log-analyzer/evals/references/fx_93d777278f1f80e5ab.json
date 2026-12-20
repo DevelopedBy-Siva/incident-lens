@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_93d777278f1f80e5ab",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Sequential scans increase query time",
+  "reference_root_cause": "Missing usable index for frequently filtered category",
+  "acceptable_equivalents": "unindexed category filter; missing supporting index",
+  "unsupported_or_alternative": "Network latency unsupported by DB span dominance",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:0617f1b82d0bb84ba2"
+}

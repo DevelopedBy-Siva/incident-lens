@@ -87,7 +87,7 @@ def default_model_for_provider(provider: str | None) -> str:
     return SUPPORTED_PROJECT_LLM_PROVIDERS[normalized]["default_model"]
 
 
-def extract_project_llm_providers(cfg: dict[str, Any] | None) -> dict[str, dict[str, str]]:
+def extract_project_llm_providers(cfg: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     """Return isolated per-provider {model, api_key} entries from ProjectIntegration.config_json."""
     raw = dict(cfg or {})
     legacy_raw_provider = str(raw.get("provider") or DEFAULT_LLM_PROVIDER).strip().lower()
@@ -96,7 +96,7 @@ def extract_project_llm_providers(cfg: dict[str, Any] | None) -> dict[str, dict[
     legacy_key = str(raw.get("api_key") or "").strip()
 
     stored_providers = raw.get("providers") if isinstance(raw.get("providers"), dict) else {}
-    result: dict[str, dict[str, str]] = {}
+    result: dict[str, dict[str, Any]] = {}
     for prov_id, meta in SUPPORTED_PROJECT_LLM_PROVIDERS.items():
         entry = stored_providers.get(prov_id) if isinstance(stored_providers.get(prov_id), dict) else {}
         model = str(entry.get("model") or "").strip()
@@ -105,7 +105,14 @@ def extract_project_llm_providers(cfg: dict[str, Any] | None) -> dict[str, dict[
             model = legacy_model
         if not api_key and prov_id == legacy_provider and legacy_key and prov_id not in stored_providers:
             api_key = legacy_key
-        prov_out: dict[str, str] = {"model": model or meta["default_model"]}
+        prov_out: dict[str, Any] = {"model": model or meta["default_model"]}
+        for price_key in ("input_cost_per_1m_usd", "output_cost_per_1m_usd"):
+            try:
+                price = float(entry[price_key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if price >= 0:
+                prov_out[price_key] = price
         if api_key:
             prov_out["api_key"] = api_key
         result[prov_id] = prov_out
@@ -121,6 +128,8 @@ class LLMSettings:
     timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
     temperature: float = DEFAULT_LLM_TEMPERATURE
     max_tokens: int = DEFAULT_LLM_MAX_TOKENS
+    input_cost_per_1m_usd: float | None = None
+    output_cost_per_1m_usd: float | None = None
     api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:

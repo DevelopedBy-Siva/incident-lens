@@ -1,0 +1,40 @@
+{
+  "fixture_id": "cx_23c48ec6cc8e566430",
+  "incident": {
+    "incident_id": "replay-2d29c00b48",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout returns dependency errors",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "payment dependency response HTTP 503; retries limited\nSynthetic paired control note.",
+    "placement": "dependency response text"
+  },
+  "metrics": {
+    "text": "payment 503 rate 0->60%; checkout errors rise",
+    "numeric_samples": [
+      0.0,
+      60.0
+    ]
+  },
+  "traces": {
+    "text": "payment call returns 503; local DB healthy",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "pending orders correspond to failed authorization; no charge recorded"
+  },
+  "alert": {
+    "title": "Checkout returns dependency errors",
+    "state": "firing"
+  }
+}

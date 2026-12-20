@@ -1,4 +1,4 @@
-"""API routes for managing per-project integrations (Grafana MCP, Supabase MCP, GitHub MCP, LangSmith)."""
+"""API routes for managing per-project Grafana, Supabase, and LangSmith integrations."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from app.serving.mcp_discovery import (
     discover_grafana_tools_and_datasources,
     discover_mcp_tools,
 )
-from app.serving.mcp_runtime import build_auth_headers, endpoint_for_integration, validate_github_mcp_endpoint
+from app.serving.mcp_runtime import build_auth_headers
 from app.serving.supabase_sql_policy import validate_and_normalize_supabase_config
 from app.shared.database import SessionLocal, get_db
 
@@ -49,13 +49,6 @@ INTEGRATION_CATALOG: tuple[dict[str, Any], ...] = (
         "secret_fields": ("auth_token", "auth_headers"),
     },
     {
-        "key": "github_mcp",
-        "name": "GitHub MCP",
-        "description": "Read-only application source investigation",
-        "required": False,
-        "secret_fields": ("auth_token", "auth_headers"),
-    },
-    {
         "key": "langsmith",
         "name": "LangSmith",
         "description": "Agent tracing and run visibility",
@@ -67,7 +60,6 @@ INTEGRATION_CATALOG: tuple[dict[str, Any], ...] = (
 MCP_INTEGRATION_ENDPOINTS = {
     "grafana_mcp": "mcp_endpoint",
     "supabase_mcp": "endpoint",
-    "github_mcp": "server_url",
 }
 TOOL_CATALOG_REFRESH_SECONDS = 300
 
@@ -142,17 +134,6 @@ def _refresh_tool_catalog(row: ProjectIntegration) -> str | None:
             config["server_tool_names"] = []
             row.config_json = config
             return error
-    if row.integration_type == "github_mcp":
-        try:
-            endpoint = endpoint_for_integration(row)
-            config["read_only"] = True
-        except Exception:
-            error = "GitHub MCP must use the official hosted read-only repos endpoint."
-            config["tools_discovery_error"] = error
-            config["server_tool_names"] = []
-            row.config_json = config
-            return error
-
     try:
         if row.integration_type == "grafana_mcp":
             discovered, data_sources = discover_grafana_tools_and_datasources(
@@ -321,7 +302,7 @@ def _build_view(
     for sf in meta["secret_fields"]:
         config[sf] = _mask_secret(stored.get(sf), t)
 
-    if key in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
+    if key in {"grafana_mcp", "supabase_mcp"}:
         discovered_tools = stored.get("tools") if stored.get("tools_source") == "mcp_discovery" else []
         config["tools"] = sanitize_mcp_tools_for_storage(
             key, discovered_tools, stored.get("authorized_mcp_tools") or []
@@ -367,24 +348,6 @@ def _build_view(
             and row.enabled
             and stored.get("endpoint")
             and stored.get("project_ref")
-            and stored.get("tools_source") == "mcp_discovery"
-            and not stored.get("tools_discovery_error")
-        )
-    elif key == "github_mcp":
-        repos = config.get("repositories") or []
-        config["repositories"] = repos
-        config.setdefault("server_url", "https://api.githubcopilot.com/mcp/x/repos/readonly")
-        config.setdefault("repository_owner", "")
-        config.setdefault("repository_name", "")
-        config.setdefault("authorized_ref", config.get("base_branch", ""))
-        config.setdefault("authorized_refs", [config.get("authorized_ref")] if config.get("authorized_ref") else [])
-        config.setdefault("source_directories", [])
-        connected = bool(
-            row
-            and row.enabled
-            and config.get("server_url")
-            and (config.get("repository_owner") and config.get("repository_name") or repos)
-            and stored.get("auth_token")
             and stored.get("tools_source") == "mcp_discovery"
             and not stored.get("tools_discovery_error")
         )
@@ -572,39 +535,6 @@ def update_integration(
         merged.pop("tracing_enabled", None)
         merged.pop("evaluations_enabled", None)
 
-    if integration_key == "github_mcp" and isinstance(merged.get("repositories"), str):
-        merged["repositories"] = [
-            r.strip() for r in merged["repositories"].split(",") if r.strip()
-        ]
-    if integration_key == "github_mcp":
-        merged.setdefault("server_url", "https://api.githubcopilot.com/mcp/x/repos/readonly")
-        for field in ("authorized_refs", "source_directories"):
-            if isinstance(merged.get(field), str):
-                merged[field] = [item.strip() for item in merged[field].split(",") if item.strip()]
-        if merged.get("authorized_ref") and not merged.get("authorized_refs"):
-            merged["authorized_refs"] = [merged["authorized_ref"]]
-        owner = str(merged.get("repository_owner") or "").strip()
-        name = str(merged.get("repository_name") or "").strip()
-        if owner and name:
-            merged["repositories"] = [f"{owner}/{name}"]
-        endpoint = str(merged.get("server_url") or "").strip()
-        try:
-            merged["server_url"] = validate_github_mcp_endpoint(endpoint)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="GitHub MCP must use the official hosted read-only endpoint.") from exc
-        if str(merged.get("read_only", "true")).lower() in {"false", "0", "no", "off"}:
-            raise HTTPException(status_code=422, detail="GitHub MCP is read-only and cannot be configured for writes.")
-        merged["read_only"] = True
-        if owner and name:
-            if not all(__import__("re").fullmatch(r"[A-Za-z0-9_.-]{1,100}", part) for part in (owner, name)):
-                raise HTTPException(status_code=422, detail="Invalid authorized GitHub repository owner or name.")
-        else:
-            raise HTTPException(status_code=422, detail="Authorized GitHub repository owner and name are required.")
-        if not merged.get("authorized_ref") or not merged.get("authorized_refs"):
-            raise HTTPException(status_code=422, detail="At least one authorized branch or reference is required.")
-        if not merged.get("source_directories"):
-            raise HTTPException(status_code=422, detail="At least one authorized source-code directory is required.")
-
     if integration_key in MCP_INTEGRATION_ENDPOINTS:
         requested = body.config.get("authorized_mcp_tools", existing_cfg.get("authorized_mcp_tools", []))
         if not isinstance(requested, list):
@@ -614,11 +544,10 @@ def update_integration(
     if integration_key == "langsmith" and body.enabled:
         _verify_langsmith_connection(merged)
 
-    if integration_key in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
+    if integration_key in {"grafana_mcp", "supabase_mcp"}:
         endpoint_field = {
             "grafana_mcp": "mcp_endpoint",
             "supabase_mcp": "endpoint",
-            "github_mcp": "server_url",
         }[integration_key]
         connection_changed = (
             str(existing_cfg.get(endpoint_field) or "").strip()
@@ -769,20 +698,6 @@ def verify_integration(
             "message": f"Connected to Supabase MCP ({validated['project_ref']}) and discovered {len(discovered)} tool(s).",
             "discovered_tool_count": len(discovered),
         }
-
-    if integration_key == "github_mcp":
-        endpoint = str(merged.get("server_url") or "https://api.githubcopilot.com/mcp/x/repos/readonly").strip()
-        if not merged.get("repository_owner") or not merged.get("repository_name") or not merged.get("auth_token"):
-            raise HTTPException(
-                status_code=422,
-                detail="Configure one authorized repository and provide a fine-grained GitHub token.",
-            )
-        try:
-            endpoint = validate_github_mcp_endpoint(endpoint)
-            tools = discover_mcp_tools(endpoint, str(merged.get("auth_token") or ""), headers=build_auth_headers(merged, "github_mcp"))
-        except (MCPDiscoveryError, ValueError) as exc:
-            raise HTTPException(status_code=502, detail="GitHub MCP connection or tool discovery failed. Check the endpoint and read permissions.") from exc
-        return {"valid": True, "message": f"Authenticated GitHub MCP connection verified; discovered {len(tools)} remote tool(s)."}
 
     if integration_key == "langsmith":
         if not merged.get("api_key") or not merged.get("project"):

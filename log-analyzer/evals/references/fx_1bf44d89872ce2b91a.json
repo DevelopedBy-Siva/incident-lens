@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_1bf44d89872ce2b91a",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Existing reservations consume available stock",
+  "reference_root_cause": "All on-hand stock is already reserved",
+  "acceptable_equivalents": "reservation-based availability exhausted",
+  "unsupported_or_alternative": "Database inconsistency not established; catalog on_hand differs from available",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:16900f1fc6deb50c2b"
+}

@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_fa722b7e5a08d12701",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Authentication rejects expired credentials",
+  "reference_root_cause": "Expired client authentication tokens",
+  "acceptable_equivalents": "expired session/token",
+  "unsupported_or_alternative": "DB user deletion contradicted by active users",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:5580a67cfa312fc7b7"
+}

@@ -24,6 +24,7 @@ from app.serving.deterministic_investigator import run_deterministic_investigati
 from app.serving.evidence_provider import GrafanaLiveProvider, resolve_project_grafana_config
 from app.serving.mcp_guardrails import (
     DEFAULT_MAX_DAILY_INVESTIGATIONS_PER_PROJECT,
+    DEFAULT_MAX_TOTAL_TOKENS,
     ToolAuthorizationContext,
 )
 from app.serving.mcp_runtime import MCPSessionPool
@@ -48,7 +49,7 @@ from app.shared.llm import (
     normalize_llm_error,
     provider_env_api_key,
 )
-from app.shared.pricing import estimate_model_cost_usd
+from app.shared.pricing import ModelPricing, estimate_model_cost_usd
 from app.shared.schemas import EvidenceRecord, ExecutionStatus, IncidentInput, InvestigationReport
 
 logger = logging.getLogger(__name__)
@@ -485,6 +486,10 @@ def _resolve_project_llm_settings(db: Session, project: Project) -> tuple[bool, 
         entry = providers_map.get(provider) or {}
         model = str(entry.get("model") or default_model_for_provider(provider)).strip()
         api_key = str(entry.get("api_key") or "").strip()
+        price_kwargs = {
+            "input_cost_per_1m_usd": entry.get("input_cost_per_1m_usd"),
+            "output_cost_per_1m_usd": entry.get("output_cost_per_1m_usd"),
+        }
         mode = str(cfg.get("access_mode") or ("custom" if api_key else "platform")).lower()
         env_timeout = env_llm_timeout_seconds()
         timeout_kwargs = {"timeout_seconds": env_timeout} if env_timeout is not None else {}
@@ -493,6 +498,7 @@ def _resolve_project_llm_settings(db: Session, project: Project) -> tuple[bool, 
                 provider=provider,
                 model=model,
                 api_key=api_key,
+                **price_kwargs,
                 **timeout_kwargs,
             )
         env_key = provider_env_api_key(provider)
@@ -501,9 +507,16 @@ def _resolve_project_llm_settings(db: Session, project: Project) -> tuple[bool, 
                 provider=provider,
                 model=model,
                 api_key=env_key,
+                **price_kwargs,
                 **timeout_kwargs,
             )
-        return False, LLMSettings(provider=provider, model=model, api_key=None, **timeout_kwargs)
+        return False, LLMSettings(
+            provider=provider,
+            model=model,
+            api_key=None,
+            **price_kwargs,
+            **timeout_kwargs,
+        )
     if has_llm_credentials():
         return True, configured_llm_settings()
     return False, None
@@ -537,6 +550,7 @@ class _LiveInvestigationEventAdapter:
         started_monotonic: float,
         resolved_workflow: str,
         llm_settings: LLMSettings | None,
+        max_total_tokens: int,
         extra_secrets: Sequence[str] = (),
     ) -> None:
         self.db = db
@@ -549,6 +563,7 @@ class _LiveInvestigationEventAdapter:
         self.current_stage: str = initial_steps[-1]["stage"] if initial_steps else "queued"
         self.latest_error: str | None = None
         self.started_monotonic = started_monotonic
+        self.llm_settings = llm_settings
         self.model_name: str | None = (
             "deterministic"
             if resolved_workflow == "deterministic"
@@ -559,6 +574,7 @@ class _LiveInvestigationEventAdapter:
             if resolved_workflow == "deterministic"
             else (llm_settings.provider if llm_settings else None)
         )
+        self.max_total_tokens = max_total_tokens
         self.input_tokens = 0
         self.output_tokens = 0
         self.reasoning_tokens = 0
@@ -743,6 +759,7 @@ class _LiveInvestigationEventAdapter:
             "reasoning_tokens": self.reasoning_tokens,
             "cached_tokens": self.cached_tokens,
             "total_tokens": self.total_tokens,
+            "max_total_tokens": self.max_total_tokens,
             "latency_ms": round((perf_counter() - self.started_monotonic) * 1000.0, 3),
             "model_name": self.model_name,
             "provider": self.provider,
@@ -752,6 +769,16 @@ class _LiveInvestigationEventAdapter:
                 model_name=self.model_name,
                 input_tokens=self.input_tokens,
                 output_tokens=self.output_tokens,
+                custom_pricing=(
+                    ModelPricing(
+                        input_per_1m_usd=self.llm_settings.input_cost_per_1m_usd,
+                        output_per_1m_usd=self.llm_settings.output_cost_per_1m_usd,
+                    )
+                    if self.llm_settings
+                    and self.llm_settings.input_cost_per_1m_usd is not None
+                    and self.llm_settings.output_cost_per_1m_usd is not None
+                    else None
+                ),
             ),
         }
 
@@ -893,13 +920,27 @@ def run_incident_investigation_sync(
         integrations=integrations,
         allowed_services=allowed_services,
         strict_mcp_intersection=any(
-            row.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+            row.integration_type in {"grafana_mcp", "supabase_mcp"}
             and row.enabled
             for row in integrations
         ),
     )
 
     llm_ready, llm_settings = _resolve_project_llm_settings(db, project)
+    llm_integration = next(
+        (row for row in integrations if row.integration_type == "llm_provider"),
+        None,
+    )
+    try:
+        max_total_tokens = int(
+            (llm_integration.config_json or {}).get("max_total_tokens")
+            if llm_integration
+            else DEFAULT_MAX_TOTAL_TOKENS
+        )
+    except (TypeError, ValueError):
+        max_total_tokens = DEFAULT_MAX_TOTAL_TOKENS
+    if max_total_tokens < 1_000 or max_total_tokens > 200_000:
+        max_total_tokens = DEFAULT_MAX_TOTAL_TOKENS
     resolved_workflow = workflow
 
     display_id = _next_display_id(db, project.id)
@@ -993,6 +1034,7 @@ def run_incident_investigation_sync(
                 "code_revision": code_revision,
                 "code_dirty": code_dirty,
                 "estimated_cost_usd": None,
+            "max_total_tokens": max_total_tokens,
             },
             started_at=now,
             finished_at=now,
@@ -1074,6 +1116,7 @@ def run_incident_investigation_sync(
         started_monotonic=started_monotonic,
         resolved_workflow=resolved_workflow,
         llm_settings=llm_settings,
+        max_total_tokens=max_total_tokens,
         extra_secrets=extra_secrets,
     )
 
@@ -1101,11 +1144,10 @@ def run_incident_investigation_sync(
                 mcp_rows = [
                     integration for integration in integrations
                     if integration.enabled
-                    and integration.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+                    and integration.integration_type in {"grafana_mcp", "supabase_mcp"}
                     and str((integration.config_json or {}).get({
                         "grafana_mcp": "mcp_endpoint",
                         "supabase_mcp": "endpoint",
-                        "github_mcp": "server_url",
                     }[integration.integration_type]) or "").strip()
                 ]
                 if mcp_rows:
@@ -1114,6 +1156,7 @@ def run_incident_investigation_sync(
                             provider,
                             investigation_id=row.id,
                             settings=llm_settings,
+                            max_total_tokens=max_total_tokens,
                             auth_context=auth_context,
                             mcp_runtime=mcp_runtime,
                             mcp_integrations=mcp_rows,
@@ -1125,6 +1168,7 @@ def run_incident_investigation_sync(
                         provider,
                         investigation_id=row.id,
                         settings=llm_settings,
+                        max_total_tokens=max_total_tokens,
                         auth_context=auth_context,
                         extra_secrets=extra_secrets,
                         on_event=adapter,
@@ -1191,11 +1235,23 @@ def run_incident_investigation_sync(
         metrics_dict["code_dirty"] = code_dirty
     if not metrics_dict.get("latency_ms"):
         metrics_dict["latency_ms"] = round((perf_counter() - started_monotonic) * 1000.0, 3)
-    if metrics_dict.get("estimated_cost_usd") is None:
+    metrics_dict["max_total_tokens"] = max_total_tokens
+    custom_pricing = (
+        ModelPricing(
+            input_per_1m_usd=llm_settings.input_cost_per_1m_usd,
+            output_per_1m_usd=llm_settings.output_cost_per_1m_usd,
+        )
+        if llm_settings
+        and llm_settings.input_cost_per_1m_usd is not None
+        and llm_settings.output_cost_per_1m_usd is not None
+        else None
+    )
+    if custom_pricing is not None or metrics_dict.get("estimated_cost_usd") is None:
         metrics_dict["estimated_cost_usd"] = estimate_model_cost_usd(
             model_name=metrics_dict.get("model_name"),
             input_tokens=metrics_dict.get("input_tokens") or 0,
             output_tokens=metrics_dict.get("output_tokens") or 0,
+            custom_pricing=custom_pricing,
         )
 
     final_exec_status = (

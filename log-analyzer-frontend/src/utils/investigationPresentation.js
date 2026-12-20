@@ -662,14 +662,12 @@ function classifyTelemetryCapability(text) {
   const hasTraces = /\btraces?\b|\bspans?\b|\bget_traces\b/.test(lower);
   const hasDeploys = /\bdeployments?\b|\bget_deployments\b/.test(lower);
   const hasDb = /\bget_connection_stats\b|\bget_lock_waits\b|\bget_slow_queries\b|\bdatabase\b/.test(lower);
-  const hasCode = /\bget_file_contents\b|\blist_commits\b|\bsource code\b/.test(lower);
 
   const hits = [
     hasMetrics ? "metrics" : null,
     hasTraces ? "traces" : null,
     hasDeploys ? "deployments" : null,
     hasDb ? "database" : null,
-    hasCode ? "source_code" : null,
   ].filter(Boolean);
 
   // Only assign to a capability group when it unambiguously targets one capability
@@ -1067,8 +1065,6 @@ const TOOL_INTEGRATION_GUESS = {
   get_connection_stats: "supabase_mcp",
   get_lock_waits: "supabase_mcp",
   get_slow_queries: "supabase_mcp",
-  list_commits: "github_mcp",
-  get_file_contents: "github_mcp",
 };
 
 const TRANSPORT_DISPLAY = {
@@ -1093,8 +1089,6 @@ export function normalizeToolExecution(item, detail, refsByRawId) {
       ? "Grafana"
       : integKey === "supabase_mcp"
       ? "Supabase"
-      : integKey === "github_mcp"
-      ? "GitHub"
       : "Integration");
   const transportKey = item?.transport || transportInfo.transport || "unknown";
   const transportLabel = TRANSPORT_DISPLAY[transportKey] || null;

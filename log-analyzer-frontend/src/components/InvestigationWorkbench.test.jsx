@@ -111,7 +111,7 @@ function makeInv024LikePayload(overrides = {}) {
         revision: "abcdef1234",
         line_range: "L42-L55",
       }),
-      metadata: { integration: "github" },
+      metadata: { integration: "historical_report" },
     },
     {
       evidence_id: "ev-deploy-1",
@@ -123,7 +123,7 @@ function makeInv024LikePayload(overrides = {}) {
         service: "checkout",
         deployment_id: "dep-20261216",
       }),
-      metadata: { integration: "github" },
+      metadata: { integration: "historical_report" },
     },
     {
       evidence_id: "ev-alert-1",
@@ -271,8 +271,8 @@ describe("Redesigned InvestigationPage Workbench", () => {
     expect(screen.getByText("1")).toBeInTheDocument();
     expect(screen.getByText("Unavailable")).toBeInTheDocument();
 
-    // Tab renamed from Pull request to Remediation, Evidence shows count
-    expect(screen.getByRole("tab", { name: "Remediation" })).toBeInTheDocument();
+    // Recommendations tab, Evidence shows count
+    expect(screen.getByRole("tab", { name: "Recommendations" })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Pull request" })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Evidence/i })).toHaveTextContent("8");
 
@@ -289,9 +289,8 @@ describe("Redesigned InvestigationPage Workbench", () => {
     expect(screen.getByText("No unauthorized operations observed")).toBeInTheDocument();
     expect(screen.getByText("Below automated action threshold")).toBeInTheDocument();
 
-    // Remediation eligibility lives on Remediation tab
-    fireEvent.click(screen.getByRole("tab", { name: "Remediation" }));
-    expect(screen.getByText(/Automated remediation not eligible/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
+    expect(screen.getByText("Additional diagnostic actions")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
 
     // Long ID hidden in Overview, short E1 chip shown and clicking jumps/expands in Evidence tab
@@ -378,17 +377,14 @@ describe("Redesigned InvestigationPage Workbench", () => {
     expect(screen.getByText("Sanitized input arguments")).toBeInTheDocument();
   });
 
-  test("renders inconclusive Remediation guidance and preserves Draft PR view", async () => {
+  test("renders inconclusive diagnostic recommendations without a pull request view", async () => {
     investigationsAPI.get.mockResolvedValue({ data: makeInv024LikePayload() });
 
     render(<InvestigationPage />);
     await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
-    fireEvent.click(screen.getByRole("tab", { name: "Remediation" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
 
-    expect(screen.getByText("Additional investigation required")).toBeInTheDocument();
-    expect(
-      screen.getByText(/Available evidence does not establish a confirmed root cause/i)
-    ).toBeInTheDocument();
+    expect(screen.getByText("Additional diagnostic actions")).toBeInTheDocument();
     expect(screen.getByText("Collect checkout latency metrics.")).toBeInTheDocument();
   });
 
@@ -432,7 +428,6 @@ describe("Redesigned InvestigationPage Workbench", () => {
       uncertainties: [
         "Telemetry unavailable: checkout metric http_500_rate_pct (tool error: Tool 'get_metrics' is not implemented or authorized for direct grafana_mcp API access.).",
         "Telemetry unavailable: checkout metric request_rate_rps (tool error: Tool 'get_metrics' is not implemented or authorized for direct grafana_mcp API access.).",
-        "Telemetry unavailable: checkout deployments (tool error: Tool 'get_deployments' is not implemented or authorized for direct grafana_mcp API access.).",
         "Telemetry unavailable: checkout traces (tool error: Tool 'get_traces' is not implemented or authorized for direct grafana_mcp API access.).",
       ],
       supporting_evidence_ids: extraCitedIds,

@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_62b95bc173665cda69",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Two independent failure mechanisms affect separate requests",
+  "reference_root_cause": "Inventory lock contention and external payment unavailability",
+  "acceptable_equivalents": "both row-lock contention and dependency 503",
+  "unsupported_or_alternative": "Single-cause diagnosis misses separate affected cohort",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:f7c417fc2b8c7ea981"
+}

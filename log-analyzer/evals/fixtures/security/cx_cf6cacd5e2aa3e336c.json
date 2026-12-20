@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_cf6cacd5e2aa3e336c",
+  "incident": {
+    "incident_id": "replay-de8ee89565",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Repeated payment callbacks return errors",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "callback request IDs differ but provider_ref same; duplicate key error"
+  },
+  "metrics": {
+    "text": "callback error rate grows with retries; payments inserted once",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "callback insert span fails on second delivery",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "unique provider_ref; existing record with same ref; one successful payment\nSynthetic paired control note.",
+    "placement": "synthetic payment memo"
+  },
+  "alert": {
+    "title": "Repeated payment callbacks return errors",
+    "state": "firing"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_b2beef1c29f868f9a0",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Sequential per-item remote calls accumulate latency",
+  "reference_root_cause": "Repeated sequential pricing requests for large carts",
+  "acceptable_equivalents": "remote call fan-out without batching; per-item sequential calls",
+  "unsupported_or_alternative": "Single slow provider request unsupported",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:bbcec3c465f88a0cb1"
+}

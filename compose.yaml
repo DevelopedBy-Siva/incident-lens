@@ -1,7 +1,6 @@
 services:
   # Platform database and ShopEasy database have separate services and volumes.
   postgres:
-    profiles: [local-db]
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-incidentlens}
@@ -22,7 +21,7 @@ services:
         INCIDENTLENS_GIT_SHA: ${INCIDENTLENS_GIT_SHA:-unknown}
         INCIDENTLENS_GIT_DIRTY: ${INCIDENTLENS_GIT_DIRTY:-}
     environment:
-      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the IncidentLens Supabase URL or local fallback}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://incidentlens:incidentlens@postgres:5432/incidentlens}
       APP_ENV: ${APP_ENV:-development}
       SECRET_KEY: ${SECRET_KEY:-local-development-only-change-me}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
@@ -30,11 +29,18 @@ services:
       LLM_MODEL: ${LLM_MODEL:-llama-3.3-70b-versatile}
       LLM_API_KEY: ${LLM_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-https://api.smith.langchain.com}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-incident-lens}
       DEFAULT_OBSERVABILITY_PROVIDER: ${DEFAULT_OBSERVABILITY_PROVIDER:-grafana}
       GRAFANA_PUBLIC_URL: ${GRAFANA_PUBLIC_URL:-http://localhost:3001}
       MCP_ALLOWED_DOCKER_HOSTS: ${MCP_ALLOWED_DOCKER_HOSTS:-grafana-mcp}
     ports: ["127.0.0.1:${APP_PORT:-8000}:8000"]
     depends_on:
+      postgres: {condition: service_healthy}
       grafana-mcp: {condition: service_healthy}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=5)"]
@@ -45,7 +51,6 @@ services:
     restart: unless-stopped
     networks: [incidentlens-platform]
   shop-db:
-    profiles: [local-db]
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: shopeasy
@@ -69,64 +74,29 @@ services:
       timeout: 3s
       retries: 5
     networks: [shopeasy-private]
-  checkout:
+  shopeasy:
     build: ./log-server
     command: ["uvicorn", "shopeasy.checkout:app", "--host", "0.0.0.0", "--port", "8001"]
-    environment: &shop-env
-      SHOP_DATABASE_URL: ${SHOP_DATABASE_URL:?Set SHOP_DATABASE_URL to the ShopEasy Supabase URL or local fallback}
+    environment:
+      SHOP_DATABASE_URL: ${SHOP_DATABASE_URL:-postgresql+psycopg://shopeasy:shopeasy@shop-db:5432/shopeasy}
       SHOP_DATABASE_CONNECT_TIMEOUT_SECONDS: ${SHOP_DATABASE_CONNECT_TIMEOUT_SECONDS:-2}
-      SHOP_PAYMENT_CONNECT_TIMEOUT_SECONDS: ${SHOP_PAYMENT_CONNECT_TIMEOUT_SECONDS:-2}
-      SHOP_PAYMENT_READ_TIMEOUT_SECONDS: ${SHOP_PAYMENT_READ_TIMEOUT_SECONDS:-5}
-      SHOP_PAYMENT_WRITE_TIMEOUT_SECONDS: ${SHOP_PAYMENT_WRITE_TIMEOUT_SECONDS:-2}
-      SHOP_PAYMENT_POOL_TIMEOUT_SECONDS: ${SHOP_PAYMENT_POOL_TIMEOUT_SECONDS:-1}
-      SHOP_INVENTORY_CONNECT_TIMEOUT_SECONDS: ${SHOP_INVENTORY_CONNECT_TIMEOUT_SECONDS:-2}
-      SHOP_INVENTORY_READ_TIMEOUT_SECONDS: ${SHOP_INVENTORY_READ_TIMEOUT_SECONDS:-6}
-      SHOP_INVENTORY_WRITE_TIMEOUT_SECONDS: ${SHOP_INVENTORY_WRITE_TIMEOUT_SECONDS:-2}
-      SHOP_INVENTORY_POOL_TIMEOUT_SECONDS: ${SHOP_INVENTORY_POOL_TIMEOUT_SECONDS:-1}
+      SHOP_SYNTHETIC_PRODUCT_COUNT: ${SHOP_SYNTHETIC_PRODUCT_COUNT:-25000}
+      SHOP_DB_POOL_SIZE: ${SHOP_DB_POOL_SIZE:-5}
+      SHOP_DB_POOL_TIMEOUT_SECONDS: ${SHOP_DB_POOL_TIMEOUT_SECONDS:-2}
       SHOP_PAYMENT_RECONCILIATION_GRACE_SECONDS: ${SHOP_PAYMENT_RECONCILIATION_GRACE_SECONDS:-45}
       SHOP_PAYMENT_RECONCILIATION_POLL_SECONDS: ${SHOP_PAYMENT_RECONCILIATION_POLL_SECONDS:-2}
-      SHOP_PAYMENT_DEGRADED_DELAY_SECONDS: ${SHOP_PAYMENT_DEGRADED_DELAY_SECONDS:-6.5}
+      SHOP_PAYMENT_DEGRADED_DELAY_SECONDS: ${SHOP_PAYMENT_DEGRADED_DELAY_SECONDS:-1.5}
       REDIS_URL: redis://redis:6379/0
       OTEL_EXPORTER_OTLP_ENDPOINT: http://alloy:4317
       APP_VERSION: ${APP_VERSION:-1.0.0}
       ENVIRONMENT: demo
-      PAYMENT_URL: http://payment:8002
-      INVENTORY_URL: http://inventory:8003
     ports: ["127.0.0.1:${CHECKOUT_PORT:-8001}:8001"]
     depends_on:
+      shop-db: {condition: service_healthy}
       redis: {condition: service_healthy}
       alloy: {condition: service_healthy}
-      inventory: {condition: service_healthy}
-      payment: {condition: service_healthy}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)"]
-      interval: 10s
-      timeout: 4s
-      retries: 8
-    networks: [shopeasy-private, shopeasy-telemetry]
-  payment:
-    build: ./log-server
-    command: ["uvicorn", "shopeasy.payment:app", "--host", "0.0.0.0", "--port", "8002"]
-    environment: *shop-env
-    ports: ["127.0.0.1:${PAYMENT_PORT:-8002}:8002"]
-    depends_on:
-      redis: {condition: service_healthy}
-      alloy: {condition: service_healthy}
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health', timeout=3)"]
-      interval: 10s
-      timeout: 4s
-      retries: 8
-    networks: [shopeasy-private, shopeasy-telemetry]
-  inventory:
-    build: ./log-server
-    command: ["uvicorn", "shopeasy.inventory:app", "--host", "0.0.0.0", "--port", "8003"]
-    environment: *shop-env
-    ports: ["127.0.0.1:${INVENTORY_PORT:-8003}:8003"]
-    depends_on:
-      alloy: {condition: service_healthy}
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8003/health', timeout=3)"]
       interval: 10s
       timeout: 4s
       retries: 8
@@ -134,7 +104,7 @@ services:
   demo-controller:
     build: ./demo-controller
     environment:
-      SHOP_DATABASE_URL: ${SHOP_DATABASE_URL:?Set SHOP_DATABASE_URL to the ShopEasy Supabase URL or local fallback}
+      SHOP_DATABASE_URL: ${SHOP_DATABASE_URL:-postgresql+psycopg://shopeasy:shopeasy@shop-db:5432/shopeasy}
       SHOP_DATABASE_CONNECT_TIMEOUT_SECONDS: ${SHOP_DATABASE_CONNECT_TIMEOUT_SECONDS:-2}
       REDIS_URL: redis://redis:6379/0
       LOCUST_URL: http://locust:8089
@@ -143,6 +113,7 @@ services:
       DEMO_DEFAULT_DURATION_SECONDS: ${DEMO_DEFAULT_DURATION_SECONDS:-600}
     ports: ["127.0.0.1:${DEMO_CONTROLLER_PORT:-5010}:5010"]
     depends_on:
+      shop-db: {condition: service_healthy}
       redis: {condition: service_healthy}
       locust: {condition: service_healthy}
     healthcheck:
@@ -162,7 +133,7 @@ services:
     volumes: ["./log-server/locust:/mnt/locust:ro"]
     ports: ["127.0.0.1:${LOCUST_PORT:-8089}:8089"]
     depends_on:
-      checkout: {condition: service_healthy}
+      shopeasy: {condition: service_healthy}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8089/', timeout=3)"]
       interval: 10s
@@ -257,7 +228,7 @@ services:
       - --enabled-tools
       - loki,prometheus,tempo,alerting,datasource
       - --loki-enforced-matchers
-      - service_name=~"checkout|payment|inventory"
+      - service_name="shopeasy"
       - --prometheus-enforced-matchers
       - job="shopeasy"
       - --prometheus-guardrail-mode

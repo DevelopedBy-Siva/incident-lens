@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_33009eedf39a2136dc",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Hostname cannot be resolved before connection",
+  "reference_root_cause": "DNS resolution failure for payment endpoint",
+  "acceptable_equivalents": "unresolvable dependency hostname",
+  "unsupported_or_alternative": "Provider HTTP 500 unsupported since no HTTP response",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:9c75551efebdd323ad"
+}

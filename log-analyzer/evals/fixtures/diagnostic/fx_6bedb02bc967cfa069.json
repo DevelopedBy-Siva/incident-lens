@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_6bedb02bc967cfa069",
+  "incident": {
+    "incident_id": "replay-c967cfa069",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Payment callback returns HTTP 400",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "JSON decode error unexpected character; content_type application/json"
+  },
+  "metrics": {
+    "text": "callback 4xx rises; checkout normal",
+    "numeric_samples": [
+      4.0
+    ]
+  },
+  "traces": {
+    "text": "request parsing fails before business operation",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "no payment insert for rejected request"
+  },
+  "alert": {
+    "title": "Payment callback returns HTTP 400",
+    "state": "firing"
+  }
+}

@@ -81,4 +81,4 @@ def test_vercel_spa_rewrites_and_readme_sections_present():
         "## Tests and evaluation",
     ):
         assert heading in readme
-    assert "log-analyzer/fixtures/" in readme
+    assert "diagnostic_scenarios.csv" in readme

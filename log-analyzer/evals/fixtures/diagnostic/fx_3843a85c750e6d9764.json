@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_3843a85c750e6d9764",
+  "incident": {
+    "incident_id": "replay-750e6d9764",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Large report request fails on a database timeout",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "canceling statement due to statement timeout; report date range 365d"
+  },
+  "metrics": {
+    "text": "report p95 near 3s timeout; normal query traffic healthy",
+    "numeric_samples": [
+      3.0
+    ]
+  },
+  "traces": {
+    "text": "aggregate SQL span 3s status canceled",
+    "duration_ms": 3000.0
+  },
+  "database": {
+    "text": "statement_timeout=3s; plan scans and aggregates many qualifying orders; short range plan fast"
+  },
+  "alert": {
+    "title": "Large report request fails on a database timeout",
+    "state": "firing"
+  }
+}

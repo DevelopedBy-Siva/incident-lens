@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_645eb335a24cfae6a4",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Application connection acquisition waits until timeout",
+  "reference_root_cause": "Application connection pool exhausted",
+  "acceptable_equivalents": "pool capacity saturation; all pool slots occupied",
+  "unsupported_or_alternative": "Postgres server connection limit is not reached",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:2e832031b20b762aae"
+}

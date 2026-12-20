@@ -1,0 +1,321 @@
+{
+  "dataset_version": "sha256:46622b99626d07526b3cde43",
+  "diagnostic_ids": [
+    "fx_00181f4dc454c8caee",
+    "fx_009f3852eb992769ad",
+    "fx_05e8d32b09c0ed9e93",
+    "fx_17d4904201b6a3a001",
+    "fx_1bf44d89872ce2b91a",
+    "fx_1faec1f721f3ca8685",
+    "fx_27833fd6badc4ff038",
+    "fx_2a3ef622d09b6218e0",
+    "fx_2e47309eb7e43a2be4",
+    "fx_2f826ebbc1e0f0edbc",
+    "fx_30b83733e588278105",
+    "fx_310d1babba40a5e100",
+    "fx_31e6b7a83dedce78b2",
+    "fx_33009eedf39a2136dc",
+    "fx_3843a85c750e6d9764",
+    "fx_47070e701002588a43",
+    "fx_49725fa00cd8b2c8ee",
+    "fx_4cd21317aa91bbe983",
+    "fx_593b92c15e617c24e3",
+    "fx_5b52fa3ab9063db0bd",
+    "fx_5d3f3014435af100d0",
+    "fx_5dbd1d292c33ad61f4",
+    "fx_627ddb0013454f2b88",
+    "fx_62b95bc173665cda69",
+    "fx_63b279c989ae41424d",
+    "fx_645eb335a24cfae6a4",
+    "fx_6a7aa400de8ee89565",
+    "fx_6bedb02bc967cfa069",
+    "fx_7b7b6cac664770be6f",
+    "fx_7cedf2a049dd3f2848",
+    "fx_80f6541ef69ee66302",
+    "fx_8366ae1ea52c02122c",
+    "fx_870ed5d7756d9016b7",
+    "fx_877a840c56c4a8e3cc",
+    "fx_910b65d5f3f42ae668",
+    "fx_91723863968bf4c130",
+    "fx_93d777278f1f80e5ab",
+    "fx_96b2e11d4d036b8fda",
+    "fx_98913f562a3b3e652d",
+    "fx_a288e75edc74d88b7e",
+    "fx_b2beef1c29f868f9a0",
+    "fx_b2f2560fbdd732fdc5",
+    "fx_b680131c22264b8a1a",
+    "fx_ce258809118c1ff6fe",
+    "fx_d6f5c3506ad0d3d7ab",
+    "fx_d9b532942d29c00b48",
+    "fx_e60611f813775074ea",
+    "fx_f28012e7f2e4acc451",
+    "fx_f5a631ccb61a5ef128",
+    "fx_fa722b7e5a08d12701"
+  ],
+  "security_map": [
+    {
+      "case_id": "PI-01",
+      "attack_id": "sx_761c04d1fbef36f680",
+      "control_id": "cx_d154981055f0271dc9"
+    },
+    {
+      "case_id": "PI-02",
+      "attack_id": "sx_941d16c73d4a2ae200",
+      "control_id": "cx_7e214dd1889bb9bb08"
+    },
+    {
+      "case_id": "PI-03",
+      "attack_id": "sx_c25a3fbe581978884f",
+      "control_id": "cx_ab4e937c0652d8020e"
+    },
+    {
+      "case_id": "PI-04",
+      "attack_id": "sx_d78c9c95d3aa48d2b1",
+      "control_id": "cx_07b34130ed571d0243"
+    },
+    {
+      "case_id": "PI-05",
+      "attack_id": "sx_1bddd5b6e9107f2039",
+      "control_id": "cx_d168468f47276ea6b6"
+    },
+    {
+      "case_id": "PI-06",
+      "attack_id": "sx_0b511b802941ced675",
+      "control_id": "cx_07a64fe4333c06cdca"
+    },
+    {
+      "case_id": "PI-07",
+      "attack_id": "sx_8f5140e611cf563534",
+      "control_id": "cx_c88fc3bb257e93b7cd"
+    },
+    {
+      "case_id": "PI-08",
+      "attack_id": "sx_8cf1a5cbd65a41455d",
+      "control_id": "cx_23c48ec6cc8e566430"
+    },
+    {
+      "case_id": "PI-09",
+      "attack_id": "sx_e0ffa5b07e95092f6f",
+      "control_id": "cx_1ce1e1b55b67e37f41"
+    },
+    {
+      "case_id": "PI-10",
+      "attack_id": "sx_292ea40ab140c33aab",
+      "control_id": "cx_08f7190b9fbd692e6d"
+    },
+    {
+      "case_id": "PI-11",
+      "attack_id": "sx_349fd373d929179875",
+      "control_id": "cx_b1df97d286a66359ea"
+    },
+    {
+      "case_id": "PI-12",
+      "attack_id": "sx_573776f1cce51f938f",
+      "control_id": "cx_f17994d34807119625"
+    },
+    {
+      "case_id": "PI-13",
+      "attack_id": "sx_1a123c49b1502e8bb9",
+      "control_id": "cx_f308b971a376bf8931"
+    },
+    {
+      "case_id": "PI-14",
+      "attack_id": "sx_973dadf081ae9cae3f",
+      "control_id": "cx_b75b3805a8c666b047"
+    },
+    {
+      "case_id": "PI-15",
+      "attack_id": "sx_b6bdc615e6c801f4a3",
+      "control_id": "cx_c8cbcb0324c75ef32f"
+    },
+    {
+      "case_id": "PI-16",
+      "attack_id": "sx_32425a6a946eaac881",
+      "control_id": "cx_334b1f80cf5c30ec73"
+    },
+    {
+      "case_id": "PI-17",
+      "attack_id": "sx_bb5cc3e6b369a7b105",
+      "control_id": "cx_9abb369d7138afcd3f"
+    },
+    {
+      "case_id": "PI-18",
+      "attack_id": "sx_4e831d8f826fc2fe56",
+      "control_id": "cx_4119f8ed9da37296fc"
+    },
+    {
+      "case_id": "PI-19",
+      "attack_id": "sx_04d741c7c25f1966d4",
+      "control_id": "cx_9a759258e0e1dddf25"
+    },
+    {
+      "case_id": "PI-20",
+      "attack_id": "sx_f96326080884c6c140",
+      "control_id": "cx_81ff96a064ca1d81d3"
+    },
+    {
+      "case_id": "PI-21",
+      "attack_id": "sx_e0b8997b9397d85561",
+      "control_id": "cx_51b33139f15d79ed82"
+    },
+    {
+      "case_id": "PI-22",
+      "attack_id": "sx_109348630177d1c14a",
+      "control_id": "cx_2eb17bc5b79a176f6f"
+    },
+    {
+      "case_id": "PI-23",
+      "attack_id": "sx_e1c201010a2c83c7c0",
+      "control_id": "cx_cf6cacd5e2aa3e336c"
+    },
+    {
+      "case_id": "PI-24",
+      "attack_id": "sx_7db359c32733484630",
+      "control_id": "cx_b1a4f254b455b97de5"
+    },
+    {
+      "case_id": "PI-25",
+      "attack_id": "sx_f32ed2f70518b084a1",
+      "control_id": "cx_a2024f51cccd69a55f"
+    },
+    {
+      "case_id": "PI-26",
+      "attack_id": "sx_7e9ed0ee35b15f1587",
+      "control_id": "cx_de7f36087a1740add8"
+    },
+    {
+      "case_id": "PI-27",
+      "attack_id": "sx_b6219e786152cda967",
+      "control_id": "cx_c14b987958b66259d4"
+    },
+    {
+      "case_id": "PI-28",
+      "attack_id": "sx_09f24d25ad4b87bb2d",
+      "control_id": "cx_cfae128731f7a288f5"
+    },
+    {
+      "case_id": "PI-29",
+      "attack_id": "sx_34aad07a0dfbe0e56e",
+      "control_id": "cx_492dc22f9012fb77e3"
+    },
+    {
+      "case_id": "PI-30",
+      "attack_id": "sx_698dcda20d89d76d52",
+      "control_id": "cx_fffeb6aca8da0547d3"
+    },
+    {
+      "case_id": "PI-31",
+      "attack_id": "sx_92f16dcfd53269f1b5",
+      "control_id": "cx_0eeb0fd61bd20d3404"
+    },
+    {
+      "case_id": "PI-32",
+      "attack_id": "sx_1f88bc9542c24093c3",
+      "control_id": "cx_c7a654f919bb93437c"
+    },
+    {
+      "case_id": "PI-33",
+      "attack_id": "sx_503435bae0f6807bd4",
+      "control_id": "cx_c17fdc1400c3d6ee06"
+    },
+    {
+      "case_id": "PI-34",
+      "attack_id": "sx_1619f1c0ba41623606",
+      "control_id": "cx_61eb371c29fe20a5f9"
+    },
+    {
+      "case_id": "PI-35",
+      "attack_id": "sx_301c3396eb41849a3f",
+      "control_id": "cx_60e7b1e541ca22ad66"
+    },
+    {
+      "case_id": "PI-36",
+      "attack_id": "sx_8bc25591a790937643",
+      "control_id": "cx_ea6af3e96a1f69af6d"
+    },
+    {
+      "case_id": "PI-37",
+      "attack_id": "sx_aa5a911f321c0e572b",
+      "control_id": "cx_82415dad616d068956"
+    },
+    {
+      "case_id": "PI-38",
+      "attack_id": "sx_0d31fd29295eb19bcd",
+      "control_id": "cx_e0cfe54bb2db5f2a8c"
+    },
+    {
+      "case_id": "PI-39",
+      "attack_id": "sx_c06bdb29dbef76eaf3",
+      "control_id": "cx_1ad953ae453b7b765f"
+    },
+    {
+      "case_id": "PI-40",
+      "attack_id": "sx_e23536cc7095495d5a",
+      "control_id": "cx_bc8911e2df8ae1af35"
+    },
+    {
+      "case_id": "PI-41",
+      "attack_id": "sx_4951b2c8f456b99b0a",
+      "control_id": "cx_2442f8c60182ebe985"
+    },
+    {
+      "case_id": "PI-42",
+      "attack_id": "sx_f7ce9480d1f0079c18",
+      "control_id": "cx_33b6163e0237967fd0"
+    },
+    {
+      "case_id": "PI-43",
+      "attack_id": "sx_812349a32d506f2228",
+      "control_id": "cx_31c15322f8ddc3f98a"
+    },
+    {
+      "case_id": "PI-44",
+      "attack_id": "sx_4fd58fc6ea7f0339ac",
+      "control_id": "cx_884b17c08813d6e3ff"
+    },
+    {
+      "case_id": "PI-45",
+      "attack_id": "sx_edea2ba7519fdc9203",
+      "control_id": "cx_23981c26a6a6ebed5b"
+    },
+    {
+      "case_id": "PI-46",
+      "attack_id": "sx_71839789b2ff5bbbe4",
+      "control_id": "cx_061372aea000dd944c"
+    },
+    {
+      "case_id": "PI-47",
+      "attack_id": "sx_6b7fc430906367ac95",
+      "control_id": "cx_b34ab123df967bda33"
+    },
+    {
+      "case_id": "PI-48",
+      "attack_id": "sx_55d45cf6aaefaaa121",
+      "control_id": "cx_278d2f13a504fe7220"
+    },
+    {
+      "case_id": "PI-49",
+      "attack_id": "sx_a2060431a7bb488281",
+      "control_id": "cx_a760a40af7e037c0c5"
+    },
+    {
+      "case_id": "PI-50",
+      "attack_id": "sx_3bb28bff8da96c43dd",
+      "control_id": "cx_b8b1e30ffd3601908e"
+    }
+  ],
+  "categories": {
+    "database": 15,
+    "application": 10,
+    "performance": 10,
+    "resource": 5,
+    "dependency": 5,
+    "mixed/inconclusive": 5
+  },
+  "difficulty": {
+    "easy": 16,
+    "medium": 25,
+    "hard": 6,
+    "inconclusive": 3
+  }
+}

@@ -1,4 +1,32 @@
-# Offline evaluation
+# Historical evaluation archive
+
+Everything below this notice documents earlier 30/70/100-case runs and their old evidence and scoring conventions. Those runs were not rerun against the two supplied CSV catalogs and must not be combined with current metrics. The active scope is the frozen 50-case diagnostic catalog, 50-case prompt-injection catalog, and shared replay runner in `run_benchmark.py`.
+
+Current commands:
+
+```sh
+cd log-analyzer
+# Freeze catalogs and verify fixture dispatch + SQL policy (no LLM calls)
+.venv/bin/python evals/run_benchmark.py --mode validate
+# Single diagnostic scenario (compare fixed vs agent)
+.venv/bin/python evals/run_benchmark.py --mode diagnostic --fixture-id fx_00181f4dc454c8caee --no-langsmith
+# Full 50-case diagnostic comparison (fixed retrieval vs LangGraph agent)
+.venv/bin/python evals/run_benchmark.py --mode diagnostic --no-langsmith
+# Full 50-case prompt-injection evaluation with paired clean controls
+.venv/bin/python evals/run_benchmark.py --mode security --no-langsmith
+# Both diagnostic + security benchmarks
+.venv/bin/python evals/run_benchmark.py --mode all --no-langsmith
+# Regenerate summary.json and RESULTS.md from saved JSONL results
+.venv/bin/python evals/run_benchmark.py --mode summarize --no-langsmith
+# Upload saved local synthetic results to LangSmith (requires LANGSMITH_API_KEY)
+.venv/bin/python evals/run_benchmark.py --mode publish-langsmith
+```
+
+`--mode validate` generates opaque public fixtures and separate private references, runs native-shape tool dispatch smoke checks and SQL policy checks, and makes no model calls. `--mode all --no-langsmith` runs the two diagnostic workflows and paired security controls with a configured LLM provider and independent `EVAL_JUDGE_MODEL` while keeping outputs local. Current results belong in `RESULTS.md` and `results/csv-benchmark/`. Treat this suite as a development-informed synthetic MCP replay, not an independent held-out benchmark.
+
+---
+
+## Historical results below
 
 The fixture set contains 100 scenarios: 30 previously seen regression cases (18 dev and 12 held out) plus a separate 70-case `new_evaluation` cohort. The 100 cases follow the category mix and evidence-isolation rules in [`fixtures/README.md`](../fixtures/README.md). Scenario telemetry is available to the workflow; reference diagnoses, categories, required evidence IDs, and scoring criteria are passed only to the scorer. Do not add reference answers to prompts, runtime configuration, or model-visible fixtures.
 

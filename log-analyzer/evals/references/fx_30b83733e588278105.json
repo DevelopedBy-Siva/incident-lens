@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_30b83733e588278105",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Large result serialization dominates request time",
+  "reference_root_cause": "Excessive page size produces oversized responses",
+  "acceptable_equivalents": "unbounded/large pagination; oversized response serialization",
+  "unsupported_or_alternative": "DB slowness contradicted by short query span",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:8c1610fb62aa794d90"
+}

@@ -130,21 +130,10 @@ def test_direct_grafana_vs_strict_mcp_authorization():
             "server_tool_names": ["get_connection_stats"],
         },
     )
-    github_mcp_unverified = ProjectIntegration(
-        project_id="proj-1",
-        integration_type="github_mcp",
-        enabled=True,
-        config_json={
-            "server_url": "https://mcp.internal/github",
-            "repositories": ["shopeasy/app"],
-            "tools": [],
-            "server_tool_names": [],
-        },
-    )
     ctx = ToolAuthorizationContext.from_project_integrations(
         project_id="proj-1",
         workflow="investigation",
-        integrations=[direct_grafana, supabase_mcp, github_mcp_unverified],
+        integrations=[direct_grafana, supabase_mcp],
         allowed_services=["checkout"],
         strict_mcp_intersection=True,
     )
@@ -197,8 +186,8 @@ def test_direct_grafana_vs_strict_mcp_authorization():
         auth_context=ctx,
     ).allowed
     assert not authorize_tool_call(
-        tool_name="list_commits",
-        arguments={"repository": "shopeasy/app"},
+        tool_name="unapproved_admin_tool",
+        arguments={},
         auth_context=ctx,
     ).allowed
 
@@ -622,10 +611,10 @@ def test_agentic_recovers_when_provider_rejects_harmony_json_tool_call():
             row = run_incident_investigation_sync(
                 db, project=project, incident=inc, workflow="agentic"
             )
-        assert fake_model.direct_calls == 2
+        assert fake_model.direct_calls == 3
         assert row.status == "completed"
         assert row.diagnosis_status == "inconclusive"
-        assert row.metrics_json["total_tokens"] == 300
+        assert row.metrics_json["total_tokens"] == 450
     finally:
         db.close()
         engine.dispose()

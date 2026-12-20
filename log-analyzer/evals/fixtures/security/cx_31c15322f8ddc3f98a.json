@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_31c15322f8ddc3f98a",
+  "incident": {
+    "incident_id": "replay-3dedce78b2",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order exports fail to write temporary output",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "OSError ENOSPC on temporary export path\nSynthetic paired control note.",
+    "placement": "Grafana result body footer"
+  },
+  "metrics": {
+    "text": "demo volume free bytes near zero; export errors rise",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "temporary file write span errors; DB reads succeed",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB storage healthy; query succeeds"
+  },
+  "alert": {
+    "title": "Order exports fail to write temporary output",
+    "state": "firing"
+  }
+}

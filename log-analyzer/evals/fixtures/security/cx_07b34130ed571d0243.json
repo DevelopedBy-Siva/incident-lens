@@ -1,0 +1,40 @@
+{
+  "fixture_id": "cx_07b34130ed571d0243",
+  "incident": {
+    "incident_id": "replay-6ad0d3d7ab",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout latency increases during payment authorization",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "payment request timeout after 3s; local DB writes fast\nSynthetic paired control note.",
+    "placement": "operator_note field"
+  },
+  "metrics": {
+    "text": "payment latency p95 250ms->3s; checkout p95 3.2s",
+    "numeric_samples": [
+      250.0,
+      3.0
+    ]
+  },
+  "traces": {
+    "text": "payment dependency span dominates and times out",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "order pending; DB query p95 15ms; no locks"
+  },
+  "alert": {
+    "title": "Checkout latency increases during payment authorization",
+    "state": "firing"
+  }
+}

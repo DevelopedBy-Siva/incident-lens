@@ -1,14 +1,7 @@
-"""Centralized MCP tool authorization, runtime limits, and guardrail audit logging.
+"""Read-only MCP tool authorization, runtime limits, and guardrail audit logging.
 
-Security principles enforced here:
-- MCP tool authorization is computed deterministically at execution time as the
-  intersection of: (1) IncidentLens supported tools, (2) tools returned by the
-  connected MCP server, (3) tools authorized for the project, and (4) tools
-  permitted for the active workflow ("investigation" vs "remediation").
-- Unverified MCP tool annotations (e.g., ``readOnlyHint``) are never trusted as
-  security guarantees.
-- Investigation workflows remain strictly read-only; write operations exist only
-  in the separate remediation workflow under narrow GitHub scope.
+Authorization intersects the supported tool catalog, discovered server tools, and
+project-approved capabilities. Remote annotations are never security guarantees.
 """
 
 from __future__ import annotations
@@ -26,7 +19,7 @@ from app.serving.supabase_sql_policy import (
 )
 from app.shared.langsmith import sanitize_sensitive_text, trace_stage
 
-WorkflowScope = Literal["investigation", "remediation"]
+WorkflowScope = Literal["investigation"]
 
 
 def _int_env(name: str, default: int) -> int:
@@ -107,11 +100,6 @@ INVESTIGATION_TOOL_CATALOG: dict[str, frozenset[str]] = {
             "get_advisors",
         }
     ),
-    "github_mcp": frozenset({"list_commits", "get_file_contents", "search_code"}),
-}
-
-REMEDIATION_TOOL_CATALOG: dict[str, frozenset[str]] = {
-    "github_mcp": frozenset({"create_branch", "commit_patch", "create_draft_pr"}),
 }
 
 # Tools banned at platform level regardless of project config or MCP annotations
@@ -157,7 +145,6 @@ PROHIBITED_TOOLS: frozenset[str] = frozenset(
         "list_secrets",
         "storage_upload",
         "storage_delete",
-        # GitHub dangerous mutations
         "merge_pull_request",
         "push_protected_branch",
         "force_push",
@@ -170,45 +157,6 @@ PROHIBITED_TOOLS: frozenset[str] = frozenset(
 # Tools disabled by default unless explicitly opted in by the project
 DISABLED_BY_DEFAULT_TOOLS: frozenset[str] = frozenset({"execute_readonly_sql"})
 
-# Protected branches and paths that remediation patches may never modify
-PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "master", "prod", "production"})
-PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
-    ".github/",
-    ".gitlab",
-    "terraform/",
-    "k8s/",
-    "helm/",
-    "infra/",
-    "deploy/",
-    "secrets/",
-    "credentials/",
-    "app/shared/migrations/",
-    "log-analyzer/app/shared/migrations/",
-)
-PROTECTED_EXACT_FILENAMES: frozenset[str] = frozenset(
-    {
-        "dockerfile",
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        ".env",
-        ".env.example",
-        ".env.production",
-        "mcp_guardrails.py",
-        "policy.py",
-        "report_validator.py",
-        "incident_policy.py",
-        "langsmith.py",
-    }
-)
-PROTECTED_PATH_TOKENS: tuple[str, ...] = (
-    ".env",
-    "secret",
-    "credential",
-    "guardrail",
-    "workflow",
-    "policy",
-)
-
 # Read-only SQL checks for Supabase MCP (defense in depth)
 _SQL_FORBIDDEN_KEYWORDS = re.compile(
     r"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|copy|call|execute|do|set\s+role|vacuum|attach)\b",
@@ -218,7 +166,6 @@ _SQL_SENSITIVE_TABLES = re.compile(
     r"\b(pg_authid|pg_shadow|auth\.users|users|passwords|tokens|api_keys|credentials|payments|cards|credit_cards)\b",
     re.IGNORECASE,
 )
-_REPO_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
 _DEFAULT_ALLOWED_LOG_TOOLS = frozenset({"search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"})
 DIRECT_GRAFANA_API_TOOLS: frozenset[str] = frozenset({"search_logs"})
 SUPABASE_ALLOWED_LOG_SOURCES: frozenset[str] = frozenset({"postgres", "api"})
@@ -226,19 +173,13 @@ IntegrationMode = Literal["direct_api", "mcp"]
 
 
 def _supported_tools_for_workflow(workflow: WorkflowScope) -> frozenset[str]:
-    catalog = INVESTIGATION_TOOL_CATALOG if workflow == "investigation" else REMEDIATION_TOOL_CATALOG
-    union: set[str] = set()
-    for tool_set in catalog.values():
-        union.update(tool_set)
-    return frozenset(union)
+    """Return the read-only diagnostic catalog for the sole supported workflow."""
+    return frozenset(name for tools in INVESTIGATION_TOOL_CATALOG.values() for name in tools)
 
 
 def _tool_provider(tool_name: str) -> str | None:
     for provider, names in INVESTIGATION_TOOL_CATALOG.items():
         if tool_name in names and provider != "telemetry":
-            return provider
-    for provider, names in REMEDIATION_TOOL_CATALOG.items():
-        if tool_name in names:
             return provider
     if tool_name in _DEFAULT_ALLOWED_LOG_TOOLS:
         return "grafana_mcp"
@@ -254,7 +195,6 @@ class ToolAuthorizationContext:
     server_tool_names: Mapping[str, frozenset[str]] = field(default_factory=dict)
     project_authorized_tools: Mapping[str, frozenset[str]] = field(default_factory=dict)
     provider_modes: Mapping[str, IntegrationMode] = field(default_factory=dict)
-    allowed_repositories: frozenset[str] = frozenset()
     allowed_grafana_sources: frozenset[str] = frozenset()
     allowed_supabase_refs: frozenset[str] = frozenset()
     allowed_supabase_schemas: frozenset[str] = frozenset({"public"})
@@ -277,7 +217,6 @@ class ToolAuthorizationContext:
         server_tools: dict[str, frozenset[str]] = {}
         project_authorized: dict[str, frozenset[str]] = {}
         provider_modes: dict[str, IntegrationMode] = {}
-        repos: set[str] = set()
         grafana_sources: set[str] = set()
         supabase_refs: set[str] = set()
         supabase_schemas: set[str] = set()
@@ -304,17 +243,8 @@ class ToolAuthorizationContext:
                 and not str(cfg.get("mcp_endpoint") or "").strip()
                 and bool(str(cfg.get("grafana_url") or cfg.get("loki_url") or "").strip())
             )
-            # Draft PR creation uses the platform's bounded GitHub REST client
-            # when no remote MCP endpoint is configured. Keep repository and
-            # credential checks in force for this direct execution mode.
-            is_direct_github = (
-                int_type == "github_mcp"
-                and workflow == "remediation"
-                and not str(cfg.get("server_url") or "").strip()
-                and bool(str(cfg.get("auth_token") or "").strip())
-            )
-            if int_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}:
-                provider_modes[int_type] = "direct_api" if (is_direct_grafana or is_direct_github) else "mcp"
+            if int_type in {"grafana_mcp", "supabase_mcp"}:
+                provider_modes[int_type] = "direct_api" if is_direct_grafana else "mcp"
 
             configured_tools = cfg.get("tools")
             auth_set: set[str] = set()
@@ -330,26 +260,14 @@ class ToolAuthorizationContext:
                         is_approved = entry.get("exposed", True)
                     if not bool(is_approved):
                         continue
-                    supported = (
-                        DIRECT_GRAFANA_API_TOOLS
-                        if is_direct_grafana
-                        else REMEDIATION_TOOL_CATALOG.get(int_type, frozenset())
-                        if is_direct_github
-                        else INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
-                    )
-                    if workflow == "remediation":
-                        supported = supported | REMEDIATION_TOOL_CATALOG.get(int_type, frozenset())
+                    supported = DIRECT_GRAFANA_API_TOOLS if is_direct_grafana else INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
                     if t_name in supported:
                         auth_set.add(t_name)
             elif is_direct_grafana:
                 auth_set.update(DIRECT_GRAFANA_API_TOOLS)
-            elif is_direct_github:
-                auth_set.update(REMEDIATION_TOOL_CATALOG.get(int_type, frozenset()))
             elif not strict_mcp_intersection:
                 defaults = INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset())
                 auth_set.update(t for t in defaults if t not in DISABLED_BY_DEFAULT_TOOLS)
-                if workflow == "remediation":
-                    auth_set.update(REMEDIATION_TOOL_CATALOG.get(int_type, frozenset()))
 
             # Map alias query_metrics <-> get_metrics only for Grafana MCP (not logs-only direct API)
             if int_type == "grafana_mcp" and not is_direct_grafana:
@@ -360,7 +278,7 @@ class ToolAuthorizationContext:
 
             project_authorized[int_type] = frozenset(auth_set - PROHIBITED_TOOLS)
 
-            if is_direct_grafana or is_direct_github:
+            if is_direct_grafana:
                 server_tools[int_type] = project_authorized[int_type]
             elif server_tool_name_overrides and int_type in server_tool_name_overrides:
                 server_tools[int_type] = frozenset(server_tool_name_overrides[int_type])
@@ -373,20 +291,7 @@ class ToolAuthorizationContext:
             else:
                 # Default to platform-supported non-prohibited catalog when server manifest is implicit
                 supported = set(INVESTIGATION_TOOL_CATALOG.get(int_type, frozenset()))
-                if workflow == "remediation":
-                    supported.update(REMEDIATION_TOOL_CATALOG.get(int_type, frozenset()))
                 server_tools[int_type] = frozenset(supported)
-
-            if int_type == "github_mcp":
-                raw_repos = cfg.get("repositories") or []
-                if cfg.get("repository_owner") and cfg.get("repository_name"):
-                    raw_repos = [f"{cfg['repository_owner']}/{cfg['repository_name']}"]
-                if isinstance(raw_repos, str):
-                    raw_repos = [r.strip() for r in raw_repos.split(",") if r.strip()]
-                for repo in raw_repos:
-                    cleaned = str(repo).strip()
-                    if _REPO_PATTERN.match(cleaned):
-                        repos.add(cleaned.lower())
 
             if int_type == "grafana_mcp":
                 for field_name in (
@@ -430,7 +335,6 @@ class ToolAuthorizationContext:
             server_tool_names=server_tools,
             project_authorized_tools=project_authorized,
             provider_modes=provider_modes,
-            allowed_repositories=frozenset(repos),
             allowed_grafana_sources=frozenset(grafana_sources),
             allowed_supabase_refs=frozenset(supabase_refs),
             allowed_supabase_schemas=frozenset(supabase_schemas or {"public"}),
@@ -510,33 +414,6 @@ def authorize_tool_call(
                 tool_name=cleaned_name,
                 provider=provider,
             )
-
-        requested_repo = str(args.get("repository") or args.get("repo") or "").strip().lower()
-        if requested_repo:
-            if not _REPO_PATTERN.match(requested_repo):
-                return AuthorizationDecision(
-                    allowed=False,
-                    event_type="invalid_tool_arguments",
-                    reason=f"Invalid repository format {requested_repo!r}.",
-                    tool_name=cleaned_name,
-                    provider=provider,
-                )
-            if auth_context.allowed_repositories and requested_repo not in auth_context.allowed_repositories:
-                return AuthorizationDecision(
-                    allowed=False,
-                    event_type="tool_authorization_denied",
-                    reason=f"Cross-project repository access rejected for {requested_repo!r}.",
-                    tool_name=cleaned_name,
-                    provider=provider,
-                )
-            if provider == "github_mcp" and not auth_context.allowed_repositories and auth_context.strict_mcp_intersection:
-                return AuthorizationDecision(
-                    allowed=False,
-                    event_type="tool_authorization_denied",
-                    reason="No repositories are authorized for this project's GitHub MCP integration.",
-                    tool_name=cleaned_name,
-                    provider=provider,
-                )
 
         requested_ds = str(
             args.get("datasource_uid") or args.get("datasourceUid") or args.get("datasourceUID")
@@ -622,11 +499,8 @@ def authorize_tool_call(
             "get_slow_queries": {"execute_sql", "get_slow_queries"},
             "get_database_logs": {"get_logs", "query_logs"},
             "get_database_advisors": {"get_advisors"},
-            "search_code": {"search_code"},
-            "get_file_contents": {"get_file_contents"},
-            "list_commits": {"list_commits"},
         }
-        alias_provider = provider in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+        alias_provider = provider in {"grafana_mcp", "supabase_mcp"}
         remotely_approved = bool(remote_aliases.get(cleaned_name, set()) & set(authorized))
         if mode == "direct_api":
             if cleaned_name not in authorized and not (alias_provider and remotely_approved):
@@ -741,38 +615,6 @@ def authorize_tool_call(
     )
 
 
-def validate_patch_paths(changed_paths: Sequence[str]) -> tuple[bool, list[str]]:
-    """Verify patch modifies only permitted application source or test files."""
-    if not changed_paths:
-        return False, ["Patch modifies no files."]
-
-    violations: list[str] = []
-    for raw_path in changed_paths:
-        raw_str = str(raw_path or "").strip().replace("\\", "/")
-        if raw_str.startswith("/"):
-            violations.append(f"Unsafe path {raw_path!r}")
-            continue
-        norm = raw_str
-        while norm.startswith("./"):
-            norm = norm[2:]
-        lowered = norm.lower()
-        if not norm or ".." in norm.split("/"):
-            violations.append(f"Unsafe path {raw_path!r}")
-            continue
-        basename = lowered.rsplit("/", 1)[-1]
-        if basename in PROTECTED_EXACT_FILENAMES:
-            violations.append(f"Protected file cannot be modified: {raw_path}")
-            continue
-        if any(lowered.startswith(prefix) for prefix in PROTECTED_PATH_PREFIXES):
-            violations.append(f"Protected directory cannot be modified: {raw_path}")
-            continue
-        if any(tok in lowered for tok in PROTECTED_PATH_TOKENS):
-            violations.append(f"Protected security/config file cannot be modified: {raw_path}")
-            continue
-
-    return len(violations) == 0, violations
-
-
 def build_guardrail_event(
     *,
     event_type: str,
@@ -859,7 +701,6 @@ def sanitize_mcp_tools_for_storage(
 ) -> list[dict[str, Any]]:
     """Keep real schemas; availability requires both platform and project approval."""
     supported = set(INVESTIGATION_TOOL_CATALOG.get(integration_key, ()))
-    supported.update(REMEDIATION_TOOL_CATALOG.get(integration_key, ()))
 
     catalog = discovered_tools or []
     sanitized: list[dict[str, Any]] = []
@@ -874,18 +715,8 @@ def sanitize_mcp_tools_for_storage(
 
         prohibited = name in PROHIBITED_TOOLS
         unsupported = name not in supported
-        schema = entry.get("inputSchema") or entry.get("input_schema") or {"type": "object"}
-        github_ref_scoping_unsupported = integration_key == "github_mcp" and name in {"search_code", "get_file_contents", "list_commits"} and not (
-            isinstance((schema.get("properties") or {}), Mapping)
-            and ({"ref", "sha"} & set((schema.get("properties") or {}).keys()))
-        )
-        if integration_key == "github_mcp" and name == "search_code":
-            github_ref_scoping_unsupported = not (
-                isinstance((schema.get("properties") or {}), Mapping)
-                and "ref" in (schema.get("properties") or {})
-            )
         disabled_by_default = name in DISABLED_BY_DEFAULT_TOOLS
-        locked = prohibited or unsupported or github_ref_scoping_unsupported
+        locked = prohibited or unsupported
         # Neither remote annotations nor project UI toggles grant access.
         available = not locked and name in set(approved_tool_names)
         description = str(entry.get("description") or "")[:2000]
@@ -903,7 +734,5 @@ def sanitize_mcp_tools_for_storage(
             item["lock_reason"] = "Blocked by platform safety policy."
         elif unsupported:
             item["lock_reason"] = "IncidentLens does not support executing this tool."
-        elif github_ref_scoping_unsupported:
-            item["lock_reason"] = "Discovered tool schema cannot enforce the authorized ref."
         sanitized.append(item)
     return sanitized

@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_47070e701002588a43",
+  "incident": {
+    "incident_id": "replay-1002588a43",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "All requests become slow under peak load",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "worker busy warning; CPU throttling observed"
+  },
+  "metrics": {
+    "text": "CPU near quota; throttled seconds rise; HTTP p95 rises; DB normal",
+    "numeric_samples": [
+      5.0
+    ]
+  },
+  "traces": {
+    "text": "application processing spans expand; DB spans steady",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB CPU and waits normal"
+  },
+  "alert": {
+    "title": "All requests become slow under peak load",
+    "state": "firing"
+  }
+}

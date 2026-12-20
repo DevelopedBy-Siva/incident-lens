@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_a288e75edc74d88b7e",
+  "incident": {
+    "incident_id": "replay-dc74d88b7e",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout returns HTTP 500 for some requests",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "TypeError unsupported operand for None and Decimal in checkout total calculation"
+  },
+  "metrics": {
+    "text": "checkout 5xx rises for missing-price cohort; other routes normal",
+    "numeric_samples": [
+      5.0
+    ]
+  },
+  "traces": {
+    "text": "calculate_total span error; DB read completes",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "selected product has NULL price in illustrative legacy data; affected request references same product"
+  },
+  "alert": {
+    "title": "Checkout returns HTTP 500 for some requests",
+    "state": "firing"
+  }
+}

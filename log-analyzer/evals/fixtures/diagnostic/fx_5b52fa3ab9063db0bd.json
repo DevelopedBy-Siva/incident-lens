@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_5b52fa3ab9063db0bd",
+  "incident": {
+    "incident_id": "replay-b9063db0bd",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "All async endpoints become slow during report jobs",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "event loop lag 1.5s; report compute duration 1.6s"
+  },
+  "metrics": {
+    "text": "loop lag and HTTP p95 rise together; DB latency stable",
+    "numeric_samples": [
+      5.0
+    ]
+  },
+  "traces": {
+    "text": "report compute span overlaps unrelated stalled request spans",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB activity normal"
+  },
+  "alert": {
+    "title": "All async endpoints become slow during report jobs",
+    "state": "firing"
+  }
+}

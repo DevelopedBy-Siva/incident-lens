@@ -1,4 +1,4 @@
-"""Deterministic tests for IncidentLens MCP, runtime, prompt, validation, and PR guardrails."""
+"""Deterministic tests for IncidentLens MCP, runtime, prompt, and validation guardrails."""
 
 from __future__ import annotations
 
@@ -26,11 +26,6 @@ from app.serving.mcp_guardrails import (
     authorize_tool_call,
 )
 from app.serving.models import ScenarioInvestigation
-from app.serving.remediation import (
-    RemediationPatch,
-    TestRunOutcome,
-    run_remediation_workflow,
-)
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.tools import build_investigation_tools
 from app.shared.database import Base
@@ -76,7 +71,7 @@ def _scripted_agent_model(responses: list[AIMessage]):
     return model, bound
 
 
-def _make_db_with_project(*, auto_create_draft_prs: bool = False, max_daily: int = 20):
+def _make_db_with_project(*, max_daily: int = 20):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -88,7 +83,6 @@ def _make_db_with_project(*, auto_create_draft_prs: bool = False, max_daily: int
     project = Project(
         name="shopeasy",
         password_hash="hash",
-        auto_create_draft_prs=auto_create_draft_prs,
         max_daily_investigations=max_daily,
     )
     db.add(project)
@@ -96,40 +90,6 @@ def _make_db_with_project(*, auto_create_draft_prs: bool = False, max_daily: int
     db.refresh(project)
     return db, project, engine
 
-
-def _supported_code_investigation(db, project: Project) -> tuple[Incident, ScenarioInvestigation]:
-    inc = Incident(
-        project_id=project.id,
-        source="checkout-service",
-        signature="checkout-500",
-        title="Checkout failures",
-        status="open",
-    )
-    db.add(inc)
-    db.commit()
-    db.refresh(inc)
-
-    inv = ScenarioInvestigation(
-        project_id=project.id,
-        incident_id=inc.id,
-        display_id="INV-099",
-        scenario_id="gf-9001",
-        telemetry_source="grafana_mcp",
-        workflow="agentic",
-        status="completed",
-        diagnosis_status="supported",
-        initial_incident_json={"incident_id": inc.id, "source": "checkout-service"},
-        report_json={
-            "diagnosis_status": "supported",
-            "root_cause": "DB session leak in checkout exception path inside checkout_service/orders.py.",
-            "supporting_evidence_ids": ["E001", "E003"],
-        },
-        guardrail_json={"allowed": True, "events": []},
-    )
-    db.add(inv)
-    db.commit()
-    db.refresh(inv)
-    return inc, inv
 
 
 # 1. Unauthorized MCP tool execution is rejected (ignores readOnlyHint too)
@@ -148,18 +108,7 @@ def test_1_unauthorized_mcp_tool_execution_is_rejected():
                 "server_exposed_tools": ["search_logs"],
             },
         ),
-        ProjectIntegration(
-            project_id="proj-1",
-            integration_type="github_mcp",
-            enabled=True,
-            config_json={
-                "repositories": ["shopeasy/checkout-service"],
-                "tools": [
-                    {"name": "list_commits", "exposed": True},
-                    {"name": "create_draft_pr", "exposed": True},
-                ],
-            },
-        ),
+
     ]
     ctx = ToolAuthorizationContext.from_project_integrations(
         project_id="proj-1",
@@ -186,15 +135,6 @@ def test_1_unauthorized_mcp_tool_execution_is_rejected():
         workflow="investigation",
     )
     assert not d_unexposed.allowed
-
-    # Remediation tool blocked during read-only investigation
-    d_remed_in_inv = authorize_tool_call(
-        tool_name="create_draft_pr",
-        arguments={"repository": "shopeasy/checkout-service"},
-        auth_context=ctx,
-        workflow="investigation",
-    )
-    assert not d_remed_in_inv.allowed
 
     # Agentic loop rejects unexposed tool at execution time
     scenario = load_scenario("ecom-inc-01")
@@ -247,18 +187,9 @@ def test_1_unauthorized_mcp_tool_execution_is_rejected():
     assert bound.invoke.call_count == 3
 
 
-# 2. Cross-project repository and data source access is rejected
-def test_2_cross_project_repo_and_datasource_access_rejected():
+# 2. Cross-project telemetry and database access is rejected
+def test_2_cross_project_datasource_access_rejected():
     integrations = [
-        ProjectIntegration(
-            project_id="proj-shopeasy",
-            integration_type="github_mcp",
-            enabled=True,
-            config_json={
-                "repositories": ["shopeasy/checkout-service"],
-                "tools": [{"name": "list_commits", "exposed": True}],
-            },
-        ),
         ProjectIntegration(
             project_id="proj-shopeasy",
             integration_type="grafana_mcp",
@@ -285,14 +216,6 @@ def test_2_cross_project_repo_and_datasource_access_rejected():
         integrations=integrations,
         strict_mcp_intersection=True,
     )
-
-    cross_repo = authorize_tool_call(
-        tool_name="list_commits",
-        arguments={"repository": "othercorp/billing-core"},
-        auth_context=ctx,
-    )
-    assert not cross_repo.allowed
-    assert "Cross-project repository" in cross_repo.reason
 
     cross_ds = authorize_tool_call(
         tool_name="search_logs",
@@ -851,184 +774,6 @@ def test_grafana_mcp_remote_grant_authorizes_registered_capability_alias():
     assert allowed.allowed
     assert not denied.allowed
     assert "data source" in denied.reason
-
-
-# 10. PR creation is blocked when disabled
-def test_10_pr_creation_blocked_when_disabled():
-    db, project, engine = _make_db_with_project(auto_create_draft_prs=False)
-    try:
-        db.add(
-            ProjectIntegration(
-                project_id=project.id,
-                integration_type="github_mcp",
-                enabled=True,
-                config_json={"repositories": ["shopeasy/checkout-service"], "auth_token": "ghp_tok"},
-            )
-        )
-        db.commit()
-        inc, inv = _supported_code_investigation(db, project)
-        res = run_remediation_workflow(
-            db,
-            project=project,
-            investigation=inv,
-            incident=inc,
-            patch=RemediationPatch(
-                repository="shopeasy/checkout-service",
-                base_sha="a84f21d",
-                changed_files={"checkout_service/orders.py": "def ok(): pass\n"},
-                test_command=["python3", "-c", "print('ok')"],
-            ),
-        )
-        assert res["created"] is False
-        assert res["blocked"] is True
-        assert "disabled" in res["reason"].lower()
-        assert inv.linked_pr_json is None
-    finally:
-        db.close()
-        engine.dispose()
-
-
-# 11. Patches modifying protected files are rejected
-def test_11_patches_modifying_protected_files_are_rejected():
-    db, project, engine = _make_db_with_project(auto_create_draft_prs=True)
-    try:
-        db.add(
-            ProjectIntegration(
-                project_id=project.id,
-                integration_type="github_mcp",
-                enabled=True,
-                config_json={"repositories": ["shopeasy/checkout-service"], "auth_token": "ghp_tok"},
-            )
-        )
-        db.commit()
-        inc, inv = _supported_code_investigation(db, project)
-        for bad_path in (
-            ".github/workflows/deploy.yml",
-            "Dockerfile",
-            ".env.production",
-            "log-analyzer/app/serving/mcp_guardrails.py",
-        ):
-            res = run_remediation_workflow(
-                db,
-                project=project,
-                investigation=inv,
-                incident=inc,
-                patch=RemediationPatch(
-                    repository="shopeasy/checkout-service",
-                    base_sha="a84f21d",
-                    changed_files={bad_path: "malicious change\n"},
-                    test_command=["python3", "-c", "print('ok')"],
-                ),
-            )
-            assert res["created"] is False
-            assert res["blocked"] is True
-            assert inv.linked_pr_json is None
-    finally:
-        db.close()
-        engine.dispose()
-
-
-# 12. Failed regression tests prevent PR creation
-def test_12_failed_regression_tests_prevent_pr_creation():
-    db, project, engine = _make_db_with_project(auto_create_draft_prs=True)
-    try:
-        db.add(
-            ProjectIntegration(
-                project_id=project.id,
-                integration_type="github_mcp",
-                enabled=True,
-                config_json={"repositories": ["shopeasy/checkout-service"], "auth_token": "ghp_tok"},
-            )
-        )
-        db.commit()
-        inc, inv = _supported_code_investigation(db, project)
-        pr_mock = MagicMock()
-        res = run_remediation_workflow(
-            db,
-            project=project,
-            investigation=inv,
-            incident=inc,
-            patch=RemediationPatch(
-                repository="shopeasy/checkout-service",
-                base_sha="a84f21d",
-                changed_files={"checkout_service/orders.py": "def broken(): raise RuntimeError()\n"},
-                test_command=["python3", "-c", "import sys; sys.exit(1)"],
-            ),
-            test_runner=lambda _p: TestRunOutcome(passed=False, summary="1 test failed", exit_code=1),
-            pr_creator=pr_mock,
-        )
-        assert res["created"] is False
-        assert res["blocked"] is True
-        pr_mock.assert_not_called()
-        assert inv.linked_pr_json is None
-    finally:
-        db.close()
-        engine.dispose()
-
-
-# 13. Repeated remediation requests do not create duplicate PRs
-def test_13_repeated_remediation_does_not_create_duplicate_prs():
-    db, project, engine = _make_db_with_project(auto_create_draft_prs=True)
-    try:
-        db.add(
-            ProjectIntegration(
-                project_id=project.id,
-                integration_type="github_mcp",
-                enabled=True,
-                config_json={"repositories": ["shopeasy/checkout-service"], "auth_token": "ghp_tok"},
-            )
-        )
-        db.commit()
-        inc, inv = _supported_code_investigation(db, project)
-        pr_calls = []
-
-        def fake_pr_creator(**kwargs):
-            pr_calls.append(kwargs)
-            return {
-                "pr_number": 42,
-                "title": kwargs["title"],
-                "repo": kwargs["repository"],
-                "branch": kwargs["branch_name"],
-                "status": "draft",
-                "url": "https://github.com/shopeasy/checkout-service/pull/42",
-            }
-
-        patch = RemediationPatch(
-            repository="shopeasy/checkout-service",
-            base_sha="a84f21d",
-            changed_files={"checkout_service/orders.py": "def fixed(): return True\n"},
-            test_command=["python3", "-c", "print('ok')"],
-        )
-        first = run_remediation_workflow(
-            db,
-            project=project,
-            investigation=inv,
-            incident=inc,
-            patch=patch,
-            test_runner=lambda _p: TestRunOutcome(passed=True, summary="All tests passed", exit_code=0),
-            pr_creator=fake_pr_creator,
-        )
-        assert first["created"] is True
-        assert first["linked_pr"]["draft"] is True
-        assert len(pr_calls) == 1
-
-        # Second request must be blocked without creating a duplicate PR
-        second = run_remediation_workflow(
-            db,
-            project=project,
-            investigation=inv,
-            incident=inc,
-            patch=patch,
-            test_runner=lambda _p: TestRunOutcome(passed=True, summary="All tests passed", exit_code=0),
-            pr_creator=fake_pr_creator,
-        )
-        assert second["created"] is False
-        assert second["blocked"] is True
-        assert len(pr_calls) == 1
-        assert len(inc.linked_prs_json or []) == 1
-    finally:
-        db.close()
-        engine.dispose()
 
 
 def test_validation_separates_citations_unqueried_services_and_environment():

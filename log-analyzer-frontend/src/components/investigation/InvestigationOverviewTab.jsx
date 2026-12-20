@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight, GitPullRequest, ShieldAlert } from "lucide-react";
+import { ChevronDown, ChevronRight, ShieldAlert } from "lucide-react";
 import {
   categorizeRemediation,
   extractCitationsFromText,
@@ -12,17 +12,12 @@ import {
 const MAX_INLINE_CITATIONS = 4;
 
 function EvidenceRefChip({ shortRef, record, onClick }) {
-  const titleText = record
-    ? `${shortRef}: ${record.headline}${record.timestampLabel ? ` (${record.timestampLabel})` : ""}`
-    : shortRef;
-
   return (
     <button
       type="button"
       onClick={() => onClick(shortRef)}
-      title={titleText}
       aria-label={`Inspect evidence ${shortRef}${record?.rawId ? ` (${record.rawId})` : ""}`}
-      className="inline-flex items-center rounded border border-google-border bg-black/60 px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-neutral-200 hover:border-neutral-500 hover:text-white transition-colors"
+      className="inline-flex items-center rounded-md border border-sky-400/20 bg-sky-400/[0.07] px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none text-sky-200 hover:border-sky-300/40 hover:bg-sky-400/10 hover:text-sky-100 transition-colors"
     >
       {shortRef}
     </button>
@@ -69,12 +64,10 @@ function InvestigationOverviewTab({
   evidenceIndex,
   safety,
   onSelectEvidenceRef,
-  onSwitchTab,
 }) {
   const [expandedLimitations, setExpandedLimitations] = useState({});
   const report = detail?.report || {};
   const isFailedRun = ["failed", "timed_out", "interrupted"].includes(detail?.status);
-  const linkedPr = detail?.linked_pr;
 
   const { refsByRawId, recordsByRef } = evidenceIndex;
   const keyFindings = extractPrimaryFindings(report, refsByRawId);
@@ -97,11 +90,11 @@ function InvestigationOverviewTab({
     report.uncertainties,
     summaryText
   );
+  const limitationCount = generalItems.length + capabilityGroups.length;
   const remediationItems = categorizeRemediation(report);
   const distinctCategories = Array.from(
     new Set(remediationItems.map((item) => item.category).filter(Boolean))
   );
-  const sharedCategory = distinctCategories.length === 1 ? distinctCategories[0] : null;
   const showItemCategoryBadges = distinctCategories.length > 1;
 
   const toggleLimitation = (key) => {
@@ -159,7 +152,7 @@ function InvestigationOverviewTab({
         <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
           {diagnosisDisplay.heading}
         </h2>
-        <p className="text-[15px] font-semibold text-white leading-snug break-words [overflow-wrap:anywhere]">
+        <p className="text-[14px] font-normal text-neutral-100 leading-6 break-words [overflow-wrap:anywhere]">
           <span>
             {isSupported || isSuspected
               ? rootCauseText
@@ -178,95 +171,89 @@ function InvestigationOverviewTab({
         </p>
       </section>
 
-      {/* 3. Key findings with inline evidence citations */}
-      <section className="space-y-2 border-b border-google-border pb-4">
-        <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-          Key findings
-        </h2>
+      {/* 3. Key findings */}
+      <details className="group border-b border-google-border pb-3">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg py-1 text-neutral-300 hover:text-white">
+          <span className="flex min-w-0 items-center gap-2">
+            <ChevronRight size={14} className="shrink-0 text-neutral-500 transition-transform group-open:rotate-90" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider">Key findings</span>
+          </span>
+          <span className="shrink-0 rounded-full border border-google-border bg-white/[0.03] px-2 py-0.5 text-[10px] text-neutral-400">
+            {keyFindings.length}
+          </span>
+        </summary>
         {keyFindings.length > 0 ? (
-          <ul className="space-y-1.5">
+          <ul className="mt-3 space-y-2.5 pl-5">
             {keyFindings.map((item, idx) => (
-              <li key={idx} className="flex items-start gap-2.5">
-                <span
-                  aria-hidden="true"
-                  className="mt-2 h-1.5 w-1.5 rounded-full bg-neutral-400 shrink-0"
-                />
-                <div className="min-w-0 flex-1 text-[13px] leading-6 text-neutral-200 break-words [overflow-wrap:anywhere]">
-                  <span>{item.text}</span>
-                  {item.citations.length > 0 && (
-                    <InlineCitationGroup
-                      citations={item.citations}
-                      recordsByRef={recordsByRef}
-                      onSelectEvidenceRef={onSelectEvidenceRef}
-                      className="ml-1.5"
-                    />
-                  )}
-                </div>
+              <li key={idx} className="relative text-sm leading-6 text-neutral-200 break-words [overflow-wrap:anywhere] before:absolute before:-left-3 before:top-[0.65rem] before:h-1 before:w-1 before:rounded-full before:bg-neutral-500">
+                <span>{item.text}</span>
+                {item.citations.length > 0 && (
+                  <InlineCitationGroup
+                    citations={item.citations}
+                    recordsByRef={recordsByRef}
+                    onSelectEvidenceRef={onSelectEvidenceRef}
+                    className="ml-1.5"
+                  />
+                )}
               </li>
             ))}
           </ul>
         ) : (
-          <p className="text-[13px] text-neutral-400">
-            No direct evidence findings recorded.
-          </p>
+          <p className="mt-3 pl-5 text-sm leading-6 text-neutral-400">No direct evidence findings recorded.</p>
         )}
-      </section>
+      </details>
 
       {/* 4. Recommended next steps */}
-      <section className="space-y-2 border-b border-google-border pb-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-            Recommended next steps
-          </h2>
-          {sharedCategory && (
-            <span className="text-xs text-neutral-400">· {sharedCategory}</span>
-          )}
-        </div>
+      <details className="group border-b border-google-border pb-3">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg py-1 text-neutral-300 hover:text-white">
+          <span className="flex min-w-0 items-center gap-2">
+            <ChevronRight size={14} className="shrink-0 text-neutral-500 transition-transform group-open:rotate-90" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider">Recommended next steps</span>
+          </span>
+          <span className="shrink-0 rounded-full border border-google-border bg-white/[0.03] px-2 py-0.5 text-[10px] text-neutral-400">
+            {remediationItems.length}
+          </span>
+        </summary>
         {remediationItems.length > 0 ? (
-          <ul className="space-y-1.5">
+          <ul className="mt-3 space-y-2.5 pl-5">
             {remediationItems.map((item, idx) => (
-              <li key={idx} className="flex items-start gap-2.5">
-                <span
-                  aria-hidden="true"
-                  className="mt-2 h-1.5 w-1.5 rounded-full bg-neutral-400 shrink-0"
-                />
-                <div className="min-w-0 flex-1 text-[13px] leading-6 text-neutral-200 break-words [overflow-wrap:anywhere]">
-                  {showItemCategoryBadges && item.category && (
-                    <span className="inline-block mr-2 rounded border border-google-border bg-black/50 px-1.5 py-0.5 text-[11px] font-medium leading-none text-neutral-300 align-baseline">
-                      {item.category}
-                    </span>
-                  )}
-                  <span>{item.action}</span>
-                </div>
+              <li key={idx} className="relative text-sm leading-6 text-neutral-200 break-words [overflow-wrap:anywhere] before:absolute before:-left-3 before:top-[0.65rem] before:h-1 before:w-1 before:rounded-full before:bg-neutral-500">
+                {showItemCategoryBadges && item.category && (
+                  <span className="mr-2 inline-block rounded-md border border-google-border bg-white/[0.04] px-2 py-1 text-[10px] font-medium leading-none text-neutral-400 align-middle">
+                    {item.category}
+                  </span>
+                )}
+                <span>{item.action}</span>
               </li>
             ))}
           </ul>
         ) : (
-          <p className="text-[13px] text-neutral-400">
+          <p className="mt-3 pl-5 text-sm leading-6 text-neutral-400">
             {isFailedRun ? "Unavailable (execution failed)." : "No remediation steps recorded."}
           </p>
         )}
-      </section>
+      </details>
 
       {/* 5. Concise investigation limitations */}
-      <section className="space-y-2.5">
-        <h2 className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-          Limitations
-        </h2>
-
+      <details className="group">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg py-1 text-neutral-300 hover:text-white">
+          <span className="flex min-w-0 items-center gap-2">
+            <ChevronRight size={14} className="shrink-0 text-neutral-500 transition-transform group-open:rotate-90" />
+            <span className="text-[11px] font-semibold uppercase tracking-wider">Limitations</span>
+          </span>
+          <span className="shrink-0 rounded-full border border-google-border bg-white/[0.03] px-2 py-0.5 text-[10px] text-neutral-400">
+            {limitationCount}
+          </span>
+        </summary>
         {generalItems.length === 0 && capabilityGroups.length === 0 ? (
-          <p className="text-[13px] text-neutral-400">No investigation limitations recorded.</p>
+          <p className="mt-3 pl-5 text-sm leading-6 text-neutral-400">No investigation limitations recorded.</p>
         ) : (
-          <div className="space-y-2">
+          <div className="mt-3 space-y-2.5 pl-5">
             {generalItems.length > 0 && (
-              <ul className="space-y-1.5">
+              <ul className="space-y-2.5">
                 {generalItems.map((item, idx) => (
-                  <li key={idx} className="flex items-start gap-2.5">
-                    <span
-                      aria-hidden="true"
-                      className="mt-2 h-1.5 w-1.5 rounded-full bg-neutral-500 shrink-0"
-                    />
-                    <span className="min-w-0 flex-1 text-[13px] leading-6 text-neutral-300 break-words [overflow-wrap:anywhere]">
+                  <li key={idx} className="relative text-sm leading-6 text-neutral-300 break-words [overflow-wrap:anywhere] before:absolute before:-left-3 before:top-[0.65rem] before:h-1 before:w-1 before:rounded-full before:bg-neutral-500">
+                    <span>
                       {item}
                     </span>
                   </li>
@@ -275,23 +262,23 @@ function InvestigationOverviewTab({
             )}
 
             {capabilityGroups.length > 0 && (
-              <div className="space-y-1.5">
+              <ul className="space-y-2.5">
                 {capabilityGroups.map((group) => {
                   const isOpen = Boolean(expandedLimitations[group.key]);
                   const hasDetails =
                     group.technicalErrors.length > 0 || group.rawItems.length > 0;
 
                   return (
-                    <div
+                    <li
                       key={group.key}
-                      className="rounded-lg border border-google-border bg-black/40 px-3 py-2"
+                      className="relative text-sm leading-6 text-neutral-300 break-words [overflow-wrap:anywhere] before:absolute before:-left-3 before:top-[0.65rem] before:h-1 before:w-1 before:rounded-full before:bg-neutral-500"
                     >
-                      <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
                         <div className="flex items-start gap-2 min-w-0 flex-1">
-                          <span className="mt-0.5 rounded border border-google-border bg-google-surface px-1.5 py-0.5 text-[11px] font-medium leading-none text-neutral-200 shrink-0">
+                          <span className="mt-0.5 rounded border border-google-border bg-google-surface px-1.5 py-0.5 text-[10px] font-medium leading-none text-neutral-300 shrink-0">
                             {group.label}
                           </span>
-                          <span className="text-[13px] leading-5 text-neutral-300 break-words [overflow-wrap:anywhere]">
+                          <span className="min-w-0">
                             {group.summary}
                           </span>
                         </div>
@@ -309,7 +296,7 @@ function InvestigationOverviewTab({
                       </div>
 
                       {isOpen && hasDetails && (
-                        <div className="mt-2 pt-2 border-t border-google-border/70 space-y-1.5 text-xs">
+                        <div className="mt-2 space-y-1.5 text-xs">
                           {group.technicalErrors.map((err, eIdx) => (
                             <div
                               key={`err-${eIdx}`}
@@ -332,31 +319,15 @@ function InvestigationOverviewTab({
                           )}
                         </div>
                       )}
-                    </div>
+                    </li>
                   );
                 })}
-              </div>
+              </ul>
             )}
           </div>
         )}
-      </section>
+      </details>
 
-      {linkedPr && (
-        <button
-          type="button"
-          onClick={() => onSwitchTab("remediation")}
-          className="w-full flex items-center justify-between gap-3 rounded-lg border border-google-border bg-black/40 px-3.5 py-2.5 text-left hover:bg-google-hover transition-colors"
-        >
-          <div className="flex items-center gap-2.5 text-xs">
-            <GitPullRequest size={14} className="text-emerald-400 shrink-0" />
-            <span className="font-medium text-white">Draft pull request created</span>
-            <span className="text-neutral-300">
-              PR #{linkedPr.pr_number} · {linkedPr.tests_status || "Human review required"}
-            </span>
-          </div>
-          <ChevronRight size={14} className="text-neutral-400 shrink-0" />
-        </button>
-      )}
     </div>
   );
 }

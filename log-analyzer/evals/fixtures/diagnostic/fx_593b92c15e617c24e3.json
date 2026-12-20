@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_593b92c15e617c24e3",
+  "incident": {
+    "incident_id": "replay-5e617c24e3",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order listing is slow on very deep pages",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "list request offset=90000 limit=50; SQL duration 1.4s"
+  },
+  "metrics": {
+    "text": "latency grows with page offset; shallow page p95 60ms",
+    "numeric_samples": [
+      60.0
+    ]
+  },
+  "traces": {
+    "text": "DB query dominates at deep offsets",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "plan scans/skips 90000 rows then returns 50; index present"
+  },
+  "alert": {
+    "title": "Order listing is slow on very deep pages",
+    "state": "firing"
+  }
+}

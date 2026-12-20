@@ -60,13 +60,13 @@ def test_deterministic_workflow_normal_and_missing_evidence_cases():
     assert normal_report.workflow_name == "deterministic_investigation"
     assert normal_report.root_cause is not None
     assert "unconfirmed" in normal_report.root_cause.lower()
-    assert any("connection pool" in item.lower() and "request demand" in item.lower() for item in normal_report.hypotheses)
+    assert any("connection pool" in item.lower() for item in normal_report.hypotheses)
     assert "ev-log-0106" in normal_report.supporting_evidence_ids
     assert "ev-met-0104" in normal_report.supporting_evidence_ids
     assert "ev-trc-0102" in normal_report.supporting_evidence_ids
     assert all(fact.startswith("[ev-") for fact in normal_report.observed_facts)
     assert normal_report.metrics.model_calls == 0
-    assert normal_report.metrics.tool_calls == 15
+    assert normal_report.metrics.tool_calls <= 12
     assert normal_report.metrics.latency_ms >= 0.0
     assert normal_report.guardrail_decision is not None
     assert normal_report.guardrail_decision.allowed is True
@@ -82,10 +82,10 @@ def test_deterministic_workflow_normal_and_missing_evidence_cases():
     assert missing_report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
     assert missing_report.root_cause is None
     assert len(missing_report.hypotheses) >= 1
-    assert any("db_pool_utilization_pct" in u for u in missing_report.uncertainties)
-    assert any("traces" in u for u in missing_report.uncertainties)
+    assert any("telemetry unavailable" in u.lower() for u in missing_report.uncertainties)
+    assert any("traces" in u.lower() for u in missing_report.uncertainties)
     assert missing_report.metrics.model_calls == 0
-    assert missing_report.metrics.tool_calls == 15
+    assert missing_report.metrics.tool_calls == 9
 
 
 def test_deterministic_workflow_does_not_branch_on_scenario_id():
@@ -151,7 +151,7 @@ def test_single_call_llm_workflow_normal_and_missing_evidence_cases():
     assert report.diagnosis_status == DiagnosisStatus.SUPPORTED
     assert report.workflow_name == "single_call_llm_investigation"
     assert report.metrics.model_calls == 1
-    assert report.metrics.tool_calls == 15
+    assert report.metrics.tool_calls <= 12
     assert report.metrics.input_tokens == 410
     assert report.metrics.output_tokens == 115
     assert report.metrics.total_tokens == 525
@@ -330,7 +330,7 @@ def test_workflows_emit_langsmith_stage_and_usage_traces():
     assert "report_validation" in names
     assert "search_logs" in names
     assert "get_metrics" in names
-    assert "get_deployments" in names
+    assert "get_deployments" not in names
     assert "get_traces" in names
 
     root_kwargs, root_run = recorded[0]

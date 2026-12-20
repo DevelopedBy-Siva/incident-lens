@@ -299,8 +299,8 @@ describe("Incident workflow status and safety presentation", () => {
     expect(screen.getByText("timed out").closest("span[title='Execution lifecycle status']")).toHaveClass("text-amber-300");
     // Actual safety violation remains prominently visible on Overview without opening Technical Details
     expect(screen.getByText(/Blocked 1 unauthorized or policy-restricted operation/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Remediation" }));
-    expect(screen.getByText("Blocked by safety policy")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
+    expect(screen.getByText("Safety policy blocked an action")).toBeInTheDocument();
   });
 
   test("InvestigationPage Evidence tab hides raw JSON by default and expands cleanly on click", async () => {

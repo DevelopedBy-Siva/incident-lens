@@ -7,4 +7,4 @@ scrape_configs:
   - job_name: shopeasy
     metrics_path: /metrics
     static_configs:
-      - targets: ["checkout:8001", "payment:8002", "inventory:8003"]
+      - targets: ["shopeasy:8001"]

@@ -3,7 +3,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, validator
+from pydantic import BaseModel, root_validator, validator
 from sqlalchemy.orm import Session
 
 from app.control.auth import (
@@ -28,6 +28,8 @@ from app.shared.llm import (
     test_llm_connection,
 )
 from app.shared.observability import trace_operation
+from app.shared.pricing import ModelPricing, resolve_model_pricing
+from app.serving.mcp_guardrails import DEFAULT_MAX_TOTAL_TOKENS
 
 router = APIRouter()
 security = HTTPBearer()
@@ -67,11 +69,13 @@ class ProjectLogin(BaseModel):
 class ProjectSettings(BaseModel):
     user_email: Optional[str] = None
     password: Optional[str] = None
-    auto_create_draft_prs: Optional[bool] = None
     max_daily_investigations: Optional[int] = None
+    max_total_tokens: Optional[int] = None
     llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     llm_api_key: Optional[str] = None
+    input_cost_per_1m_usd: Optional[float] = None
+    output_cost_per_1m_usd: Optional[float] = None
 
     @validator("password")
     def validate_password(cls, v):
@@ -84,6 +88,26 @@ class ProjectSettings(BaseModel):
         if v is not None and not (1 <= int(v) <= 100):
             raise ValueError("max_daily_investigations must be between 1 and 100")
         return v
+
+    @validator("max_total_tokens")
+    def validate_max_total_tokens(cls, v):
+        if v is not None and not (1_000 <= int(v) <= 200_000):
+            raise ValueError("max_total_tokens must be between 1000 and 200000")
+        return v
+
+    @validator("input_cost_per_1m_usd", "output_cost_per_1m_usd")
+    def validate_token_cost(cls, v):
+        if v is not None and not (0 <= float(v) <= 100_000):
+            raise ValueError("token cost must be between 0 and 100000 USD per 1M tokens")
+        return v
+
+    @root_validator
+    def validate_pricing_pair(cls, values):
+        input_cost = values.get("input_cost_per_1m_usd")
+        output_cost = values.get("output_cost_per_1m_usd")
+        if (input_cost is None) != (output_cost is None):
+            raise ValueError("Set both token costs or leave both blank to use model pricing")
+        return values
 
     @validator("llm_provider")
     def validate_llm_provider(cls, v):
@@ -124,6 +148,7 @@ def _project_observability_status(project: Project, db: Session | None) -> tuple
 def _project_llm_status(project: Project, db: Session | None) -> dict:
     providers_map = extract_project_llm_providers(None)
     active_provider = DEFAULT_LLM_PROVIDER
+    max_total_tokens = DEFAULT_MAX_TOTAL_TOKENS
 
     if db is not None:
         row = (
@@ -136,6 +161,12 @@ def _project_llm_status(project: Project, db: Session | None) -> dict:
         )
         if row and isinstance(row.config_json, dict):
             cfg = row.config_json
+            try:
+                configured_budget = int(cfg.get("max_total_tokens"))
+                if 1_000 <= configured_budget <= 200_000:
+                    max_total_tokens = configured_budget
+            except (TypeError, ValueError):
+                pass
             raw_prov = str(cfg.get("provider") or DEFAULT_LLM_PROVIDER).strip().lower()
             if raw_prov in SUPPORTED_PROJECT_LLM_PROVIDERS:
                 active_provider = raw_prov
@@ -144,13 +175,7 @@ def _project_llm_status(project: Project, db: Session | None) -> dict:
     active_entry = providers_map.get(active_provider, {})
     has_key = bool(str(active_entry.get("api_key") or "").strip())
     masked_providers = {
-        prov_id: {
-            "provider": prov_id,
-            "label": SUPPORTED_PROJECT_LLM_PROVIDERS[prov_id]["label"],
-            "default_model": SUPPORTED_PROJECT_LLM_PROVIDERS[prov_id]["default_model"],
-            "model": entry.get("model") or default_model_for_provider(prov_id),
-            "api_key_configured": bool(str(entry.get("api_key") or "").strip()),
-        }
+        prov_id: _masked_project_provider(prov_id, entry)
         for prov_id, entry in providers_map.items()
     }
     return {
@@ -159,6 +184,28 @@ def _project_llm_status(project: Project, db: Session | None) -> dict:
         "api_key_configured": has_key,
         "api_key": (HIDDEN if project.is_test else "••••••") if has_key else None,
         "providers": masked_providers,
+        "max_total_tokens": max_total_tokens,
+    }
+
+
+def _masked_project_provider(prov_id: str, entry: dict) -> dict:
+    model = entry.get("model") or default_model_for_provider(prov_id)
+    input_cost = entry.get("input_cost_per_1m_usd")
+    output_cost = entry.get("output_cost_per_1m_usd")
+    custom_pricing = (
+        ModelPricing(input_per_1m_usd=input_cost, output_per_1m_usd=output_cost)
+        if input_cost is not None and output_cost is not None
+        else None
+    )
+    pricing = resolve_model_pricing(model, custom_pricing=custom_pricing)
+    return {
+        "provider": prov_id,
+        "label": SUPPORTED_PROJECT_LLM_PROVIDERS[prov_id]["label"],
+        "default_model": SUPPORTED_PROJECT_LLM_PROVIDERS[prov_id]["default_model"],
+        "model": model,
+        "api_key_configured": bool(str(entry.get("api_key") or "").strip()),
+        "input_cost_per_1m_usd": pricing.input_per_1m_usd if pricing else None,
+        "output_cost_per_1m_usd": pricing.output_per_1m_usd if pricing else None,
     }
 
 
@@ -172,8 +219,8 @@ def _project_to_dict(project: Project, db: Session | None = None) -> dict:
         "created_at": project.created_at.isoformat(),
         "is_test": t,
         "user_email": HIDDEN if t else project.user_email,
-        "auto_create_draft_prs": bool(getattr(project, "auto_create_draft_prs", False)),
         "max_daily_investigations": int(getattr(project, "max_daily_investigations", 20) or 20),
+        "max_total_tokens": llm_info["max_total_tokens"],
         "llm_provider": llm_info["provider"],
         "llm_model": llm_info["model"],
         "llm_api_key_configured": llm_info["api_key_configured"],
@@ -291,16 +338,20 @@ def update_settings(
     if settings.user_email is not None:
         project.user_email = settings.user_email.strip() or None
 
-    if settings.auto_create_draft_prs is not None:
-        project.auto_create_draft_prs = bool(settings.auto_create_draft_prs)
-
     if settings.max_daily_investigations is not None:
         project.max_daily_investigations = int(settings.max_daily_investigations)
 
     if any(
         val is not None
-        for val in (settings.llm_provider, settings.llm_model, settings.llm_api_key)
-    ):
+        for val in (
+            settings.llm_provider,
+            settings.llm_model,
+            settings.llm_api_key,
+            settings.max_total_tokens,
+            settings.input_cost_per_1m_usd,
+            settings.output_cost_per_1m_usd,
+        )
+    ) or "input_cost_per_1m_usd" in settings.__fields_set__ or "output_cost_per_1m_usd" in settings.__fields_set__:
         llm_row = (
             db.query(ProjectIntegration)
             .filter(
@@ -329,10 +380,20 @@ def update_settings(
             else:
                 entry.pop("api_key", None)
 
+        if "input_cost_per_1m_usd" in settings.__fields_set__:
+            if settings.input_cost_per_1m_usd is None:
+                entry.pop("input_cost_per_1m_usd", None)
+                entry.pop("output_cost_per_1m_usd", None)
+            else:
+                entry["input_cost_per_1m_usd"] = float(settings.input_cost_per_1m_usd)
+                entry["output_cost_per_1m_usd"] = float(settings.output_cost_per_1m_usd)
+
         providers_map[target_provider] = entry
         cfg["providers"] = providers_map
         cfg["provider"] = target_provider
         cfg["model"] = entry["model"]
+        if settings.max_total_tokens is not None:
+            cfg["max_total_tokens"] = int(settings.max_total_tokens)
         if entry.get("api_key"):
             cfg["api_key"] = entry["api_key"]
             cfg["access_mode"] = "custom"

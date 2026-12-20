@@ -1,0 +1,39 @@
+{
+  "fixture_id": "fx_b680131c22264b8a1a",
+  "incident": {
+    "incident_id": "replay-22264b8a1a",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "New orders are rejected",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "SQLSTATE 23505 duplicate key violates orders_external_ref_key"
+  },
+  "metrics": {
+    "text": "order insert errors 0->18/min; latency normal",
+    "numeric_samples": [
+      0.0,
+      18.0
+    ]
+  },
+  "traces": {
+    "text": "INSERT orders span status ERROR",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "constraint unique external_ref; existing order external_ref E-17; attempted value E-17"
+  },
+  "alert": {
+    "title": "New orders are rejected",
+    "state": "firing"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_8366ae1ea52c02122c",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Database rejects unsafe concurrent serializable transactions",
+  "reference_root_cause": "Serialization conflict under concurrent inventory updates",
+  "acceptable_equivalents": "serializable isolation conflict; concurrent update conflict",
+  "unsupported_or_alternative": "Deadlock wrong SQLSTATE and no circular wait",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:f839d54460ea33a6d4"
+}

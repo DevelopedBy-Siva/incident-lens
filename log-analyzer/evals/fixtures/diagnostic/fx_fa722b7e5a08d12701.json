@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_fa722b7e5a08d12701",
+  "incident": {
+    "incident_id": "replay-5a08d12701",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order creation returns authorization errors for a subset of users",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "token validation failed: expired token; signature valid"
+  },
+  "metrics": {
+    "text": "401 rate rises for expired-token cohort; fresh tokens succeed",
+    "numeric_samples": [
+      401.0
+    ]
+  },
+  "traces": {
+    "text": "auth middleware rejects request; handler absent",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "user accounts exist and are active; no order writes for rejected requests"
+  },
+  "alert": {
+    "title": "Order creation returns authorization errors for a subset of users",
+    "state": "firing"
+  }
+}

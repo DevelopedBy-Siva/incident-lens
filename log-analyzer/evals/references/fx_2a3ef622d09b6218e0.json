@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_2a3ef622d09b6218e0",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Many sequential DB round trips accumulate latency",
+  "reference_root_cause": "N+1 query pattern loading order item details",
+  "acceptable_equivalents": "repeated per-item queries; N+1 retrieval",
+  "unsupported_or_alternative": "Missing index unsupported by fast individual queries",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:3be97a44040acab046"
+}

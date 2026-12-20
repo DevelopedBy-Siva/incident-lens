@@ -1,4 +1,4 @@
-"""Shared predefined evidence collection through the four investigation tools."""
+"""Fixed, bounded evidence collection through the shared diagnostic tools."""
 
 from __future__ import annotations
 
@@ -8,37 +8,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.data.scenarios import ScenarioEnvironment
-from app.serving.evidence_provider import GrafanaLiveProvider
 from app.serving.mcp_guardrails import ToolAuthorizationContext
+from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.tools import build_investigation_tools
 from app.shared.incident_policy import POLICY_VERSION
 from app.shared.langsmith import trace_stage
 from app.shared.schemas import EvidenceRecord, IncidentInput, ToolOutcomeStatus, ToolResult
 
-LOG_LOOKBACK_MINUTES = 25
+LOG_LOOKBACK_MINUTES = 10
 POST_INCIDENT_MINUTES = 5
-DEPLOYMENT_LOOKBACK_DAYS = 7
 
-SERVICE_METRICS = (
-    "http_500_rate_pct",
-    "request_rate_rps",
-    "concurrent_requests",
-    "db_pool_utilization_pct",
-)
-DB_METRICS = (
-    "db_cpu_pct",
-    "db_query_latency_ms",
-    "db_active_connections",
-)
-CACHE_METRICS = (
-    "memory_utilization_pct",
-    "oom_errors_count",
-    "evicted_keys_per_sec",
-    "cache_hit_rate_pct",
-)
-PAYMENT_METRICS = (
-    "payment_auth_401_rate_pct",
-)
 LOG_SEVERITIES = ("error", "warn")
 
 
@@ -81,9 +60,11 @@ def collect_predefined_evidence(
     model_name: str = "deterministic",
     model_provider: str | None = None,
     auth_context: ToolAuthorizationContext | None = None,
+    mcp_runtime: MCPSessionPool | None = None,
+    mcp_integrations: Sequence[Any] = (),
     extra_secrets: Sequence[str] = (),
 ) -> PredefinedEvidenceBundle:
-    """Gather logs, metrics, deployments, and traces via the shared tools."""
+    """Gather a stable log, metric, trace, and database diagnostic bundle."""
     incident = scenario.get_initial_incident()
     now = datetime.now(timezone.utc)
     first_seen = _utc(incident.first_seen, now - timedelta(minutes=10))
@@ -91,11 +72,8 @@ def collect_predefined_evidence(
 
     telemetry_start = first_seen - timedelta(minutes=LOG_LOOKBACK_MINUTES)
     telemetry_end = last_seen + timedelta(minutes=POST_INCIDENT_MINUTES)
-    deployment_start = telemetry_end - timedelta(hours=DEPLOYMENT_LOOKBACK_DAYS * 24 - 1)
-    deployment_end = telemetry_end
 
     telemetry_range = _format_window(telemetry_start, telemetry_end)
-    deployment_range = _format_window(deployment_start, deployment_end)
 
     tools = {
         tool.name: tool
@@ -105,6 +83,8 @@ def collect_predefined_evidence(
             workflow_name=workflow_name,
             model_name=model_name,
             auth_context=auth_context,
+            mcp_runtime=mcp_runtime,
+            mcp_integrations=mcp_integrations,
             extra_secrets=extra_secrets,
         )
     }
@@ -116,6 +96,18 @@ def collect_predefined_evidence(
     failed_tools: set[str] = set()
 
     def _invoke(tool_name: str, payload: dict[str, Any], gap_label: str) -> ToolResult:
+        if tool_name not in tools:
+            result = ToolResult(
+                call_id=f"unavailable-{tool_name}",
+                tool_name=tool_name,
+                success=False,
+                status=ToolOutcomeStatus.UNAVAILABLE,
+                message=f"{tool_name} capability is not configured.",
+            )
+            tool_results.append(result)
+            tool_events.append({"request": {"tool_name": tool_name, "arguments": payload}, "result": result.model_dump(mode="json")})
+            unavailable_signals.append(f"{gap_label} (capability unavailable)")
+            return result
         raw_result = tools[tool_name].invoke(payload)
         result = ToolResult.model_validate(raw_result)
         tool_results.append(result)
@@ -147,26 +139,6 @@ def collect_predefined_evidence(
                 evidence_by_id.setdefault(record.evidence_id, record)
         return result
 
-    def _is_db(svc: str) -> bool:
-        low = svc.lower()
-        return "db" in low or "postgres" in low
-
-    def _is_cache(svc: str) -> bool:
-        low = svc.lower()
-        return "redis" in low or "cache" in low
-
-    def _is_external(svc: str) -> bool:
-        return "external" in svc.lower()
-
-    def _is_app_service(svc: str) -> bool:
-        return svc == incident.source or (
-            not _is_db(svc) and not _is_cache(svc) and not _is_external(svc)
-        )
-
-    ordered_services = [incident.source] + [
-        svc for svc in scenario.allowed_services if svc != incident.source
-    ]
-
     with trace_stage(
         stage_name="evidence_retrieval",
         investigation_id=investigation_id,
@@ -180,34 +152,43 @@ def collect_predefined_evidence(
             "telemetry_range": telemetry_range,
         },
     ) as stage_run:
-        # 1. Prefer structured severity filtering; level names are not message text.
-        for svc in ordered_services:
-            levels = LOG_SEVERITIES if (svc == incident.source or not _is_db(svc)) else ("error",)
-            sev_result = _invoke(
-                "search_logs",
-                {
-                    "service": svc,
-                    "time_range": telemetry_range,
-                    "severity": list(levels),
-                },
-                f"{svc} logs (severity={','.join(levels)})",
+        # Fixed retrieval never uses case labels or reference data to choose its calls.
+        _invoke(
+            "search_logs",
+            {"service": incident.source, "time_range": telemetry_range, "severity": list(LOG_SEVERITIES)},
+            f"{incident.source} error and warning logs",
+        )
+        # Discover only names exposed by the authorized metrics source, then
+        # query one representative error, request, pool, and latency series.
+        # The selection is source metadata driven and never uses case labels.
+        metric_catalog = _invoke("list_metrics", {"service": incident.source}, f"{incident.source} metric catalog")
+        metric_rows = (
+            (metric_catalog.output or {}).get("metrics", [])
+            if isinstance(metric_catalog.output, dict)
+            else []
+        )
+        metric_names = [
+            str(item.get("metric") or "").strip()
+            for item in metric_rows
+            if isinstance(item, dict) and str(item.get("metric") or "").strip()
+        ]
+        groups = (
+            ("error", ("error", "failure", "5xx")),
+            ("request", ("request", "throughput", "req_rate")),
+            ("pool", ("pool", "connection")),
+            ("latency", ("latency", "duration", "p50", "p95", "p99", "slow")),
+        )
+        selected_metrics: list[str] = []
+        for _, tokens in groups:
+            match = next(
+                (name for name in metric_names if any(token in name.lower() for token in tokens)),
+                None,
             )
-            # In live logs-only mode, services like payment may log latency issues at info level.
-            if (
-                isinstance(scenario, GrafanaLiveProvider)
-                and sev_result.status == ToolOutcomeStatus.EMPTY
-            ):
-                _invoke(
-                    "search_logs",
-                    {
-                        "service": svc,
-                        "time_range": telemetry_range,
-                    },
-                    f"{svc} logs (unfiltered fallback)",
-                )
-
-        # 2. Metrics on incident source and role-matched infrastructure/domain services
-        for metric in SERVICE_METRICS:
+            if match and match not in selected_metrics:
+                selected_metrics.append(match)
+        if not metric_names:
+            selected_metrics = ["error_rate", "request_rate", "pool_utilization", "p95"]
+        for metric in selected_metrics[:4]:
             _invoke(
                 "get_metrics",
                 {
@@ -218,67 +199,23 @@ def collect_predefined_evidence(
                 f"{incident.source} metric {metric}",
             )
 
-        for svc in ordered_services:
-            if svc != incident.source and _is_db(svc):
-                for metric in DB_METRICS:
-                    _invoke(
-                        "get_metrics",
-                        {
-                            "service": svc,
-                            "metric": metric,
-                            "time_range": telemetry_range,
-                        },
-                        f"{svc} metric {metric}",
-                    )
-            if _is_cache(svc):
-                for metric in CACHE_METRICS:
-                    _invoke(
-                        "get_metrics",
-                        {
-                            "service": svc,
-                            "metric": metric,
-                            "time_range": telemetry_range,
-                        },
-                        f"{svc} metric {metric}",
-                    )
-            if "payment" in svc.lower() and not _is_external(svc):
-                for metric in PAYMENT_METRICS:
-                    _invoke(
-                        "get_metrics",
-                        {
-                            "service": svc,
-                            "metric": metric,
-                            "time_range": telemetry_range,
-                        },
-                        f"{svc} metric {metric}",
-                    )
+        _invoke("get_traces", {"service": incident.source, "time_range": telemetry_range}, f"{incident.source} traces")
 
-        # 3. Recent deployments on application services (excluding pure infra/external/gateway)
-        app_services = [
-            svc
-            for svc in ordered_services
-            if _is_app_service(svc) and "gateway" not in svc.lower()
-        ]
-        for svc in app_services:
-            _invoke(
-                "get_deployments",
-                {
-                    "service": svc,
-                    "time_range": deployment_range,
-                },
-                f"{svc} deployments",
-            )
+        # These four diagnostics form a stable, read-only database pass. A
+        # missing MCP capability is recorded as unavailable and does not stop
+        # the other sources.
+        db_queries = (
+            ("inspect_schema", {"schemas": ["public"]}, "database schema"),
+            ("get_connection_stats", {"purpose": "incident diagnostics"}, "database connection stats"),
+            ("get_lock_waits", {"purpose": "incident diagnostics"}, "database lock waits"),
+            ("get_slow_queries", {"min_duration_ms": 100}, "database slow queries"),
+            ("get_database_logs", {"log_source": "postgres", "lookback_minutes": 60}, "database logs"),
+        )
+        for tool_name, payload, label in db_queries:
+            _invoke(tool_name, payload, label)
 
-        # 4. Distributed traces on incident source and peer application services
-        for svc in app_services:
-            _invoke(
-                "get_traces",
-                {
-                    "service": svc,
-                    "time_range": telemetry_range,
-                },
-                f"{svc} traces",
-            )
+        # At most twelve dispatches: logs, metric catalog, four metric queries,
+        # traces, and five DB checks.
 
         records = sorted(
             evidence_by_id.values(),
@@ -309,6 +246,6 @@ def collect_predefined_evidence(
         tool_call_count=len(tool_results),
         telemetry_start=telemetry_start,
         telemetry_end=telemetry_end,
-        deployment_start=deployment_start,
-        deployment_end=deployment_end,
+        deployment_start=None,
+        deployment_end=None,
     )

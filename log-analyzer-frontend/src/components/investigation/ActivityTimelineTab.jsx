@@ -418,19 +418,19 @@ function ActivityTimelineTab({ detail, evidenceIndex, safety: passedSafety, onSe
               </div>
             </div>
 
-            <dl className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-neutral-400">
+            <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
               {metrics.provider && (
-                <div>
-                  <dt className="inline">Model: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5 sm:col-span-2">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Model</dt>
+                  <dd className="break-words font-mono text-xs leading-relaxed text-neutral-200 [overflow-wrap:anywhere]">
                     {[metrics.provider, metrics.model_name].filter(Boolean).join(" / ")}
                   </dd>
                 </div>
               )}
               {(metrics.input_tokens != null || metrics.output_tokens != null) && (
-                <div>
-                  <dt className="inline">Tokens: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Tokens</dt>
+                  <dd className="font-mono text-xs leading-relaxed text-neutral-200">
                     {metrics.input_tokens ?? 0} in / {metrics.output_tokens ?? 0} out
                     {metrics.reasoning_tokens ? ` / ${metrics.reasoning_tokens} reasoning` : ""}
                     {metrics.cached_tokens ? ` / ${metrics.cached_tokens} cached` : ""}
@@ -438,9 +438,9 @@ function ActivityTimelineTab({ detail, evidenceIndex, safety: passedSafety, onSe
                 </div>
               )}
               {budgets && (budgets.max_model_calls != null || budgets.max_tool_calls != null) && (
-                <div>
-                  <dt className="inline">Budgets: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Budgets</dt>
+                  <dd className="font-mono text-xs leading-relaxed text-neutral-200">
                     {budgets.max_model_calls != null
                       ? `${modelCallsUsed} / ${budgets.max_model_calls}`
                       : String(modelCallsUsed)}{" "}
@@ -453,12 +453,12 @@ function ActivityTimelineTab({ detail, evidenceIndex, safety: passedSafety, onSe
                 </div>
               )}
               {dispositionLabel && (
-                <div>
-                  <dt className="inline">Disposition: </dt>
-                  <dd className="inline font-medium text-neutral-200">
-                    {dispositionLabel}
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Disposition</dt>
+                  <dd className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs font-medium text-neutral-100">
+                    <span>{dispositionLabel}</span>
                     {safety.effectiveDisposition && (
-                      <span className="ml-1 font-mono text-[11px] text-neutral-400">
+                      <span className="font-mono text-[10px] text-neutral-500">
                         ({safety.effectiveDisposition})
                       </span>
                     )}
@@ -466,42 +466,54 @@ function ActivityTimelineTab({ detail, evidenceIndex, safety: passedSafety, onSe
                 </div>
               )}
               {safety.effectiveSeverity && (
-                <div className="capitalize">
-                  <dt className="inline">Severity: </dt>
-                  <dd className="inline font-medium text-neutral-200">
-                    {safety.effectiveSeverity}
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Severity</dt>
+                  <dd>
+                    <span className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold capitalize ${
+                      ["critical", "high"].includes(String(safety.effectiveSeverity).toLowerCase())
+                        ? "border-red-500/30 bg-red-500/10 text-red-300"
+                        : String(safety.effectiveSeverity).toLowerCase() === "medium"
+                        ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                        : "border-google-border bg-white/5 text-neutral-200"
+                    }`}>
+                      {safety.effectiveSeverity}
+                    </span>
                   </dd>
                 </div>
               )}
               {detail?.diagnosis_status && (
-                <div>
-                  <dt className="inline">Raw diagnosis status: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Raw diagnosis status</dt>
+                  <dd className="font-mono text-xs text-neutral-200">
                     {detail.diagnosis_status}
                   </dd>
                 </div>
               )}
               {detail?.investigation_id && (
-                <div>
-                  <dt className="inline">Investigation ID: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Investigation ID</dt>
+                  <dd className="break-all font-mono text-[11px] leading-relaxed text-neutral-300">
                     {detail.investigation_id}
                   </dd>
                 </div>
               )}
               {detail?.incident_id && (
-                <div>
-                  <dt className="inline">Incident ID: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5">
+                  <dt className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Incident ID</dt>
+                  <dd className="break-all font-mono text-[11px] leading-relaxed text-neutral-300">
                     {detail.incident_id}
                   </dd>
                 </div>
               )}
               {safety.tags?.length > 0 && (
-                <div>
-                  <dt className="inline">Policy tags: </dt>
-                  <dd className="inline font-mono text-[11px] text-neutral-300">
-                    {safety.tags.join(", ")}
+                <div className="min-w-0 rounded-lg border border-google-border/80 bg-black/25 px-3 py-2.5 sm:col-span-2 xl:col-span-4">
+                  <dt className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Policy tags</dt>
+                  <dd className="flex flex-wrap gap-1.5">
+                    {safety.tags.map((tag) => (
+                      <span key={tag} className="max-w-full break-words rounded-md border border-sky-400/15 bg-sky-400/[0.06] px-2 py-1 font-mono text-[10px] leading-snug text-sky-200/80 [overflow-wrap:anywhere]">
+                        {tag}
+                      </span>
+                    ))}
                   </dd>
                 </div>
               )}

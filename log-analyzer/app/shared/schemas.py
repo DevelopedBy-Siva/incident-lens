@@ -373,9 +373,17 @@ def model_investigation_output_contract() -> str:
 
     properties = schema.get("properties") or {}
     required = list(schema.get("required") or [])
+    key_diagnostic_fields = [
+        name for name in ("root_cause", "observed_facts", "supporting_evidence_ids", "uncertainties")
+        if name in properties and name not in set(required)
+    ]
     contract = {
         "required": required,
-        "optional_may_be_omitted": [name for name in properties if name not in set(required)],
+        "required_when_diagnosed": key_diagnostic_fields,
+        "optional_may_be_omitted": [
+            name for name in properties
+            if name not in set(required) and name not in set(key_diagnostic_fields)
+        ],
         "json_schema": {
             "type": schema.get("type", "object"),
             "required": required,

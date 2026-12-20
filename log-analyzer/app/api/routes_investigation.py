@@ -14,7 +14,7 @@ Register in app/main.py:
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import Any, Literal, Optional
@@ -29,7 +29,6 @@ from app.serving.live_incident_runner import (
 )
 from app.serving.mcp_guardrails import ToolAuthorizationContext
 from app.serving.models import Analysis, ScenarioInvestigation
-from app.serving.remediation import RemediationPatch, run_remediation_workflow
 from app.shared.database import get_db
 from app.shared.llm import configured_llm_settings, has_llm_credentials
 from app.shared.schemas import IncidentInput
@@ -201,60 +200,6 @@ def investigate_live_incident(
         "status": row.status,
         "created_at": _iso_utc(row.created_at),
     }
-
-
-class RemediateInvestigationRequest(BaseModel):
-    repository: str = Field(..., min_length=3, max_length=200)
-    base_branch: str = "main"
-    base_sha: str = Field(..., min_length=4, max_length=80)
-    title: str = ""
-    summary: str = ""
-    changed_files: dict[str, str] = Field(default_factory=dict)
-    test_command: list[str] = Field(default_factory=list)
-
-
-@router.post("/investigations/{investigation_id}/remediate")
-def remediate_investigation(
-    investigation_id: str,
-    body: RemediateInvestigationRequest,
-    project: Project = Depends(get_current_project),
-    db: Session = Depends(get_db),
-):
-    """Validate and optionally create a draft PR for an evidence-supported investigation."""
-    inv = (
-        db.query(ScenarioInvestigation)
-        .filter(
-            ScenarioInvestigation.id == investigation_id,
-            ScenarioInvestigation.project_id == project.id,
-        )
-        .first()
-    )
-    if not inv:
-        raise HTTPException(status_code=404, detail="Investigation not found")
-
-    incident = (
-        db.query(Incident)
-        .filter(Incident.id == inv.incident_id, Incident.project_id == project.id)
-        .first()
-        if inv.incident_id
-        else None
-    )
-    patch = RemediationPatch(
-        repository=body.repository,
-        base_branch=body.base_branch,
-        base_sha=body.base_sha,
-        title=body.title,
-        summary=body.summary,
-        changed_files=body.changed_files,
-        test_command=body.test_command,
-    )
-    return run_remediation_workflow(
-        db,
-        project=project,
-        investigation=inv,
-        patch=patch,
-        incident=incident,
-    )
 
 
 # ---------------------------------------------------------------------------

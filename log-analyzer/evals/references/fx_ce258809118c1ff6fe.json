@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_ce258809118c1ff6fe",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Foreign key rejects nonexistent customer reference",
+  "reference_root_cause": "Order references missing customer",
+  "acceptable_equivalents": "referential integrity violation; absent parent customer",
+  "unsupported_or_alternative": "Pool exhaustion contradicted by rapid SQL errors",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:c4b5c8dcaf082be991"
+}

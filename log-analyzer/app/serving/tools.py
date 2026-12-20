@@ -6,9 +6,7 @@ import json
 import inspect
 import posixpath
 import re
-from threading import Lock
 import uuid
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
@@ -44,11 +42,6 @@ from app.serving.supabase_mcp_provider import (
     normalize_supabase_response,
     select_supabase_remote_tool,
 )
-from app.serving.github_mcp_provider import (
-    GitHubBranchResolutionError, GitHubMCPMappingError, build_github_remote_arguments,
-    classify_directory_entry, extract_single_commit_sha,
-    normalize_github_response, select_github_remote_tool,
-)
 from app.shared.incident_policy import POLICY_VERSION
 from app.shared.langsmith import sanitize_payload, sanitize_sensitive_text, trace_tool_call
 from app.shared.schemas import EvidenceRecord, ToolOutcomeStatus, ToolResult
@@ -61,9 +54,6 @@ MAX_TOOL_OUTPUT_CHARS = DEFAULT_MAX_TOOL_OUTPUT_CHARS
 DEFAULT_TOOL_TIMEOUT = DEFAULT_TOOL_TIMEOUT_SECONDS
 MAX_QUERY_LENGTH = 200
 _METRIC_NAME_PATTERN = re.compile(r"^(?:[a-zA-Z0-9_.-]{1,80}|(?:latency_)?p(?:50|90|95|99))$", re.IGNORECASE)
-_GITHUB_BRANCH_RESOLUTION_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
-_GITHUB_BRANCH_RESOLUTION_CACHE_LOCK = Lock()
-_MAX_GITHUB_BRANCH_RESOLUTION_CACHE_ENTRIES = 512
 
 
 def _coerce_null_str(value: Any) -> Any:
@@ -212,33 +202,6 @@ class GetAlertDetailsInput(BaseModel):
         return _coerce_null_str(value)
 
 
-class GitHubSearchCodeInput(BaseModel):
-    query: str = Field(min_length=1, max_length=120, description="Plain code term; repository/path qualifiers are added by authorization.")
-    ref: str | None = Field(default=None, description="Authorized branch or reference.")
-    limit: int = Field(default=8, ge=1, le=8)
-
-
-class GitHubGetFileInput(BaseModel):
-    path: str = Field(min_length=1, description="Repository-relative source path in an authorized directory.")
-    ref: str | None = Field(default=None, description="Authorized branch or reference.")
-    start_line: int = Field(default=1, ge=1, description="Optional 1-based starting line number.")
-    end_line: int | None = Field(
-        default=None,
-        ge=1,
-        description="Optional inclusive ending line number; excerpt remains bounded to 6000 chars and MAX_GITHUB_LINES.",
-    )
-
-
-class GitHubListCommitsInput(BaseModel):
-    ref: str | None = Field(default=None, description="Authorized branch or reference.")
-    limit: int = Field(default=5, ge=1, le=5)
-
-
-class GitHubGetCommitInput(BaseModel):
-    sha: str = Field(min_length=40, max_length=40, description="Full commit SHA; changed paths are filtered to authorized source directories.")
-    ref: str | None = Field(default=None, description="Authorized branch or reference associated with this investigation.")
-
-
 class InspectSchemaInput(BaseModel):
     """Arguments for inspect_schema."""
 
@@ -315,6 +278,43 @@ def _utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _effective_live_time_range(
+    scenario: ScenarioEnvironment,
+    requested: TimeRange,
+) -> TimeRange:
+    """Keep live Grafana queries near the alert episode, even if the model widens them."""
+    get_incident = getattr(scenario, "get_initial_incident", None)
+    if not callable(get_incident):
+        return requested
+    try:
+        incident = get_incident()
+    except Exception:  # noqa: BLE001 - a missing optional scope must not break investigations
+        return requested
+    metadata = getattr(incident, "metadata", None)
+    if not isinstance(metadata, dict) or metadata.get("telemetry_mode") != "grafana_mcp":
+        return requested
+
+    first_seen = getattr(incident, "first_seen", None)
+    last_seen = getattr(incident, "last_seen", None)
+    if first_seen is None and last_seen is None:
+        return requested
+    anchor_start = _utc(first_seen) if first_seen is not None else _utc(last_seen) - timedelta(minutes=5)
+    anchor_end = _utc(last_seen) if last_seen is not None else _utc(first_seen) + timedelta(minutes=5)
+    padding = timedelta(seconds=60)
+    allowed_start = anchor_start - padding
+    allowed_end = min(anchor_end + padding, datetime.now(timezone.utc))
+    if allowed_end <= allowed_start:
+        return requested
+
+    requested_start = _utc(requested.start)
+    requested_end = _utc(requested.end)
+    clipped_start = max(requested_start, allowed_start)
+    clipped_end = min(requested_end, allowed_end)
+    if clipped_start < clipped_end:
+        return TimeRange(start=clipped_start, end=clipped_end)
+    return TimeRange(start=allowed_start, end=allowed_end)
 
 
 def _validate_scope_and_window(
@@ -701,9 +701,10 @@ def build_investigation_tools(
         correlation_id: str | None = None,
         trace_id: str | None = None,
     ) -> dict[str, Any]:
+        effective_time_range = _effective_live_time_range(scenario, time_range)
         args = {
             "service": service,
-            "time_range": time_range.model_dump(mode="json"),
+            "time_range": effective_time_range.model_dump(mode="json"),
             "query": query,
             "severity": severity,
             "correlation_id": correlation_id,
@@ -714,7 +715,7 @@ def build_investigation_tools(
             scope_error = _validate_scope_and_window(
                 scenario,
                 service=service,
-                time_range=time_range,
+                time_range=effective_time_range,
                 max_hours=DEFAULT_MAX_TIME_RANGE_HOURS,
             )
             if scope_error:
@@ -761,8 +762,8 @@ def build_investigation_tools(
 
             query_args = dict(
                 service=service.strip(),
-                start=time_range.start,
-                end=time_range.end,
+                start=effective_time_range.start,
+                end=effective_time_range.end,
                 query=cleaned_query,
                 limit=MAX_RECORDS_PER_TOOL_CALL,
                 max_content_chars=MAX_CONTENT_CHARS,
@@ -811,17 +812,18 @@ def build_investigation_tools(
     def get_metrics(
         service: str, metric: str, time_range: TimeRange
     ) -> dict[str, Any]:
+        effective_time_range = _effective_live_time_range(scenario, time_range)
         args = {
             "service": service,
             "metric": metric,
-            "time_range": time_range.model_dump(mode="json"),
+            "time_range": effective_time_range.model_dump(mode="json"),
         }
 
         def _execute() -> ToolResult:
             scope_error = _validate_scope_and_window(
                 scenario,
                 service=service,
-                time_range=time_range,
+                time_range=effective_time_range,
                 max_hours=DEFAULT_MAX_TIME_RANGE_HOURS,
             )
             if scope_error:
@@ -858,8 +860,8 @@ def build_investigation_tools(
             records, total = scenario.query_metrics(
                 service=cleaned_service,
                 metric=cleaned_metric,
-                start=time_range.start,
-                end=time_range.end,
+                start=effective_time_range.start,
+                end=effective_time_range.end,
                 limit=MAX_RECORDS_PER_TOOL_CALL,
             )
             if not records:
@@ -960,16 +962,17 @@ def build_investigation_tools(
         )
 
     def get_deployments(service: str, time_range: TimeRange) -> dict[str, Any]:
+        effective_time_range = _effective_live_time_range(scenario, time_range)
         args = {
             "service": service,
-            "time_range": time_range.model_dump(mode="json"),
+            "time_range": effective_time_range.model_dump(mode="json"),
         }
 
         def _execute() -> ToolResult:
             scope_error = _validate_scope_and_window(
                 scenario,
                 service=service,
-                time_range=time_range,
+                time_range=effective_time_range,
                 max_hours=DEPLOYMENT_MAX_TIME_RANGE_HOURS,
             )
             if scope_error:
@@ -994,8 +997,8 @@ def build_investigation_tools(
                 )
             records, total = scenario.query_deployments(
                 service=service.strip(),
-                start=time_range.start,
-                end=time_range.end,
+                start=effective_time_range.start,
+                end=effective_time_range.end,
                 limit=MAX_RECORDS_PER_TOOL_CALL,
                 max_content_chars=MAX_CONTENT_CHARS,
             )
@@ -1032,9 +1035,10 @@ def build_investigation_tools(
         )
 
     def get_traces(service: str, time_range: TimeRange, trace_id: str | None = None) -> dict[str, Any]:
+        effective_time_range = _effective_live_time_range(scenario, time_range)
         args = {
             "service": service,
-            "time_range": time_range.model_dump(mode="json"),
+            "time_range": effective_time_range.model_dump(mode="json"),
             "trace_id": trace_id,
         }
 
@@ -1042,7 +1046,7 @@ def build_investigation_tools(
             scope_error = _validate_scope_and_window(
                 scenario,
                 service=service,
-                time_range=time_range,
+                time_range=effective_time_range,
                 max_hours=DEFAULT_MAX_TIME_RANGE_HOURS,
             )
             if scope_error:
@@ -1072,8 +1076,8 @@ def build_investigation_tools(
                 )
             trace_args = dict(
                 service=service.strip(),
-                start=time_range.start,
-                end=time_range.end,
+                start=effective_time_range.start,
+                end=effective_time_range.end,
                 limit=MAX_RECORDS_PER_TOOL_CALL,
                 max_content_chars=MAX_CONTENT_CHARS,
             )
@@ -1462,174 +1466,5 @@ def build_investigation_tools(
             if select_supabase_remote_tool(sb_tool.name, sb_allowed):
                 tools.append(sb_tool)
 
-    github_mcp = next((row for row in mcp_integrations if getattr(row, "integration_type", None) == "github_mcp" and bool(getattr(row, "enabled", False)) and str((getattr(row, "config_json", None) or {}).get("server_url") or "").strip()), None)
-    if github_mcp is not None and mcp_runtime is not None:
-        gh_config = dict(getattr(github_mcp, "config_json", None) or {})
-        gh_allowed = {str(n) for n in gh_config.get("server_tool_names") or []} & {str(n) for n in gh_config.get("authorized_mcp_tools") or []}
-        search_manifest = next((item for item in gh_config.get("tools") or [] if isinstance(item, dict) and item.get("name") == "search_code"), {})
-        search_props = (search_manifest.get("inputSchema") or search_manifest.get("input_schema") or {}).get("properties") or {}
-        if "ref" not in search_props:
-            gh_allowed.discard("search_code")
-        for scoped_name in ("get_file_contents", "list_commits"):
-            scoped_manifest = next((item for item in gh_config.get("tools") or [] if isinstance(item, dict) and item.get("name") == scoped_name), {})
-            scoped_props = (scoped_manifest.get("inputSchema") or scoped_manifest.get("input_schema") or {}).get("properties") or {}
-            if not ({"ref", "sha"} & set(scoped_props)):
-                gh_allowed.discard(scoped_name)
-
-        def _resolve_github_branch_head(ref: str, repository: str) -> dict[str, Any]:
-            project_id = str(getattr(auth_context, "project_id", "") or "")
-            integration_id = str(getattr(github_mcp, "id", "") or "")
-            auth_signature = (
-                tuple(sorted(getattr(auth_context, "project_authorized_tools", {}).get("github_mcp", ()))),
-                tuple(sorted(getattr(auth_context, "server_tool_names", {}).get("github_mcp", ()))),
-                tuple(sorted(getattr(auth_context, "allowed_repositories", ()))),
-            )
-            cache_key = (project_id, integration_id, investigation_id, repository, ref, auth_signature)
-            with _GITHUB_BRANCH_RESOLUTION_CACHE_LOCK:
-                cached = _GITHUB_BRANCH_RESOLUTION_CACHE.get(cache_key)
-                if cached is not None:
-                    _GITHUB_BRANCH_RESOLUTION_CACHE.move_to_end(cache_key)
-                    return {**cached, "cache_hit": True, "remote_call_count": 0}
-                list_remote_name = select_github_remote_tool("list_commits", gh_allowed)
-                if not list_remote_name:
-                    raise GitHubBranchResolutionError("Authorized list_commits is required to resolve the branch head.", details={"repository": repository, "ref": ref, "remote_call_count": 0, "status": "not_authorized_or_discovered"})
-                list_manifest = next((item for item in gh_config.get("tools") or [] if isinstance(item, dict) and item.get("name") == list_remote_name), {})
-                list_schema = list_manifest.get("inputSchema") or list_manifest.get("input_schema") or {}
-                list_props = list_schema.get("properties") if isinstance(list_schema.get("properties"), dict) else {}
-                if not {"page", "perPage"}.issubset(list_props):
-                    raise GitHubBranchResolutionError("Discovered list_commits cannot be bounded to page 1 with one result.", details={"repository": repository, "ref": ref, "remote_call_count": 0, "status": "unbounded_schema"})
-                list_args, _ = build_github_remote_arguments("list_commits", list_schema, {"ref": ref, "limit": 1}, gh_config)
-                list_args["page"] = 1
-                list_args["perPage"] = 1
-                if set(list_args) - {"owner", "repo", "sha", "ref", "page", "perPage"}:
-                    raise GitHubBranchResolutionError("Branch resolution request contains unexpected filters.", details={"repository": repository, "ref": ref, "remote_call_count": 0, "status": "unexpected_filters"})
-                resolution_call = execute_authorized_integration_tool(
-                    mcp_runtime, integration=github_mcp, project_id=project_id,
-                    investigation_id=investigation_id, tool_name=list_remote_name,
-                    capability_name="list_commits", arguments=list_args,
-                    authorization_arguments={"repository": repository, "ref": ref},
-                    auth_context=auth_context, timeout=tool_timeout_seconds,
-                    extra_secrets=tuple(extra_secrets),
-                )
-                resolution_activity = resolution_call.get("activity") or {}
-                if resolution_activity.get("result_status") != "success":
-                    raise GitHubBranchResolutionError("Authorized branch head resolution failed or was denied.", details={"repository": repository, "ref": ref, "remote_call_count": 1, "status": resolution_activity.get("result_status"), "remote_tool_name": list_remote_name, "activity": resolution_activity})
-                try:
-                    sha = extract_single_commit_sha(resolution_call.get("result") or {})
-                except GitHubMCPMappingError as exc:
-                    raise GitHubBranchResolutionError(str(exc), details={"repository": repository, "ref": ref, "remote_call_count": 1, "status": "invalid_or_ambiguous_response", "remote_tool_name": list_remote_name, "activity": resolution_activity}) from exc
-                resolved = {
-                    "repository": repository, "ref": ref, "sha": sha,
-                    "provenance": "authorized list_commits MCP page=1 perPage=1",
-                    "remote_tool_name": list_remote_name,
-                    "remote_call_count": 1,
-                    "cache_hit": False,
-                    "resolution_arguments": resolution_activity.get("arguments") or list_args,
-                }
-                # Bind this immutable resolution to this project, integration,
-                # investigation, repository, reference, and authorization signature.
-                _GITHUB_BRANCH_RESOLUTION_CACHE[cache_key] = resolved
-                _GITHUB_BRANCH_RESOLUTION_CACHE.move_to_end(cache_key)
-                while len(_GITHUB_BRANCH_RESOLUTION_CACHE) > _MAX_GITHUB_BRANCH_RESOLUTION_CACHE_ENTRIES:
-                    _GITHUB_BRANCH_RESOLUTION_CACHE.popitem(last=False)
-                return dict(resolved)
-
-        def _execute_github(capability: str, arguments: dict[str, Any]) -> ToolResult:
-            remote_name = select_github_remote_tool(capability, gh_allowed)
-            if not remote_name:
-                return ToolResult(call_id="pending", tool_name=capability, success=False, status=ToolOutcomeStatus.UNAVAILABLE, message=f"No discovered and approved GitHub MCP tool supports {capability}.", error="GitHub MCP capability unavailable or not approved")
-            manifest = next((item for item in gh_config.get("tools") or [] if isinstance(item, dict) and item.get("name") == remote_name), {})
-            try:
-                remote_args, ctx = build_github_remote_arguments(capability, manifest.get("inputSchema") or manifest.get("input_schema") or {}, arguments, gh_config)
-            except GitHubMCPMappingError as exc:
-                return ToolResult(call_id="pending", tool_name=capability, success=False, status=ToolOutcomeStatus.INVALID_QUERY, message=str(exc), error=str(exc))
-            auth_args = {"repository": ctx["repository"]}
-            for key in ("ref", "path", "query", "sha"):
-                if key in ctx: auth_args[key] = ctx[key]
-            branch_resolution: dict[str, Any] | None = None
-            if capability == "get_file_contents":
-                try:
-                    file_schema = manifest.get("inputSchema") or manifest.get("input_schema") or {}
-                    file_props = file_schema.get("properties") if isinstance(file_schema.get("properties"), dict) else {}
-                    if "sha" not in file_props:
-                        raise GitHubBranchResolutionError("Discovered get_file_contents cannot pin retrieval to a verified commit SHA.", details={"repository": ctx["repository"], "ref": ctx["ref"], "remote_call_count": 0, "status": "sha_parameter_unavailable"})
-                    branch_resolution = _resolve_github_branch_head(str(ctx["ref"]), str(ctx["repository"]))
-                    remote_args, ctx = build_github_remote_arguments(
-                        capability, file_schema,
-                        {**arguments, "_authorized_resolved_sha": branch_resolution["sha"]},
-                        gh_config,
-                    )
-                    ctx["branch_resolution"] = branch_resolution
-                except GitHubMCPMappingError as exc:
-                    resolution_details = getattr(exc, "details", {})
-                    return ToolResult(call_id="pending", tool_name=capability, success=False, status=ToolOutcomeStatus.EXECUTION_FAILURE, output={"error_reason": "branch_head_resolution_failed", "branch_resolution": resolution_details, "branch_resolution_error": str(exc)}, message=f"GitHub source read stopped because branch head resolution failed: {exc}", error="branch_head_resolution_failed")
-                if str(ctx["path"]) in set(ctx.get("directories") or ()):
-                    ctx["directory_listing_confirmed"] = True
-                else:
-                    parent = posixpath.dirname(str(ctx["path"]))
-                    listing_args = dict(remote_args)
-                    listing_args["path"] = parent
-                    listing_auth = {"repository": ctx["repository"], "path": parent, "ref": ctx["ref"]}
-                    listing = execute_authorized_integration_tool(mcp_runtime, integration=github_mcp, project_id=str(getattr(auth_context, "project_id", "") or ""), investigation_id=investigation_id, tool_name=remote_name, capability_name=capability, arguments=listing_args, authorization_arguments=listing_auth, auth_context=auth_context, timeout=tool_timeout_seconds, extra_secrets=tuple(extra_secrets))
-                    listing_result = listing.get("result") or {}
-                    entry_type = (
-                        classify_directory_entry(listing_result, parent_path=parent, target_path=str(ctx["path"]))
-                        if listing["activity"].get("result_status") in {"success", "empty_result"}
-                        else None
-                    )
-                    if entry_type == "file":
-                        ctx["regular_file_confirmed"] = True
-                    elif entry_type == "dir":
-                        ctx["directory_listing_confirmed"] = True
-                    else:
-                        listing["activity"]["response_shape"] = {"structured_type": type(listing_result.get("structured_content") if isinstance(listing_result, dict) else None).__name__, "text_block_count": len(listing_result.get("text_content") or []) if isinstance(listing_result, dict) else 0}
-                        return ToolResult(call_id="pending", tool_name=capability, success=False, status=ToolOutcomeStatus.INVALID_QUERY, output={"activity": listing["activity"], "branch_resolution": branch_resolution, "error_reason": "directory_entry_not_confirmed_as_regular_file"}, message="GitHub MCP directory response did not confirm the requested path as a regular file (directory_entry_not_confirmed_as_regular_file).", error="directory_entry_not_confirmed_as_regular_file")
-            execution = execute_authorized_integration_tool(mcp_runtime, integration=github_mcp, project_id=str(getattr(auth_context, "project_id", "") or ""), investigation_id=investigation_id, tool_name=remote_name, capability_name=capability, arguments=remote_args, authorization_arguments=auth_args, auth_context=auth_context, timeout=tool_timeout_seconds, extra_secrets=tuple(extra_secrets))
-            activity, raw = execution["activity"], execution.get("result")
-            if branch_resolution is not None:
-                activity["branch_resolution"] = branch_resolution
-            status = activity.get("result_status")
-            if status not in {"success", "empty_result"}:
-                output = {"activity": activity}
-                if branch_resolution is not None: output["branch_resolution"] = branch_resolution
-                return ToolResult(call_id="pending", tool_name=capability, success=False, status=ToolOutcomeStatus.INVALID_QUERY if status in {"unauthorized_request", "invalid_arguments"} else ToolOutcomeStatus.EXECUTION_FAILURE, output=output, message=activity.get("error") or "GitHub MCP execution failed.", error=activity.get("error") or "GitHub MCP execution failed.")
-            records, norm = normalize_github_response(capability, remote_name, raw or {}, config=gh_config, context=ctx)
-            activity["evidence_count"] = len(records)
-            activity["normalization"] = norm
-            if norm.get("empty_reason") == "response_exceeds_limit":
-                activity["error_reason"] = "github_source_response_exceeds_ingestion_limit"
-                return ToolResult(call_id="pending", tool_name=capability, success=False, status=ToolOutcomeStatus.EXECUTION_FAILURE, output={"activity": activity, "error_reason": "github_source_response_exceeds_ingestion_limit"}, error="github_source_response_exceeds_ingestion_limit", message="GitHub source response exceeded the safe ingestion limit; no partial source evidence was accepted.")
-            result_status = ToolOutcomeStatus.OK if records else ToolOutcomeStatus.EMPTY
-            payload = _records_output(records, len(records), result_limit=8, exact_total=False, extra_secrets=extra_secrets)
-            payload.update({"truncated": norm["truncated"], "activity": activity})
-            return ToolResult(call_id="pending", tool_name=capability, success=True, status=result_status, output=payload, evidence_ids=[r.evidence_id for r in records], message=None if records else f"GitHub MCP returned no authorized evidence ({norm.get('empty_reason') or 'unspecified_empty_result'}).")
-
-        def search_code(query: str, ref: str | None = None, limit: int = 8) -> dict[str, Any]:
-            args = {"query": query, "ref": ref, "limit": limit}
-            return _run_tool(tool_name="search_code", validated_args=args, investigation_id=investigation_id, workflow_name=workflow_name, model_name=model_name, execute_fn=lambda: _execute_github("search_code", args), auth_context=auth_context, tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets, max_output_chars=max_output_chars)
-
-        def get_file_contents(
-            path: str,
-            ref: str | None = None,
-            start_line: int = 1,
-            end_line: int | None = None,
-        ) -> dict[str, Any]:
-            args = {"path": path, "ref": ref, "start_line": start_line, "end_line": end_line}
-            return _run_tool(tool_name="get_file_contents", validated_args=args, investigation_id=investigation_id, workflow_name=workflow_name, model_name=model_name, execute_fn=lambda: _execute_github("get_file_contents", args), auth_context=auth_context, tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets, max_output_chars=max_output_chars)
-
-        def list_commits(ref: str | None = None, limit: int = 5) -> dict[str, Any]:
-            args = {"ref": ref, "limit": limit}
-            return _run_tool(tool_name="list_commits", validated_args=args, investigation_id=investigation_id, workflow_name=workflow_name, model_name=model_name, execute_fn=lambda: _execute_github("list_commits", args), auth_context=auth_context, tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets, max_output_chars=max_output_chars)
-
-        def get_commit(sha: str, ref: str | None = None) -> dict[str, Any]:
-            args = {"sha": sha, "ref": ref}
-            return _run_tool(tool_name="get_commit", validated_args=args, investigation_id=investigation_id, workflow_name=workflow_name, model_name=model_name, execute_fn=lambda: _execute_github("get_commit", args), auth_context=auth_context, tool_timeout_seconds=tool_timeout_seconds, extra_secrets=extra_secrets, max_output_chars=max_output_chars)
-
-        github_specs = [
-            StructuredTool.from_function(func=search_code, name="search_code", description="Search code only within the authorized repository, refs, and source directories. Repository and path qualifiers are server constructed.", args_schema=GitHubSearchCodeInput),
-            StructuredTool.from_function(func=get_file_contents, name="get_file_contents", description="List an authorized source directory (returns filenames only; follow up on a specific file path to read source code) or read a bounded line-numbered excerpt from an authorized source file (use start_line/end_line to inspect specific handlers or lines when truncated).", args_schema=GitHubGetFileInput),
-            StructuredTool.from_function(func=list_commits, name="list_commits", description="List bounded commit metadata for the authorized ref; commit messages are omitted and timestamps are not deployment timestamps.", args_schema=GitHubListCommitsInput),
-        ]
-        tools.extend(t for t in github_specs if select_github_remote_tool(t.name, gh_allowed))
 
     return tools

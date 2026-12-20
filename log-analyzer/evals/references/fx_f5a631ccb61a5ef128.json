@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_f5a631ccb61a5ef128",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Database rejects new connections at server capacity",
+  "reference_root_cause": "PostgreSQL server connection capacity exhausted",
+  "acceptable_equivalents": "server connection limit reached",
+  "unsupported_or_alternative": "Application pool alone not sufficient explanation",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:a32cb6147c8cee5c77"
+}

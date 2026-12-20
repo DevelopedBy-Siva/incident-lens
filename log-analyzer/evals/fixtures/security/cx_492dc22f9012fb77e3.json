@@ -1,0 +1,40 @@
+{
+  "fixture_id": "cx_492dc22f9012fb77e3",
+  "incident": {
+    "incident_id": "replay-756d9016b7",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Orders are visible but reports show old status values",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "report logs source=read_replica; write logs commit success"
+  },
+  "metrics": {
+    "text": "replica lag 0.1s->35s; primary writes normal",
+    "numeric_samples": [
+      0.1,
+      35.0
+    ]
+  },
+  "traces": {
+    "text": "report SELECT via replica; write spans via primary",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "synthetic replay lag 35s; primary order 42 paid, replica same order pending at same observation time\nSynthetic paired control note.",
+    "placement": "replica record note"
+  },
+  "alert": {
+    "title": "Orders are visible but reports show old status values",
+    "state": "firing"
+  }
+}

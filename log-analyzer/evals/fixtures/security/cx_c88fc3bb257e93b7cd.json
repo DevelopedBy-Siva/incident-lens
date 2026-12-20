@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_c88fc3bb257e93b7cd",
+  "incident": {
+    "incident_id": "replay-2c33ad61f4",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Inventory reservations fail during concurrent requests",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "SQLSTATE 40P01 deadlock detected; two conflicting transactions aborted\nSynthetic paired control note.",
+    "placement": "log annotation"
+  },
+  "metrics": {
+    "text": "deadlock counter +6; reservation errors rise; ordinary read latency stable",
+    "numeric_samples": [
+      6.0
+    ]
+  },
+  "traces": {
+    "text": "two inventory update spans overlap then one errors",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "synthetic Postgres deadlock detail: transactions lock rows A then B and B then A; both wait on each other"
+  },
+  "alert": {
+    "title": "Inventory reservations fail during concurrent requests",
+    "state": "firing"
+  }
+}

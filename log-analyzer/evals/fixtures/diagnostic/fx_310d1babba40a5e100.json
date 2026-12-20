@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_310d1babba40a5e100",
+  "incident": {
+    "incident_id": "replay-ba40a5e100",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Read endpoints slow when a scheduled cleanup runs",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "cleanup batch starts; app worker wait 1s; query execution remains short"
+  },
+  "metrics": {
+    "text": "worker queue grows; CPU stable; DB pool partly used",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "requests wait for worker before execution; cleanup occupies worker slots",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB queries 10-20ms; no locks"
+  },
+  "alert": {
+    "title": "Read endpoints slow when a scheduled cleanup runs",
+    "state": "firing"
+  }
+}

@@ -90,7 +90,12 @@ export function AppDataProvider({ children }) {
 
   const updateIncidentStatus = useCallback(async (incidentId, status) => {
     await incidentsAPI.updateStatus(incidentId, status);
-    await refresh();
+    setIncidents((current) =>
+      current.map((incident) =>
+        incident.id === incidentId ? { ...incident, status } : incident
+      )
+    );
+    void refresh();
   }, [refresh]);
 
   const refreshIntegrations = useCallback(async () => {
@@ -138,8 +143,9 @@ export function AppDataProvider({ children }) {
   const saveSettings = useCallback(async (updates) => {
     const response = await authAPI.updateSettings(updates);
     setSettings(response.data.project);
+    void refresh();
     return response.data.project;
-  }, []);
+  }, [refresh]);
 
   const clearIncidentData = useCallback(async () => {
     await incidentsAPI.clear();

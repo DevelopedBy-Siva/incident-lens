@@ -22,6 +22,7 @@ from app.shared.migrations.versions import (
     v0020_grafana_supabase_cleanup,
     v0021_guardrails_and_remediation_settings,
     v0022_normalized_alert_events_and_utc_timestamps,
+    v0023_disable_github_integration,
 )
 
 MIGRATIONS = (
@@ -46,6 +47,7 @@ MIGRATIONS = (
     v0020_grafana_supabase_cleanup,
     v0021_guardrails_and_remediation_settings,
     v0022_normalized_alert_events_and_utc_timestamps,
+    v0023_disable_github_integration,
 )
 
 

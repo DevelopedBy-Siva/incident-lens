@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_91723863968bf4c130",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Request size limit rejects oversized payload",
+  "reference_root_cause": "Payload exceeds configured upload limit",
+  "acceptable_equivalents": "HTTP body size limit exceeded",
+  "unsupported_or_alternative": "Application crash contradicted by 413 and healthy endpoints",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:ce5eae9783910247a3"
+}

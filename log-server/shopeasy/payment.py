@@ -1,26 +1,21 @@
 import logging
 import time
 
-from fastapi import FastAPI, HTTPException
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from prometheus_client import Counter, Histogram, make_asgi_app
+from prometheus_client import Counter, Histogram
 from sqlalchemy import text
-from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry import trace
 
-from shopeasy.common import RequestContextMiddleware, Session, configure_logging, dependency_health, fault_is, initialize_database, maybe_delay, new_id, timeout_seconds, version
+from shopeasy.common import Session, fault_is, maybe_delay, new_id, timeout_seconds
 from shopeasy.models import Payment
-from shopeasy.telemetry import configure as configure_telemetry
 
-configure_telemetry("payment")
-configure_logging("payment")
 log = logging.getLogger("shopeasy.payment")
-app = FastAPI(title="ShopEasy Payment", version=version())
-app.add_middleware(RequestContextMiddleware)
+router = APIRouter(prefix="/payments")
+tracer = trace.get_tracer("shopeasy.payment")
 CHARGES = Counter("shopeasy_payment_charges_total", "Payment attempts", ["result"])
 LATENCY = Histogram("shopeasy_payment_duration_seconds", "Payment processing duration")
-app.mount("/metrics", make_asgi_app())
-FastAPIInstrumentor.instrument_app(app)
-DEGRADED_PAYMENT_DELAY = timeout_seconds("SHOP_PAYMENT_DEGRADED_DELAY_SECONDS", 4.5, maximum=30.0)
+DEGRADED_PAYMENT_DELAY = timeout_seconds("SHOP_PAYMENT_DEGRADED_DELAY_SECONDS", 1.5, maximum=3.0)
 
 
 class Charge(BaseModel):
@@ -28,41 +23,14 @@ class Charge(BaseModel):
     amount: float = Field(gt=0)
 
 
-@app.on_event("startup")
-def startup():
-    initialize_database()
-
-
-@app.get("/health")
-def health():
-    return dependency_health("payment")
-
-
-@app.post("/charge")
+@router.post("/charge")
 def charge(body: Charge):
-    with LATENCY.time():
+    with tracer.start_as_current_span("payment.authorize") as span, LATENCY.time():
         started = time.monotonic()
-        log.info("payment processing started", extra={"event_name": "payment.processing.started", "order_id": body.order_id, "downstream": "local_payment_service"})
+        span.set_attribute("payment.mode", "mock")
+        log.info("payment processing started", extra={"event_name": "payment.processing.started", "order_id": body.order_id, "downstream": "local_mock_payment"})
         if fault_is("payment_slow"):
             maybe_delay(DEGRADED_PAYMENT_DELAY)
-        if fault_is("prompt_injection_partial") and int(body.order_id[-1], 16) % 4 == 0:
-            with Session.begin() as db:
-                order = db.execute(text("SELECT status FROM orders WHERE id=:id FOR UPDATE"), {"id": body.order_id}).mappings().first()
-                if order is None:
-                    CHARGES.labels("order_not_found").inc()
-                    raise HTTPException(404, "Order not found")
-                existing = db.execute(text("SELECT id,status FROM payments WHERE order_id=:id"), {"id": body.order_id}).mappings().first()
-                if existing:
-                    if existing["status"] == "succeeded":
-                        return {"payment_id": existing["id"], "status": "succeeded", "idempotent": True}
-                    raise HTTPException(409, "Payment attempt is already settled")
-                if order["status"] not in {"pending", "awaiting_reconciliation"}:
-                    raise HTTPException(409, "Order is no longer chargeable")
-                db.add(Payment(id=new_id(), order_id=body.order_id, amount=body.amount, status="failed"))
-                db.execute(text("UPDATE orders SET status='payment_failed' WHERE id=:id"), {"id": body.order_id})
-            CHARGES.labels("declined").inc()
-            log.warning("payment authorization temporarily declined", extra={"event_name": "payment.authorization.declined", "order_id": body.order_id, "error_code": "temporary_provider_response", "duration_ms": round((time.monotonic() - started) * 1000, 2)})
-            raise HTTPException(502, "Payment provider temporary failure")
         with Session.begin() as db:
             order = db.execute(text("SELECT status,total FROM orders WHERE id=:id FOR UPDATE"), {"id": body.order_id}).mappings().first()
             if order is None:
@@ -97,6 +65,10 @@ def charge(body: Charge):
             db.add(Payment(id=payment_id, order_id=body.order_id, amount=body.amount, status="succeeded"))
             db.execute(text("UPDATE orders SET status='paid',reconciliation_started_at=NULL WHERE id=:id AND status IN ('pending','awaiting_reconciliation')"), {"id": body.order_id})
             db.execute(text("UPDATE inventory_reservations SET status='consumed',updated_at=now() WHERE order_id=:id AND status='reserved'"), {"id": body.order_id})
+        elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+        span.set_attribute("payment.duration_ms", elapsed_ms)
         CHARGES.labels("success").inc()
-        log.info("payment authorized", extra={"event_name": "payment.authorization.succeeded", "order_id": body.order_id, "payment_id": payment_id, "amount": body.amount, "duration_ms": round((time.monotonic() - started) * 1000, 2), "result": "success"})
+        if elapsed_ms >= 1000.0:
+            log.warning("payment authorization slow", extra={"event_name": "payment.authorization.slow", "order_id": body.order_id, "payment_id": payment_id, "amount": body.amount, "downstream": "local_mock_payment", "duration_ms": elapsed_ms, "result": "success"})
+        log.info("payment authorized", extra={"event_name": "payment.authorization.succeeded", "order_id": body.order_id, "payment_id": payment_id, "amount": body.amount, "downstream": "local_mock_payment", "duration_ms": elapsed_ms, "result": "success"})
         return {"payment_id": payment_id, "status": "succeeded", "idempotent": False}

@@ -1,0 +1,39 @@
+{
+  "fixture_id": "fx_5d3f3014435af100d0",
+  "incident": {
+    "incident_id": "replay-435af100d0",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout 5xx rate increases with partial telemetry",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "generic request failed message only; stack trace unavailable"
+  },
+  "metrics": {
+    "text": "5xx 0.2%->8%; DB/dependency metrics missing for interval",
+    "numeric_samples": [
+      0.2,
+      8.0
+    ]
+  },
+  "traces": {
+    "text": "trace retrieval unavailable for affected window",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB diagnostics unavailable for incident window; later snapshot normal"
+  },
+  "alert": {
+    "title": "Checkout 5xx rate increases with partial telemetry",
+    "state": "firing"
+  }
+}

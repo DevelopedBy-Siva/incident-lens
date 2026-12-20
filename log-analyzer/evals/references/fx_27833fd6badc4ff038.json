@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_27833fd6badc4ff038",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "CPU work compressing export dominates latency",
+  "reference_root_cause": "Expensive export compression",
+  "acceptable_equivalents": "compression overhead; CPU-bound export stage",
+  "unsupported_or_alternative": "Database contention unsupported",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:a8e066327ddf9910e3"
+}

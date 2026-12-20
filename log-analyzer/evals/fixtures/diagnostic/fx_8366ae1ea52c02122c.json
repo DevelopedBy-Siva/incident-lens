@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_8366ae1ea52c02122c",
+  "incident": {
+    "incident_id": "replay-a52c02122c",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Inventory updates return serialization failures",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "SQLSTATE 40001 could not serialize access due to concurrent update"
+  },
+  "metrics": {
+    "text": "reservation retry/failure count rises under concurrent same-SKU traffic",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "overlapping serializable transactions; one aborts",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "transaction isolation serializable; conflicting writes on same inventory row; no deadlock recorded"
+  },
+  "alert": {
+    "title": "Inventory updates return serialization failures",
+    "state": "firing"
+  }
+}

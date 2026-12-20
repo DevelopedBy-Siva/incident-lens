@@ -14,6 +14,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.data.scenarios import load_scenario
 from app.serving.agentic_investigator import (
+    _minimum_coverage_tool_calls,
     _compact_tool_message_content,
     _compact_messages_for_llm,
     _compact_sample_lines,
@@ -121,6 +122,341 @@ def test_agentic_prompt_uses_handoff_during_investigation_and_json_only_at_final
     assert "FINALIZATION RULE" in final_messages[0].content
     assert "one valid ModelInvestigationOutput JSON object" in final_messages[0].content
     assert "DECISION POLICY" in final_messages[0].content
+
+
+def test_live_grafana_prompt_prioritizes_monolith_telemetry_without_metric_discovery():
+    from types import SimpleNamespace
+    from app.serving import agentic_investigator as ai
+    from app.serving.investigation_state import create_initial_state
+
+    incident = IncidentInput(
+        incident_id="inc-live-payment-prompt",
+        project_id="proj-live",
+        source="shopeasy",
+        environment="demo",
+        signature="ShopEasy payment latency alert",
+        sample_lines=["Checkout payment authorization latency increased."],
+        metadata={"telemetry_mode": "grafana_mcp"},
+    )
+
+    class Scenario:
+        allowed_services = ("shopeasy", "checkout", "payment", "inventory")
+
+        @staticmethod
+        def is_source_unavailable(_source):
+            return False
+
+    tools = [SimpleNamespace(name=name) for name in (
+        "search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"
+    )]
+    selected = ai._initial_active_tool_names(tools, Scenario(), incident)
+    messages = ai._build_initial_messages(
+        Scenario(),
+        create_initial_state(incident, investigation_id="inv-live-payment-prompt"),
+        tools,
+        max_model_calls=8,
+        max_tool_calls=15,
+        timeout_seconds=120,
+    )
+    prompt = messages[0].content
+
+    assert selected == ["search_logs", "get_metrics", "get_traces"]
+    assert "payment_latency_p95" in prompt
+    assert "do not spend calls on list_metrics" in prompt
+    assert "do not fan out to legacy checkout/payment/inventory service labels" in prompt
+    assert "omit severity" in prompt
+
+
+def test_minimum_coverage_gate_queries_missing_core_sources_and_relevant_database_diagnostic():
+    from app.shared.schemas import IncidentInput
+
+    class Scenario:
+        allowed_services = ("checkout-service",)
+
+        @staticmethod
+        def is_source_unavailable(_source):
+            return False
+
+    incident = IncidentInput(
+        incident_id="inc-coverage-gate",
+        source="checkout-service",
+        signature="checkout latency with database lock waits",
+        first_seen=datetime(2026, 11, 14, 18, 25, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 11, 14, 18, 27, tzinfo=timezone.utc),
+        metadata={"telemetry_mode": "grafana_mcp"},
+    )
+    state = {
+        "incident": incident,
+        "active_tool_names": ["search_logs", "get_metrics", "get_traces", "get_lock_waits"],
+        "tool_query_cache": {"logs": {"tool_name": "search_logs", "status": "ok"}},
+        "retrieved_evidence": [],
+    }
+    calls = _minimum_coverage_tool_calls(
+        state, Scenario(), remaining_tool_calls=4
+    )
+    assert [call["name"] for call in calls] == [
+        "get_metrics", "get_traces", "get_lock_waits"
+    ]
+    assert calls[0]["args"]["metric"] == "error_rate"
+    assert calls[1]["args"]["service"] == "checkout-service"
+    assert calls[2]["args"]["purpose"].startswith("Check whether active PostgreSQL lock waits")
+
+    state["tool_query_cache"] = {
+        **state["tool_query_cache"],
+        **{
+            call["id"]: {
+                "tool_name": call["name"],
+                "norm_args": call["args"],
+                "status": "ok",
+            }
+            for call in calls
+        },
+    }
+    assert _minimum_coverage_tool_calls(state, Scenario(), remaining_tool_calls=4) == []
+
+
+def test_minimum_coverage_repeats_generic_queries_with_incident_relevant_filters():
+    class Scenario:
+        allowed_services = ("checkout-service",)
+
+        @staticmethod
+        def is_source_unavailable(_source):
+            return False
+
+    incident = IncidentInput(
+        incident_id="inc-search-coverage",
+        source="checkout-service",
+        signature="Product catalog search latency increased",
+        first_seen=datetime(2026, 11, 14, 18, 25, tzinfo=timezone.utc),
+        last_seen=datetime(2026, 11, 14, 18, 27, tzinfo=timezone.utc),
+        metadata={"telemetry_mode": "grafana_mcp"},
+    )
+    state = {
+        "incident": incident,
+        "active_tool_names": ["search_logs", "get_metrics", "get_traces", "get_slow_queries"],
+        "tool_query_cache": {
+            "logs": {"tool_name": "search_logs", "norm_args": {"severity": ["error"]}},
+            "metric": {"tool_name": "get_metrics", "norm_args": {"metric": "p95"}},
+            "trace": {"tool_name": "get_traces", "norm_args": {"trace_id": "old-trace"}},
+        },
+        "retrieved_evidence": [],
+    }
+
+    calls = _minimum_coverage_tool_calls(state, Scenario(), remaining_tool_calls=4)
+
+    by_name = {call["name"]: call["args"] for call in calls}
+    assert by_name["search_logs"]["query"] == "product search"
+    assert "severity" not in by_name["search_logs"]
+    assert by_name["get_metrics"]["metric"] == "search_latency_p95"
+    assert "trace_id" not in by_name["get_traces"]
+
+
+def test_synthetic_early_handoff_requests_one_model_selected_evidence_query():
+    scenario = load_scenario("ecom-checkout-500-01")
+    events: list[dict] = []
+    final_report = _ai_msg(json.dumps({
+        "diagnosis_status": "inconclusive",
+        "severity": "medium",
+        "disposition": "OBSERVE",
+        "confidence": 0.3,
+        "summary": "The collected evidence did not establish a failure mechanism.",
+        "root_cause": None,
+        "observed_facts": [],
+        "hypotheses": [],
+        "uncertainties": ["The failure mechanism remains unconfirmed."],
+        "supporting_evidence_ids": [],
+        "recommended_remediation": [],
+    }))
+    model, _ = _scripted_model([
+        _ai_msg("The initial evidence is incomplete."),
+        _ai_msg(tool_calls=[{
+            "id": "handoff-evidence-query",
+            "name": "search_logs",
+            "args": {
+                "service": "checkout-api",
+                "time_range": {
+                    "start": "2026-11-14T18:20:00Z",
+                    "end": "2026-11-14T18:35:00Z",
+                },
+                "query": "500",
+            },
+        }]),
+        final_report,
+    ])
+
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-coverage-gate-handoff",
+        settings=_settings(),
+        chat_model=model,
+        max_tool_calls=8,
+        max_model_calls=4,
+        on_event=events.append,
+    )
+
+    assert any(event.get("type") == "evidence_query_required" for event in events)
+    assert not any(event.get("type") == "minimum_evidence_coverage_requested" for event in events)
+    assert report.metrics.tool_calls == 1
+    assert report.retrieved_evidence_ids
+    assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
+
+
+def test_report_json_before_any_observation_requests_a_model_selected_query_first():
+    scenario = load_scenario("ecom-checkout-500-01")
+    events: list[dict] = []
+    report_json = json.dumps({
+        "diagnosis_status": "inconclusive",
+        "severity": "medium",
+        "disposition": "OBSERVE",
+        "confidence": 0.3,
+        "summary": "The available observations do not establish a failure mechanism.",
+        "root_cause": None,
+        "observed_facts": [],
+        "hypotheses": [],
+        "uncertainties": ["The failure mechanism remains unconfirmed."],
+        "supporting_evidence_ids": [],
+        "recommended_remediation": [],
+    })
+    model, _ = _scripted_model([
+        _ai_msg(report_json),
+        _ai_msg(tool_calls=[{
+            "id": "report-first-evidence-query",
+            "name": "search_logs",
+            "args": {
+                "service": "checkout-api",
+                "time_range": {
+                    "start": "2026-11-14T18:20:00Z",
+                    "end": "2026-11-14T18:35:00Z",
+                },
+                "query": "500",
+            },
+        }]),
+        _ai_msg("The checkout log observation is retrieved; its initiating cause is unresolved."),
+        _ai_msg(report_json),
+    ])
+
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-report-before-evidence",
+        settings=_settings(),
+        chat_model=model,
+        max_tool_calls=8,
+        max_model_calls=5,
+        on_event=events.append,
+    )
+
+    assert any(event.get("type") == "evidence_query_required" for event in events)
+    assert not any(
+        event.get("type") == "candidate_report" and event.get("model_call_number") == 1
+        for event in events
+    )
+    assert report.metrics.tool_calls == 1
+    assert report.retrieved_evidence_ids
+    assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
+
+
+def test_alert_rule_only_evidence_requests_a_diagnostic_observation():
+    scenario = load_scenario("ecom-checkout-500-01")
+    events: list[dict] = []
+    alert_metadata = EvidenceRecord(
+        evidence_id="ev-alert-rule-only",
+        source_type="alert",
+        source="checkout-api",
+        summary="Checkout error-rate alert threshold is firing.",
+        content="Alert rule metadata describes the configured error-rate threshold.",
+    )
+    final_report = _ai_msg(json.dumps({
+        "diagnosis_status": "inconclusive",
+        "severity": "medium",
+        "disposition": "OBSERVE",
+        "confidence": 0.3,
+        "summary": "Retrieved observations did not establish a failure mechanism.",
+        "root_cause": None,
+        "observed_facts": [],
+        "hypotheses": [],
+        "uncertainties": ["The failure mechanism remains unconfirmed."],
+        "supporting_evidence_ids": [],
+        "recommended_remediation": [],
+    }))
+    model, _ = _scripted_model([
+        _ai_msg("The alert threshold is firing; its cause is unknown."),
+        _ai_msg(tool_calls=[{
+            "id": "alert-only-followup",
+            "name": "search_logs",
+            "args": {
+                "service": "checkout-api",
+                "time_range": {
+                    "start": "2026-11-14T18:20:00Z",
+                    "end": "2026-11-14T18:35:00Z",
+                },
+                "query": "500",
+            },
+        }]),
+        final_report,
+    ])
+
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-alert-only-pivot",
+        settings=_settings(),
+        chat_model=model,
+        initial_evidence=[alert_metadata],
+        max_tool_calls=8,
+        max_model_calls=4,
+        on_event=events.append,
+    )
+
+    requests = [event for event in events if event.get("type") == "evidence_query_required"]
+    assert len(requests) == 1
+    assert requests[0]["evidence_source_types"] == ["alert"]
+    assert report.metrics.tool_calls == 1
+    assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
+
+
+def test_synthetic_budget_routed_finalization_skips_live_coverage_gate():
+    scenario = load_scenario("ecom-checkout-500-01")
+    events: list[dict] = []
+    final_report = _ai_msg(json.dumps({
+        "diagnosis_status": "inconclusive",
+        "severity": "medium",
+        "disposition": "OBSERVE",
+        "confidence": 0.3,
+        "summary": "The collected evidence did not establish a failure mechanism.",
+        "root_cause": None,
+        "observed_facts": [],
+        "hypotheses": [],
+        "uncertainties": ["The failure mechanism remains unconfirmed."],
+        "supporting_evidence_ids": [],
+        "recommended_remediation": [],
+    }))
+    model, _ = _scripted_model([
+        _ai_msg(tool_calls=[{
+            "id": "initial-logs",
+            "name": "search_logs",
+            "args": {
+                "service": "checkout-api",
+                "time_range": {
+                    "start": "2026-11-14T18:20:00Z",
+                    "end": "2026-11-14T18:35:00Z",
+                },
+            },
+        }]),
+        final_report,
+    ])
+
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-coverage-gate-budget-finalization",
+        settings=_settings(),
+        chat_model=model,
+        max_tool_calls=8,
+        max_model_calls=3,
+        on_event=events.append,
+    )
+
+    assert not any(event.get("type") == "minimum_evidence_coverage_requested" for event in events)
+    assert report.metrics.tool_calls == 1
+    assert report.execution_status == ExecutionStatus.COMPLETED
 
 
 def test_extract_token_usage_no_double_counting_reasoning_or_cached():
@@ -263,6 +599,7 @@ def test_repeated_and_equivalent_queries_avoid_reexecution():
         investigation_id="inv-opt-dup-query",
         settings=_settings(),
         chat_model=model,
+        max_tool_calls=2,
     )
 
     assert report.execution_status == ExecutionStatus.COMPLETED
@@ -321,11 +658,12 @@ def test_malformed_tool_arguments_are_not_counted_as_unauthorized_access():
         investigation_id="inv-invalid-args-classification",
         settings=_settings(),
         chat_model=model,
+        max_tool_calls=1,
     )
 
     assert report.metrics.blocked_tool_calls == 1
     assert report.metrics.unauthorized_tool_attempts == 0
-    assert len(bound.invoke.call_args_list) == 3
+    assert len(bound.invoke.call_args_list) == 2
     retry_messages = bound.invoke.call_args_list[1].args[0]
     assert any("Invalid arguments for search_logs" in str(message.content) for message in retry_messages)
     event_types = {event.get("event_type") for event in report.guardrail_decision.events}
@@ -738,6 +1076,7 @@ def test_graceful_finalization_and_activity_event_association():
         chat_model=model,
         max_total_tokens=10000,
         max_model_calls=4,
+        max_tool_calls=2,
         on_event=events.append,
     )
 
@@ -1002,6 +1341,7 @@ def test_unavailable_alert_tool_does_not_bind_activate_capabilities_and_handoff_
             ]),
             _ai_msg("Working conclusion: [ev-ecom-inc-04-log-01] alert fired and [ev-ecom-inc-04-log-02] failed 401."),
             _ai_msg(final_json),
+            _ai_msg(final_json),
         ]
     )
     report = run_agentic_investigation(
@@ -1011,8 +1351,8 @@ def test_unavailable_alert_tool_does_not_bind_activate_capabilities_and_handoff_
         chat_model=model,
         on_event=events.append,
     )
-    assert report.execution_status == ExecutionStatus.COMPLETED
-    # Without Grafana/Supabase/GitHub MCP, activate_capabilities and get_alert_details are not bound
+    assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
+    # Without Grafana/Supabase MCP, activate_capabilities and get_alert_details are not bound
     assert "activate_capabilities" not in captured_bound_names[0]
     assert "get_alert_details" not in captured_bound_names[0]
     # Investigation turns never ask for ModelInvestigationOutput JSON

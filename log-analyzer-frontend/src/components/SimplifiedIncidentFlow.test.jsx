@@ -128,13 +128,11 @@ describe("Simplified IncidentLens UI flow", () => {
       },
     });
 
-    // Prominent Investigate action queues run, polls until completed, and View results navigates
-    fireEvent.change(screen.getByLabelText("Investigation approach"), {
-      target: { value: "deterministic" },
-    });
+    // Agentic is the default workflow; the approach selector is hidden.
+    expect(screen.queryByLabelText("Investigation approach")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Investigate" }));
     await waitFor(() =>
-      expect(mockTriggerInvestigation).toHaveBeenCalledWith("inc-1", "deterministic")
+      expect(mockTriggerInvestigation).toHaveBeenCalledWith("inc-1", "agentic")
     );
     const viewButton = await screen.findByRole("button", { name: /View results/i });
     fireEvent.click(viewButton);
@@ -193,8 +191,8 @@ describe("Simplified IncidentLens UI flow", () => {
     expect(screen.getByText(/6100 in \/ 1300 out/)).toBeInTheDocument();
     expect(screen.getByText("inv-secret-internal-id")).toBeInTheDocument();
 
-    // Remediation tab shows Additional diagnostic actions for unconfirmed root cause
-    fireEvent.click(screen.getByRole("tab", { name: "Remediation" }));
+    // Recommendations tab shows Additional diagnostic actions for unconfirmed root cause
+    fireEvent.click(screen.getByRole("tab", { name: "Recommendations" }));
     expect(screen.getByText("Additional diagnostic actions")).toBeInTheDocument();
   });
 });

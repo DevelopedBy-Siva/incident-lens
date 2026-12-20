@@ -57,6 +57,8 @@ class InvestigationState(TypedDict, total=False):
     investigation_conclusion: str
     finalization_context: bool
     report_generation_requested: bool
+    request_tool_selection: bool
+    evidence_query_attempts: int
     pending_tool_calls: list[dict[str, Any]]
     active_tool_names: list[str]
     investigation_plan: dict[str, Any]
@@ -116,6 +118,8 @@ def create_initial_state(
         investigation_conclusion="",
         finalization_context=False,
         report_generation_requested=False,
+        request_tool_selection=False,
+        evidence_query_attempts=0,
         pending_tool_calls=[],
         active_tool_names=[],
         token_calibration_ratio=1.0,
@@ -222,7 +226,6 @@ def update_investigation_plan(
     tool_history: Sequence[ToolResult] = (),
     authorized_tool_names: set[str] | frozenset[str] = frozenset(),
     allowed_services: Sequence[str] = (),
-    github_source_dirs: Sequence[str] = (),
     supabase_allowed_tables: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Deterministically maintain compact investigation state for evidence-driven planning."""
@@ -245,7 +248,6 @@ def update_investigation_plan(
     hypotheses: list[str] = []
     supporting: list[str] = []
     contradicting: list[str] = []
-    listed_code_files: list[str] = []
     discovered_schemas: dict[str, list[str]] = {}
     discovered_metrics: dict[str, list[str]] = {}
 
@@ -260,14 +262,12 @@ def update_investigation_plan(
     has_db_schema = False
     has_db_lock_check = False
     has_db_logs = False
-    has_code_excerpt = False
-    has_code_listing = False
     has_alert_details = False
     has_matching_metric = False
     queried_log_services: set[str] = set()
     tx_clue = False
     lock_clue = False
-    code_clue = False
+    error_clue = False
     cache_clue = False
     db_clue = False
     auth_clue = False
@@ -275,7 +275,7 @@ def update_investigation_plan(
     # Prioritize diagnostic records ahead of routine info HTTP access logs
     def _rec_rank(rec: EvidenceRecord) -> int:
         st = str(rec.source_type or "").lower()
-        if st in {"code", "change", "db_record", "db_diagnostic", "trace", "alert", "deployment", "deploy"}:
+        if st in {"db_record", "db_diagnostic", "trace", "alert", "deployment", "deploy"}:
             return 4
         if st in {"metric", "metrics", "get_metrics", "db_schema", "db_advisor", "db_log"}:
             return 5 if st in {"metric", "metrics", "get_metrics"} else 3
@@ -309,7 +309,7 @@ def update_investigation_plan(
         merged = {**parsed, **row, **meta}
 
         st = str(rec.source_type or "").lower()
-        if rec.source and st not in {"code", "change"}:
+        if rec.source:
             _append_unique(services, rec.source.split(":", 1)[0], limit=6)
         ds = merged.get("downstream")
         if ds:
@@ -336,7 +336,7 @@ def update_investigation_plan(
             ev_val = merged.get(ek)
             if ev_val not in (None, ""):
                 _append_unique(error_codes, ev_val, limit=6)
-                code_clue = True
+                error_clue = True
 
         pay_status = str(merged.get("payment_status") or merged.get("current_observed_status") or "").lower()
         if pay_status in {"awaiting_reconciliation", "payment_failed", "pending", "inventory_failed"}:
@@ -350,7 +350,7 @@ def update_investigation_plan(
         ):
             lock_clue = True
         if any(tok in blob_lower for tok in ("exception", "traceback", "httpstatuserror", "operationalerror", "declined", "reconciliation")):
-            code_clue = True
+            error_clue = True
         if any(tok in blob_lower for tok in ("oom", "maxmemory", "cachelock", "evict", "redis")):
             cache_clue = True
         if any(tok in blob_lower for tok in ("connectionacquiretimeout", "connection pool", "db_pool", "poolwait", "orders-primary", "postgres")):
@@ -384,19 +384,7 @@ def update_investigation_plan(
             has_db_lock_check = True
         elif st == "alert":
             has_alert_details = True
-        elif st == "code":
-            obs_kind = str(meta.get("observation_kind") or parsed.get("observation_kind") or "").lower()
-            if obs_kind == "directory_listing":
-                has_code_listing = True
-                for entry in meta.get("directory_entries") or []:
-                    if isinstance(entry, dict) and entry.get("type") == "file" and entry.get("path"):
-                        _append_unique(listed_code_files, entry["path"], limit=8)
-                for line in str(rec.content or "").splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("file "):
-                        _append_unique(listed_code_files, stripped[5:].strip(), limit=8)
-            elif meta.get("line_numbers_included") or meta.get("path"):
-                has_code_excerpt = True
+
 
         if _rec_rank(rec) >= 2:
             compact_rec = compact_evidence_record_for_llm(rec)
@@ -570,20 +558,6 @@ def update_investigation_plan(
             f"Authoritative DB state{id_hint} not checked -> use execute_readonly_sql on an authorized table [{tbl_hint}]{schema_hint}",
             limit=5,
         )
-    if code_clue and "get_file_contents" in authorized_tool_names and not has_code_excerpt:
-        if listed_code_files:
-            _append_unique(
-                unresolved,
-                f"Implementation code not yet read -> call get_file_contents on relevant file from {listed_code_files[:5]}",
-                limit=5,
-            )
-        else:
-            dir_hint = github_source_dirs[0] if github_source_dirs else "authorized source directory"
-            _append_unique(
-                unresolved,
-                f"Source implementation not inspected -> call get_file_contents(path='{dir_hint}') to list files, then read target file",
-                limit=5,
-            )
     for ds in downstreams:
         if ds in allowed_services and ds not in queried_log_services and "search_logs" in authorized_tool_names:
             corr_hint = f", correlation_id='{correlation_ids[0]}'" if correlation_ids else ""
@@ -598,7 +572,7 @@ def update_investigation_plan(
             and "get_deployments" in authorized_tool_names
             and "get_deployments" not in unavailable_tool_names
             and not any(tok in ds.lower() for tok in ("external", "postgres", "redis", "gateway"))
-            and (auth_clue or code_clue or ds in services)
+            and (auth_clue or error_clue or ds in services)
         ):
             _append_unique(
                 unresolved,
@@ -667,7 +641,6 @@ def update_investigation_plan(
         "unresolved_questions": unresolved,
         "discovered_schemas": discovered_schemas,
         "discovered_metrics": discovered_metrics,
-        "listed_source_files": listed_code_files if (listed_code_files and not has_code_excerpt) else [],
         "correlation_ids": {
             "order_ids": order_ids,
             "trace_ids": trace_ids,

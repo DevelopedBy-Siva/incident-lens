@@ -15,13 +15,13 @@ import InvestigationHeader from "./investigation/InvestigationHeader";
 import InvestigationOverviewTab from "./investigation/InvestigationOverviewTab";
 import EvidenceBrowserTab from "./investigation/EvidenceBrowserTab";
 import ActivityTimelineTab from "./investigation/ActivityTimelineTab";
-import RemediationTab from "./investigation/RemediationTab";
+import RecommendationsTab from "./investigation/RecommendationsTab";
 
 const TABS = [
   { id: "overview", label: "Overview" },
   { id: "evidence", label: "Evidence" },
   { id: "activity", label: "Activity" },
-  { id: "remediation", label: "Remediation" },
+  { id: "recommendations", label: "Recommendations" },
 ];
 
 function InvestigationPage() {
@@ -190,7 +190,6 @@ function InvestigationPage() {
               evidenceIndex={evidenceIndex}
               safety={safety}
               onSelectEvidenceRef={handleSelectEvidenceRef}
-              onSwitchTab={setActiveTab}
             />
           )}
 
@@ -212,8 +211,8 @@ function InvestigationPage() {
             />
           )}
 
-          {activeTab === "remediation" && (
-            <RemediationTab detail={detail} safety={safety} />
+          {activeTab === "recommendations" && (
+            <RecommendationsTab detail={detail} safety={safety} />
           )}
         </div>
       </main>

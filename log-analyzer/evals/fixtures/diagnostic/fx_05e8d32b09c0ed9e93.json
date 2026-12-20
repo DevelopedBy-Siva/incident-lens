@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_05e8d32b09c0ed9e93",
+  "incident": {
+    "incident_id": "replay-09c0ed9e93",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Application restarts unexpectedly during report requests",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "runtime termination event reason OOMKilled; memory near limit before exit"
+  },
+  "metrics": {
+    "text": "memory 240MiB->510MiB of 512MiB; restart counter +1",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "report trace ends without response at restart",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB stays healthy; no blocking sessions"
+  },
+  "alert": {
+    "title": "Application restarts unexpectedly during report requests",
+    "state": "firing"
+  }
+}

@@ -24,6 +24,11 @@ function InvestigationHeader({
   onRetry,
 }) {
   const metrics = detail?.metrics || {};
+  const totalTokens =
+    metrics.total_tokens ??
+    (metrics.input_tokens != null || metrics.output_tokens != null
+      ? Number(metrics.input_tokens || 0) + Number(metrics.output_tokens || 0)
+      : null);
   const isFailedRun = ["failed", "timed_out", "interrupted"].includes(detail?.status);
   const toolCallsCount =
     metrics.tool_calls != null
@@ -151,7 +156,7 @@ function InvestigationHeader({
         <div className="px-3.5 py-2.5 min-w-0">
           <dt className="text-[11px] text-google-muted">Tokens</dt>
           <dd className="mt-0.5 font-mono text-sm font-semibold text-white">
-            {formatTokensCompact(metrics.total_tokens, detail?.workflow)}
+            {formatTokensCompact(totalTokens, detail?.workflow)}
           </dd>
         </div>
         <div className="px-3.5 py-2.5 min-w-0">

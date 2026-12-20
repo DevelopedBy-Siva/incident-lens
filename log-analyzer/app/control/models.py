@@ -19,7 +19,6 @@ class Project(Base):
     is_active = Column(Boolean, default=True)
     is_test = Column(Boolean, default=False)
     user_email = Column(String, nullable=True)
-    auto_create_draft_prs = Column(Boolean, nullable=False, default=False)
     max_daily_investigations = Column(Integer, nullable=False, default=20)
 
 

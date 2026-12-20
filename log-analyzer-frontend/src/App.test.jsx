@@ -108,7 +108,6 @@ describe("App shell and 3-route header navigation", () => {
         integrations: [
           { key: "grafana_mcp", name: "Grafana MCP", required: true, connected: true, config: { tools: [] } },
           { key: "supabase_mcp", name: "Supabase MCP", required: false, connected: false, config: { tools: [] } },
-          { key: "github_mcp", name: "GitHub MCP", required: false, connected: false, config: { tools: [] } },
           { key: "langsmith", name: "LangSmith", required: false, connected: false, config: {} },
         ],
       },
@@ -157,13 +156,12 @@ describe("App shell and 3-route header navigation", () => {
     expect(await screen.findByText("Checkout failures")).toBeInTheDocument();
   });
 
-  test("renders Integrations route with the 4 required/optional integrations", async () => {
+  test("renders the Grafana, Supabase, and LangSmith integrations", async () => {
     mockAuthenticated = true;
     mockPathname = "/integrations";
     render(<App />);
     expect(await screen.findByRole("button", { name: /Grafana MCP/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Supabase MCP/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /GitHub MCP/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /LangSmith/i })).toBeInTheDocument();
   });
 

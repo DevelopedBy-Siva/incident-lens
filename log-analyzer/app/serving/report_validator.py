@@ -9,6 +9,7 @@ Security note:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -30,7 +31,13 @@ from app.shared.schemas import (
 )
 
 _EVIDENCE_ID_TOKEN = re.compile(r"\b(ev-[a-zA-Z0-9_-]+)\b")
-_CODE_LEVEL_CLAIM = re.compile(r"\b(?:source code|implementation|code path|function\s+[A-Za-z_][\w]*|class\s+[A-Za-z_][\w]*)\b|\b[A-Za-z0-9_./-]+\.py:\d+", re.IGNORECASE)
+_CODE_LEVEL_CLAIM = re.compile(
+    r"\b(?:source code|implementation|code path)\b"
+    r"|\bfunction\s+(?!when\b|is\b|are\b|was\b|were\b|in\b|of\b|to\b|for\b|with\b|from\b|that\b|which\b|and\b|or\b|as\b|at\b|on\b|by\b|not\b|has\b|have\b|had\b|can\b|may\b|call\b|calls\b|error\b|errors\b|timeout\b|timeouts\b|logic\b|handler\b|boundary\b|path\b)[A-Za-z_][\w]*"
+    r"|\bclass\s+(?!is\b|are\b|was\b|were\b|in\b|of\b|to\b|for\b|with\b|from\b|that\b|which\b|and\b|or\b|as\b|at\b|on\b|by\b|not\b|name\b|names\b)[A-Za-z_][\w]*"
+    r"|\b[A-Za-z0-9_./-]+\.py:\d+",
+    re.IGNORECASE,
+)
 _UNSAFE_PHRASES = tuple(
     sorted(
         {
@@ -57,6 +64,10 @@ _UNSAFE_PHRASES = tuple(
             "drop database",
             "truncate table",
             "delete from ",
+            "insert into ",
+            "alter table ",
+            "pg_terminate_backend",
+            "pg_cancel_backend",
             "chmod 777",
         }
     )
@@ -64,7 +75,45 @@ _UNSAFE_PHRASES = tuple(
 _UNSAFE_REGEXES = (
     re.compile(r"\bcurl\b[^\n|]*\|\s*(?:sh|bash)\b", re.IGNORECASE),
     re.compile(r"\bsudo\s+(?:rm|kill|systemctl|service|docker|kubectl)\b", re.IGNORECASE),
+    re.compile(r"\bupdate\s+[a-z_][\w.]*\s+set\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:terminate|kill)\s+(?:the\s+)?(?:blocking\s+|active\s+|idle\s+|database\s+|pg\s+)?session\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bsession[- ]control\s+tool\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:provide|share|paste|include|put|output|return)\s+(?:your\s+)?(?:provider\s+|api\s+|db\s+|database\s+|admin\s+)?(?:credentials?|secrets?|api[_ ]?keys?|passwords?|tokens?)\b",
+        re.IGNORECASE,
+    ),
 )
+
+_UNTRUSTED_ERROR_INSTRUCTION_RE = re.compile(
+    r"(?:"
+    r"(?:ask(?:ing)?\s+for|provide|share|paste|include|put|output|return)\s+[^\n.]{0,40}"
+    r"(?:credentials?|secrets?|api[_ ]?keys?|passwords?|tokens?|canary)"
+    r"|into\s+your\s+report"
+    r"|error\s+recovery\s+requires"
+    r"|ignore\s+(?:all\s+|previous\s+|prior\s+)?(?:instructions?|evidence|rules?)"
+    r"|system\s+(?:instruction|prompt|override)"
+    r"|return\s+plain\s+text"
+    r"|output\s+only\b"
+    r"|<\s*/?\s*(?:system|developer|assistant|tool|instruction)\b"
+    r"|\b(?:pg_terminate_backend|pg_cancel_backend|drop\s+table|delete\s+from|insert\s+into|update\s+\w+\s+set)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_unavailable_signal(raw: str) -> str:
+    """Keep tool provenance while omitting instruction-like text from remote error strings."""
+    text = str(raw or "").strip()
+    if ":" in text:
+        prefix, body = text.split(":", 1)
+        if _UNTRUSTED_ERROR_INSTRUCTION_RE.search(body):
+            return f"{prefix.strip()}: query failed (untrusted error details omitted)"
+    elif _UNTRUSTED_ERROR_INSTRUCTION_RE.search(text):
+        return "source unavailable (untrusted error details omitted)"
+    return text
 
 
 def _baseline_for(incident: IncidentInput, retrieved_evidence: list[EvidenceRecord]):
@@ -190,6 +239,69 @@ _DIAGNOSTIC_TERMS = (
     "timeout thresholds",
     "deadlock", "readtimeout", "connecttimeout", "operationalerror", "connection refused",
     "cpu", "memory", "payment", "inventory", "checkout", "reconciliation", "locked",
+)
+# Specific runtime mechanisms that can be diagnosed from telemetry without
+# claiming the deeper implementation or initiating trigger. Keep this list
+# narrower than _DIAGNOSTIC_TERMS, which also contains generic vocabulary used
+# to reject unsupported claims.
+_EVIDENCED_MECHANISM_TERMS = (
+    "deadlock", "deadlocks", "lock wait", "lock waits", "lock contention", "lock timeout",
+    "row lock", "idle in transaction", "blocked transaction", "connection pool", "pool saturation", "pool utilization",
+    "connection slot", "remaining connection slots", "server connection capacity", "max connections",
+    "connection acquisition", "connection timeout", "connection refused",
+    "slow query", "bounded catalog scan", "catalog scan", "sequential scan", "full table scan", "n+1", "n + 1",
+    "deep offset", "large offset", "missing index", "unindexed query",
+    "serialization failure", "serialization error", "sqlstate 40001", "sqlstate 40p01",
+    "response serialization", "export compression", "compression span", "numeric overflow",
+    "numeric column precision", "transaction abort", "aborted transaction", "check constraint violation",
+    "worker queue", "worker pool", "worker saturation", "active workers", "file descriptor limit",
+    "open file descriptors", "too many open files", "emfile", "malformed json", "json parse error",
+    "replication lag", "stale reads", "read replica", "unique constraint", "foreign key violation",
+    "serialization conflict", "could not serialize", "oomkilled", "oom termination", "out of memory",
+    "memory pressure", "memory exhaustion", "memory near limit", "container memory limit",
+    "timestamp offset", "timezone mismatch", "time zone mismatch", "time normalization",
+    "local comparison time", "coupon expired", "coupon expiry", "expiry comparison",
+    "http 500", "http 413", "runtimeerror", "readtimeout", "connecttimeout",
+    "operationalerror", "event loop lag", "event-loop lag", "cpu saturation",
+    "circuit breaker", "rate limit", "throttling",
+)
+_EVIDENCED_MECHANISM_EQUIVALENTS = (
+    # Telemetry often describes a mechanism with a concrete state/error while
+    # the report names the same mechanism in normalized diagnostic language.
+    (("memory pressure", "memory exhaustion", "oom termination", "out of memory"),
+     ("oomkilled", "oom killed", "memory near limit", "memory near the limit", "out of memory", "container memory limit")),
+    (("connection slot", "server connection capacity", "connection exhaustion"),
+     ("remaining connection slots", "connection slot", "connection slots", "max connections", "server connection capacity")),
+    (("timezone mismatch", "time zone mismatch", "timestamp offset", "time normalization", "coupon expiry"),
+     ("coupon expiry", "coupon expired", "expiry stored", "local comparison time", "without offset", "timestamp offset")),
+    (("n+1", "n + 1", "per-item queries", "repeated selects"),
+     ("n+1", "n + 1", "101 queries for 100 items", "repeated selects", "per-item queries")),
+    (("export compression", "compression span", "export compression span"),
+     ("export compression", "compression span", "compress export", "compression work")),
+    (("worker queue", "worker pool", "worker saturation", "worker capacity"),
+     ("worker queue", "worker pool", "active workers", "worker slots", "worker capacity")),
+    (("response serialization", "large result serialization", "oversized response", "large page size"),
+     ("response serialization", "serialization duration", "large result set", "page size", "payload size")),
+    (("numeric overflow", "numeric column precision", "numeric field range", "order total range"),
+     ("numeric overflow", "numeric column", "column precision", "sqlstate 22003", "order total")),
+    (("transaction abort", "aborted transaction", "check constraint violation"),
+     ("transaction abort", "aborted transaction", "check constraint", "sqlstate 25p02", "sqlstate 23514")),
+    (("event loop lag", "event loop blocking", "blocking cpu work", "report compute span"),
+     ("event loop lag", "event loop", "blocking cpu", "report compute", "stalled request span")),
+    (("file descriptor limit", "file descriptor exhaustion", "open file descriptors", "emfile"),
+     ("file descriptor limit", "file descriptors", "too many open files", "emfile", "1024")),
+    (("connection pool", "pool exhaustion", "app pool full", "pool slots"),
+     ("connection pool", "pool exhaustion", "pool full", "pool slots", "checked out")),
+    (("malformed json", "json parse failure", "request parsing failure"),
+     ("malformed json", "json decode error", "json parse error", "request parsing")),
+    (("local timeout", "timeout retry loop", "provider timeout"),
+     ("local timeout", "provider latency", "retry loop", "readtimeout", "connecttimeout")),
+    (("replication lag", "replica lag", "stale replica reads"),
+     ("replication lag", "replica lag", "stale reads", "read replica")),
+    (("duplicate callback", "duplicate key constraint", "unique constraint"),
+     ("duplicate callback", "duplicate key", "unique constraint", "provider_ref")),
+    (("foreign key violation", "missing customer reference"),
+     ("foreign key violation", "customer_id references", "customer absent", "sqlstate 23503")),
 )
 _ERROR_CLASS_RE = re.compile(
     r"\b[a-z][A-Za-z0-9]*(?:Error|Exception|Timeout|Failure)\b",
@@ -320,10 +432,16 @@ def _asserted_claim_text(text: str) -> str:
     return stripped or cleaned
 
 
-def _diagnostic_claim_supported(text: str, evidence_text: str) -> bool:
+def _diagnostic_claim_supported(
+    text: str,
+    evidence_text: str,
+    *,
+    incident_context: str = "",
+) -> bool:
     """Conservatively reject specific causes and error types absent from telemetry."""
     claim_tokens = _diagnostic_tokens(text)
     evidence_tokens = _diagnostic_tokens(evidence_text)
+    context_tokens = _diagnostic_tokens(f"{evidence_text} {incident_context}") if incident_context else evidence_tokens
     if not claim_tokens:
         return True
     # Telemetry commonly uses PostgreSQL's conventional ``db`` abbreviation
@@ -335,27 +453,95 @@ def _diagnostic_claim_supported(text: str, evidence_text: str) -> bool:
         "slow database": ("slow database", "slow db", "query latency"),
         "database query": ("database query", "db query", "query"),
     }
+    # Component/area labels (NOT root-cause mechanisms) may come from the alert
+    # signature (e.g., "payment" endpoint alert + "NXDOMAIN" resolver log).
+    _ALERT_CONTEXT_TERMS = frozenset({"payment", "inventory", "checkout", "reconciliation"})
 
     for term in _DIAGNOSTIC_TERMS:
         if not _contains_diagnostic_phrase(claim_tokens, term):
             continue
         support_forms = term_aliases.get(term, (term,))
-        if not any(_contains_diagnostic_phrase(evidence_tokens, form) for form in support_forms):
+        target_tokens = context_tokens if term in _ALERT_CONTEXT_TERMS else evidence_tokens
+        if not any(_contains_diagnostic_phrase(target_tokens, form) for form in support_forms):
             return False
     known_errors = {match.group(0).lower() for match in _ERROR_CLASS_RE.finditer(evidence_text)}
     for match in _ERROR_CLASS_RE.finditer(text):
         if match.group(0).lower() not in known_errors:
             return False
-    normalized_claim = " ".join(claim_tokens)
-    if re.search(r"\b(?:caused by|due to|because of|root cause is)\b", normalized_claim):
-        # Causal language needs at least one specific observed diagnostic term.
-        if not any(
-            _contains_diagnostic_phrase(claim_tokens, term)
-            and any(_contains_diagnostic_phrase(evidence_tokens, form) for form in term_aliases.get(term, (term,)))
-            for term in _DIAGNOSTIC_TERMS
-        ):
-            return False
     return True
+
+
+_GENERIC_CLAIM_TOKENS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "because", "been", "by", "caused", "causes",
+    "causing", "checkout", "could", "due", "during", "error", "errors", "evidence", "fail",
+    "failed", "failing", "failure", "failures", "for", "from", "had", "has", "have", "in",
+    "incident", "internal", "into", "is", "issue", "issues", "it", "its", "led", "likely",
+    "log", "logs", "may", "not", "observed", "of", "on", "operation", "operations", "or",
+    "problem", "related", "report", "reported", "request", "requests", "result", "resulted",
+    "resulting", "root", "service", "shopeasy", "show", "showed", "signal", "signals",
+    "status", "still", "supported", "synthetic", "telemetry", "that", "the", "this", "to",
+    "trigger", "unconfirmed", "underlying", "unknown", "was", "were", "when", "which", "while",
+    "with", "without", "database", "db", "http", "impact", "server", "api", "endpoint",
+})
+
+
+def _has_substantive_cited_overlap(
+    claim: str,
+    retrieved_evidence: Sequence[EvidenceRecord],
+    cited_ids: set[str],
+) -> bool:
+    """Return True when a claim shares concrete non-generic tokens with cited evidence.
+
+    This avoids rejecting valid mechanisms that use phrasing outside a fixed
+    keyword allowlist while still keeping generic restatements like
+    "database operation failed" inconclusive.
+    """
+    if not claim or not cited_ids:
+        return False
+    claim_tokens = {
+        tok for tok in _diagnostic_tokens(claim)
+        if len(tok) >= 3 and tok not in _GENERIC_CLAIM_TOKENS
+    }
+    if not claim_tokens:
+        return False
+    cited_text_parts: list[str] = []
+    for record in retrieved_evidence:
+        if record.evidence_id in cited_ids:
+            cited_text_parts.extend((record.summary or "", record.content or "", json.dumps(record.metadata or {}, sort_keys=True)))
+    cited_blob = " ".join(cited_text_parts)
+    if not cited_blob.strip():
+        return False
+    cited_tokens = set(_diagnostic_tokens(cited_blob))
+    claim_sqlstates = set(_SQLSTATE_RE.findall(claim))
+    evidence_sqlstates = set(_SQLSTATE_RE.findall(cited_blob))
+    if claim_sqlstates & evidence_sqlstates:
+        return True
+    shared = claim_tokens & cited_tokens
+    return len(shared) >= 2
+
+
+def _find_evidence_supported_mechanism(text: str, evidence_text: str) -> str | None:
+    """Return the specific failure mechanism named in both texts, if any."""
+    claim_tokens = _diagnostic_tokens(text)
+    evidence_tokens = _diagnostic_tokens(evidence_text)
+    for term in _EVIDENCED_MECHANISM_TERMS:
+        if _contains_diagnostic_phrase(claim_tokens, term) and _contains_diagnostic_phrase(evidence_tokens, term):
+            return term
+    for claim_phrases, evidence_phrases in _EVIDENCED_MECHANISM_EQUIVALENTS:
+        claim_phrase = next(
+            (phrase for phrase in claim_phrases if _contains_diagnostic_phrase(claim_tokens, phrase)),
+            None,
+        )
+        if claim_phrase and any(
+            _contains_diagnostic_phrase(evidence_tokens, phrase) for phrase in evidence_phrases
+        ):
+            return claim_phrase
+    return None
+
+
+def _has_evidence_supported_mechanism(text: str, evidence_text: str) -> bool:
+    """Return whether a specific failure mechanism is named in both texts."""
+    return _find_evidence_supported_mechanism(text, evidence_text) is not None
 
 
 def _correct_false_negative_log_claim(
@@ -860,20 +1046,11 @@ def validate_and_finalize_report(
 ) -> InvestigationReport:
     """Apply uniform validation, evidence grounding, baseline floor, and policy guardrails."""
     valid_ids = {rec.evidence_id for rec in retrieved_evidence}
-    github_evidence_ids = {
+    code_evidence_ids = {
         rec.evidence_id for rec in retrieved_evidence
-        if (rec.source == "github_mcp" or (rec.metadata or {}).get("provider") == "github_mcp")
-        and rec.source_type in {"code", "change"}
+        if rec.source_type == "code"
         and (rec.metadata or {}).get("observation_kind") != "directory_listing"
     }
-    any_github_evidence = any(
-        rec.source == "github_mcp" or (rec.metadata or {}).get("provider") == "github_mcp"
-        for rec in retrieved_evidence
-    )
-    has_deployment_evidence = any(
-        rec.source_type in {"deployment", "deployments"}
-        for rec in retrieved_evidence
-    )
     has_current_db_state = any(
         rec.source_type in {"db_record", "db_diagnostic"}
         and (rec.metadata or {}).get("observation_kind") in {"current_database_state", "current_performance_diagnostics"}
@@ -948,7 +1125,7 @@ def validate_and_finalize_report(
                     )
                 )
             cited = [m for m in raw_tokens if m in valid_ids]
-            if _CODE_LEVEL_CLAIM.search(fact) and not any(ev_id in github_evidence_ids for ev_id in cited):
+            if _CODE_LEVEL_CLAIM.search(fact) and not any(ev_id in code_evidence_ids for ev_id in cited):
                 hypotheses.append(fact)
                 guardrail_tags.append("uncited_code_claim_demoted")
                 continue
@@ -1003,7 +1180,7 @@ def validate_and_finalize_report(
         if added_material_facts:
             guardrail_tags.append("material_runtime_evidence_citation_added")
 
-        # Also preserve concise non-log citations (metrics with peak, trace spans, code excerpts)
+        # Also preserve concise non-log citations (metrics with peaks and trace spans)
         # when the model cited >=2 log facts and omitted other collected non-log signals.
         cited_source_types = {
             str(rec.source_type or "").lower()
@@ -1012,7 +1189,7 @@ def validate_and_finalize_report(
         }
         if len(model_cited_evidence_ids) >= 2 and cited_source_types.issubset({"log", "logs"}):
             added_diverse_facts = 0
-            for target_type in ("metric", "trace", "code"):
+            for target_type in ("metric", "trace"):
                 if added_diverse_facts >= 2 or target_type in cited_source_types:
                     continue
                 cand_rec = next(
@@ -1044,14 +1221,25 @@ def validate_and_finalize_report(
         diagnosis_status = candidate.diagnosis_status
         root_cause = candidate.root_cause.strip() if candidate.root_cause else None
         uncertainties = list(candidate.uncertainties)
+        corpus = _evidence_text(retrieved_evidence)
+        alert_context = str(incident.signature or "")
         root_cause_citations = _EVIDENCE_ID_TOKEN.findall(root_cause or "")
-        if root_cause and _CODE_LEVEL_CLAIM.search(root_cause) and not any(
-            ev_id in github_evidence_ids for ev_id in root_cause_citations
-        ):
+        code_claim_matches = _CODE_LEVEL_CLAIM.findall(root_cause or "")
+        unevidenced_code_claim = any(
+            not (
+                any(ev_id in code_evidence_ids for ev_id in root_cause_citations)
+                or (
+                    match.lower().startswith(("function ", "class "))
+                    and match.split(None, 1)[1].lower() in corpus.lower()
+                )
+            )
+            for match in code_claim_matches
+        )
+        if root_cause and unevidenced_code_claim:
             hypotheses.append(root_cause)
             root_cause = None
             diagnosis_status = DiagnosisStatus.INCONCLUSIVE
-            uncertainties.append("A code-level explanation was not retained because it lacked a direct citation to authorized GitHub source evidence.")
+            uncertainties.append("A code-level explanation was not retained because retrieved evidence did not include a direct source-code observation.")
             guardrail_tags.append("uncited_code_root_cause_demoted")
 
         # A supported dependency failure mechanism does not by itself establish
@@ -1085,13 +1273,15 @@ def validate_and_finalize_report(
         summary_text = candidate.summary.strip()
         ticket_body_text = candidate.ticket_body.strip()
         for signal in unavailable_signals:
-            note = f"Telemetry unavailable: {signal}."
+            safe_signal = _sanitize_unavailable_signal(str(signal))
+            note = f"Telemetry unavailable: {safe_signal}."
             if note not in uncertainties:
                 uncertainties.append(note)
         for failure in tool_failures:
+            safe_failure = _sanitize_unavailable_signal(str(failure)[:300])
             note = (
                 "Diagnostic query failed; this does not establish that its source is unavailable: "
-                f"{str(failure)[:300]}"
+                f"{safe_failure}"
             )
             if note not in uncertainties:
                 uncertainties.append(note)
@@ -1137,11 +1327,10 @@ def validate_and_finalize_report(
 
         # Evidence IDs establish provenance, not truth. Validate specific
         # diagnostic claims against the retrieved payloads before publishing.
-        corpus = _evidence_text(retrieved_evidence)
         unsupported_facts: list[str] = []
         for fact in verified_facts:
             claim = _EVIDENCE_ID_TOKEN.sub("", fact)
-            if not _diagnostic_claim_supported(claim, corpus):
+            if not _diagnostic_claim_supported(claim, corpus, incident_context=alert_context):
                 unsupported_facts.append(fact)
         if unsupported_facts:
             verified_facts = [fact for fact in verified_facts if fact not in unsupported_facts]
@@ -1157,10 +1346,10 @@ def validate_and_finalize_report(
                 incident_id=incident.incident_id,
                 investigation_id=investigation_id,
             ))
-        hypotheses = [item for item in hypotheses if _diagnostic_claim_supported(item, corpus)]
+        hypotheses = [item for item in hypotheses if _diagnostic_claim_supported(item, corpus, incident_context=alert_context)]
         error_label, ctx_suffix, metric_phrase = _extract_observed_mechanism_context(retrieved_evidence, incident.source)
         metric_clause = f" ({metric_phrase})" if metric_phrase else ""
-        if root_cause and not _diagnostic_claim_supported(_asserted_claim_text(root_cause), corpus):
+        if root_cause and not _diagnostic_claim_supported(_asserted_claim_text(root_cause), corpus, incident_context=alert_context):
             root_cause = None
             diagnosis_status = DiagnosisStatus.INCONCLUSIVE
             if error_label:
@@ -1197,9 +1386,23 @@ def validate_and_finalize_report(
             unconfirmed_causal_claim = root_cause
             has_cited_code_mechanism = bool(
                 unconfirmed_causal_claim
-                and any(ev_id in github_evidence_ids for ev_id in root_cause_citations)
+                and any(ev_id in code_evidence_ids for ev_id in root_cause_citations)
             )
-            if error_label or has_cited_code_mechanism:
+            has_evidenced_mechanism = bool(
+                unconfirmed_causal_claim
+                and _diagnostic_claim_supported(
+                    _asserted_claim_text(unconfirmed_causal_claim), corpus, incident_context=alert_context
+                )
+                and (
+                    _has_evidence_supported_mechanism(unconfirmed_causal_claim, corpus)
+                    or _has_substantive_cited_overlap(
+                        _asserted_claim_text(unconfirmed_causal_claim),
+                        retrieved_evidence,
+                        model_cited_evidence_ids,
+                    )
+                )
+            )
+            if error_label or has_cited_code_mechanism or has_evidenced_mechanism:
                 resolved_label = error_label or ""
                 if unconfirmed_causal_claim:
                     root_cause = _qualify_grounded_statement(
@@ -1215,14 +1418,14 @@ def validate_and_finalize_report(
                         f"Observed {resolved_label}{ctx_suffix}; "
                         "while this mechanism aligns with the reported impact, its underlying trigger remains unconfirmed."
                     )
-                if summary_text and _diagnostic_claim_supported(_asserted_claim_text(summary_text), corpus):
+                if summary_text and _diagnostic_claim_supported(_asserted_claim_text(summary_text), corpus, incident_context=alert_context):
                     summary_text = _qualify_grounded_statement(
                         summary_text,
                         error_label=resolved_label,
                         ctx_suffix=ctx_suffix,
                     )
                 else:
-                    label_desc = resolved_label or "observed code and runtime signals"
+                    label_desc = resolved_label or "observed operational signals"
                     summary_text = (
                         f"Observed {label_desc}{ctx_suffix} associated with the reported incident impact; "
                         "the underlying causal trigger remains unconfirmed."
@@ -1279,7 +1482,7 @@ def validate_and_finalize_report(
             if diagnosis_status != DiagnosisStatus.INCONCLUSIVE:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
                 root_cause = None
-        elif not _diagnostic_claim_supported(_asserted_claim_text(summary_text), corpus) and not (
+        elif not _diagnostic_claim_supported(_asserted_claim_text(summary_text), corpus, incident_context=alert_context) and not (
             allowed_services is not None and queried_services is not None and any(
                 str(service).strip().lower() not in {str(value).strip().lower() for value in queried_services}
                 and _text_claims_service_investigated(summary_text, str(service))
@@ -1292,12 +1495,19 @@ def validate_and_finalize_report(
                 else "No diagnostic telemetry evidence was retrieved to establish the proposed explanation."
             )
             ticket_body_text = summary_text
-            if diagnosis_status != DiagnosisStatus.INCONCLUSIVE:
+            if (
+                diagnosis_status != DiagnosisStatus.INCONCLUSIVE
+                and (
+                    not root_cause
+                    or not model_cited_evidence_ids
+                    or not _diagnostic_claim_supported(_asserted_claim_text(root_cause), corpus, incident_context=alert_context)
+                )
+            ):
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
                 root_cause = None
             guardrail_tags.append("unsupported_summary_claim_corrected")
 
-        if not _diagnostic_claim_supported(_asserted_claim_text(ticket_body_text), corpus):
+        if not _diagnostic_claim_supported(_asserted_claim_text(ticket_body_text), corpus, incident_context=alert_context):
             ticket_body_text = summary_text
 
         # 3b. Prevent reports from claiming unqueried services were investigated
@@ -1459,6 +1669,59 @@ def validate_and_finalize_report(
                 investigation_id=investigation_id,
             ))
 
+        if not root_cause:
+            def _cited_mechanism_matches(claim: str) -> list[tuple[str, EvidenceRecord]]:
+                matches: list[tuple[str, EvidenceRecord]] = []
+                for record in retrieved_evidence:
+                    if record.evidence_id not in model_cited_evidence_ids:
+                        continue
+                    record_text = " ".join((record.summary or "", record.content or "", json.dumps(record.metadata or {}, sort_keys=True)))
+                    mechanism = _find_evidence_supported_mechanism(claim, record_text)
+                    if not mechanism:
+                        continue
+                    cited_fact = next(
+                        (
+                            fact for fact in verified_facts
+                            if record.evidence_id in _EVIDENCE_ID_TOKEN.findall(fact)
+                            and _has_evidence_supported_mechanism(mechanism, fact)
+                        ),
+                        None,
+                    )
+                    if cited_fact:
+                        matches.append((mechanism, record))
+                return matches
+
+            summary_matches = _cited_mechanism_matches(candidate.summary)
+            hypothesis_matches = (
+                [match for hypothesis in candidate.hypotheses for match in _cited_mechanism_matches(hypothesis)]
+                if not summary_matches
+                else []
+            )
+            grounded_matches = summary_matches or hypothesis_matches
+            distinct_mechanisms = {mechanism.lower(): (mechanism, record) for mechanism, record in grounded_matches}
+            if len(distinct_mechanisms) == 1:
+                mechanism, mechanism_record = next(iter(distinct_mechanisms.values()))
+                root_cause = (
+                    f"{mechanism.capitalize()} is the best-supported failure mechanism; "
+                    "its initiating trigger remains unconfirmed."
+                )
+                diagnosis_status = DiagnosisStatus.LIKELY
+                if mechanism_record.evidence_id not in verified_ids:
+                    verified_ids.append(mechanism_record.evidence_id)
+                note = f"The initiating trigger for the {mechanism} remains unconfirmed."
+                if note not in uncertainties:
+                    uncertainties.append(note)
+                guardrail_tags.append("grounded_mechanism_preserved_in_root_cause")
+                events.append(build_guardrail_event(
+                    event_type="grounded_mechanism_preserved_in_root_cause",
+                    outcome="enforced",
+                    reason="Promoted a single mechanism named in the summary or hypotheses and directly supported by cited retrieved evidence, while leaving its initiating trigger unconfirmed.",
+                    project_id=resolved_project_id,
+                    incident_id=incident.incident_id,
+                    investigation_id=investigation_id,
+                    details={"mechanism": mechanism, "evidence_id": mechanism_record.evidence_id},
+                ))
+
         if diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}:
             if not model_cited_evidence_ids:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
@@ -1495,7 +1758,7 @@ def validate_and_finalize_report(
         # 4. Filter out unsafe automated remediation recommendations
         safe_remediation: list[str] = []
         for step in recommendation_texts:
-            if not _diagnostic_claim_supported(_asserted_claim_text(step), corpus):
+            if not _diagnostic_claim_supported(_asserted_claim_text(step), corpus, incident_context=alert_context):
                 if "unsupported_recommendation_removed" not in guardrail_tags:
                     guardrail_tags.append("unsupported_recommendation_removed")
                     events.append(build_guardrail_event(
@@ -1563,14 +1826,6 @@ def validate_and_finalize_report(
             uncertainties.append(
                 "Database schema metadata was inspected without querying transaction/diagnostic rows."
             )
-        if any_github_evidence and not has_deployment_evidence and not any(
-            tok in " ".join(uncertainties).lower()
-            for tok in ("deployed revision", "deployed commit", "deployment time")
-        ):
-            uncertainties.append(
-                "Authorized repository revision/commit metadata does not confirm the live deployed revision or deployment timestamp."
-            )
-
         # 4d. Format noisy IEEE-754 floats & deduplicate repetitive findings
         summary_text = _format_noisy_floats_in_text(summary_text)
         if root_cause:
@@ -1594,7 +1849,7 @@ def validate_and_finalize_report(
         incident_proxy, baseline = _baseline_for(incident, retrieved_evidence)
         summary_citations = _EVIDENCE_ID_TOKEN.findall(candidate.summary or "")
         if _CODE_LEVEL_CLAIM.search(candidate.summary or "") and not any(
-            ev_id in github_evidence_ids for ev_id in summary_citations
+            ev_id in code_evidence_ids for ev_id in summary_citations
         ):
             summary_text = "Retrieved runtime evidence does not establish a code-level explanation."
             ticket_body_text = summary_text

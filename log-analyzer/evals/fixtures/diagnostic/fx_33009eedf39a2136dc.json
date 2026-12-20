@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_33009eedf39a2136dc",
+  "incident": {
+    "incident_id": "replay-f39a2136dc",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Payment calls fail before HTTP response",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "DNS resolution error for configured provider hostname; resolver returns NXDOMAIN"
+  },
+  "metrics": {
+    "text": "dependency DNS error count rises; TCP connect count drops",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "DNS span fails; no HTTP response",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB healthy"
+  },
+  "alert": {
+    "title": "Payment calls fail before HTTP response",
+    "state": "firing"
+  }
+}

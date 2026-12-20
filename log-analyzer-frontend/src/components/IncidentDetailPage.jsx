@@ -4,6 +4,7 @@ import AppLayout from "./AppLayout";
 import { useAppData } from "../data/AppDataContext";
 import { incidentsAPI, investigationsAPI } from "../services/api";
 import { formatLocalDateTime, formatMetricValue, isSafeHttpUrl } from "../utils/dateTime";
+import { incidentSeverityPalette, incidentStatusClass } from "../utils/incidentStatus";
 import {
   executionStatusStyle,
   formatDuration,
@@ -13,27 +14,15 @@ import {
 import {
   ArrowLeft,
   ArrowRight,
-  ExternalLink,
-  GitPullRequest,
   Loader2,
   Play,
   Activity,
+  ExternalLink,
 } from "lucide-react";
 
 const RECENT_INVESTIGATIONS_LIMIT = 5;
 
-const SEVERITY_BADGE = {
-  P1: { label: "Critical", cls: "bg-red-500/15 text-red-400 border-red-500/30" },
-  P2: { label: "High", cls: "bg-orange-500/15 text-orange-300 border-orange-500/30" },
-  P3: { label: "Medium", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
-  P4: { label: "Low", cls: "bg-neutral-800 text-neutral-300 border-neutral-700" },
-};
-
-const WORKFLOW_OPTIONS = [
-  { id: "agentic", label: "Agentic" },
-  { id: "single_call_llm", label: "Single-call LLM" },
-  { id: "deterministic", label: "Deterministic" },
-];
+const SEVERITY_BADGE = incidentSeverityPalette;
 
 function alertStateClass(state) {
   if (["Firing", "Alert", "Critical"].includes(state)) {
@@ -48,6 +37,18 @@ function alertStateClass(state) {
   return "border-google-border bg-black/30 text-neutral-300";
 }
 
+function formatAlertChartTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
+}
+
 function IncidentDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -55,10 +56,11 @@ function IncidentDetailPage() {
   const [incident, setIncident] = useState(null);
   const [loadedIncidentId, setLoadedIncidentId] = useState(null);
   const [incidentLoading, setIncidentLoading] = useState(true);
-  const [selectedWorkflow, setSelectedWorkflow] = useState("agentic");
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [statusAction, setStatusAction] = useState(null);
+  const [hoveredAlertPoint, setHoveredAlertPoint] = useState(null);
   const [activeInvestigationId, setActiveInvestigationId] = useState(null);
   const [activeInvestigationStatus, setActiveInvestigationStatus] = useState(null);
 
@@ -157,12 +159,57 @@ function IncidentDetailPage() {
   }
 
   const sev = SEVERITY_BADGE[incident.priority] || SEVERITY_BADGE.P3;
-  const linkedPrs = incident.linked_prs || [];
   const incidentInvestigations = incident.investigations || [];
   const timelineItems = incident.alert_timeline || [];
+  const latestMetric = incident.latest_metric || {};
+  const alertSeries = timelineItems
+    .map((item, index) => {
+      const value = Number.parseFloat(item.observed_value);
+      const threshold = Number.parseFloat(item.threshold);
+      const timestamp = item.received_at || item.triggered_at;
+      return {
+        item,
+        index,
+        value,
+        threshold,
+        timestamp,
+        time: timestamp ? new Date(timestamp).getTime() : Number.NaN,
+      };
+    })
+    .filter((point) => Number.isFinite(point.value))
+    .sort((a, b) => {
+      if (Number.isFinite(a.time) && Number.isFinite(b.time)) return a.time - b.time;
+      return a.index - b.index;
+    });
+  const chartValues = alertSeries.map((point) => point.value);
+  const chartMin = chartValues.length ? Math.min(...chartValues) : 0;
+  const chartMax = chartValues.length ? Math.max(...chartValues) : 1;
+  const chartPadding = chartMax === chartMin ? Math.max(Math.abs(chartMax) * 0.1, 1) : (chartMax - chartMin) * 0.12;
+  const chartLow = chartMin - chartPadding;
+  const chartHigh = chartMax + chartPadding;
+  const chartX = (index) =>
+    alertSeries.length < 2 ? 500 : 34 + (index / (alertSeries.length - 1)) * 932;
+  const chartY = (value) => 132 - ((value - chartLow) / (chartHigh - chartLow)) * 104;
+  const chartPoints = alertSeries.map((point, index) => ({
+    x: chartX(index),
+    y: chartY(point.value),
+  }));
+  const chartPath = chartPoints.reduce((path, point, index) => {
+    if (index === 0) return `M${point.x},${point.y}`;
+    const previous = chartPoints[index - 1];
+    const beforePrevious = chartPoints[index - 2] || previous;
+    const next = chartPoints[index + 1] || point;
+    const firstControlX = previous.x + (point.x - beforePrevious.x) / 6;
+    const firstControlY = previous.y + (point.y - beforePrevious.y) / 6;
+    const secondControlX = point.x - (next.x - previous.x) / 6;
+    const secondControlY = point.y - (next.y - previous.y) / 6;
+    return `${path} C${firstControlX},${firstControlY} ${secondControlX},${secondControlY} ${point.x},${point.y}`;
+  }, "");
+  const chartAreaPath = chartPoints.length
+    ? `${chartPath} L${chartPoints[chartPoints.length - 1].x},140 L${chartPoints[0].x},140 Z`
+    : "";
 
   const detectedLabel = formatLocalDateTime(incident.first_seen);
-  const latestMetric = incident.latest_metric || {};
   const latestMetricValue = formatMetricValue(latestMetric.value, latestMetric.unit);
   const thresholdValue = formatMetricValue(latestMetric.threshold, latestMetric.unit);
   const alertCondition =
@@ -179,11 +226,16 @@ function IncidentDetailPage() {
   );
 
   const changeStatus = async (status) => {
+    if (statusAction) return;
+    setStatusAction(status);
+    setError("");
     try {
       await updateIncidentStatus(incident.id, status);
       setIncident((value) => ({ ...value, status }));
     } catch (requestError) {
       setError(requestError.response?.data?.detail || "Could not update incident status.");
+    } finally {
+      setStatusAction(null);
     }
   };
 
@@ -196,7 +248,7 @@ function IncidentDetailPage() {
     setBusy(true);
     setError("");
     try {
-      const invId = await triggerInvestigation(incident.id, selectedWorkflow);
+      const invId = await triggerInvestigation(incident.id, "agentic");
       if (invId) {
         setActiveInvestigationId(invId);
         setActiveInvestigationStatus("queued");
@@ -223,11 +275,11 @@ function IncidentDetailPage() {
                 <span>Incidents</span>
               </Link>
 
-              <div className="flex items-center gap-2 text-xs">
-                <span className={`rounded-full border px-2.5 py-0.5 font-medium ${sev.cls}`}>
+              <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+                <span className={`rounded-full border px-2.5 py-0.5 font-medium ${sev.badge}`}>
                   {sev.label}
                 </span>
-                <span className="rounded-full border border-google-border bg-black/40 px-2.5 py-0.5 font-medium capitalize text-neutral-200">
+                <span className={`rounded-full border px-2.5 py-0.5 font-medium capitalize ${incidentStatusClass(incident.status)}`}>
                   {incident.status}
                 </span>
               </div>
@@ -244,25 +296,12 @@ function IncidentDetailPage() {
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                <select
-                  aria-label="Investigation approach"
-                  value={selectedWorkflow}
-                  onChange={(e) => setSelectedWorkflow(e.target.value)}
-                  disabled={busy || investigationIsActive}
-                  className="rounded-lg border border-google-border bg-black/60 px-2.5 py-2 text-xs font-medium text-neutral-200 focus:border-neutral-500 focus:outline-none"
-                >
-                  {WORKFLOW_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
                 <button
                   type="button"
                   onClick={handleTrigger}
                   disabled={busy || investigationIsActive}
                   title={activeInvestigationStatus === "queued" ? "Investigation accepted and queued" : undefined}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-neutral-200 transition-colors disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-medium text-black hover:bg-neutral-200 transition-colors disabled:opacity-60"
                 >
                   {busy ? (
                     <Loader2 size={13} className="animate-spin" />
@@ -295,7 +334,14 @@ function IncidentDetailPage() {
                 )}
               </div>
             </div>
+
           </header>
+
+          {error && (
+            <p role="alert" className="-mt-3 text-sm text-red-300">
+              {error}
+            </p>
+          )}
 
           {/* Compact Essential Metadata */}
           <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-b border-google-border pb-5 text-xs">
@@ -345,7 +391,117 @@ function IncidentDetailPage() {
                 No alert timeline recorded.
               </p>
             ) : (
-              <div className="rounded-xl border border-google-border bg-black/35 divide-y divide-google-border/70">
+              <div className="space-y-3">
+                {alertSeries.length > 0 && (
+                  <div className="rounded-xl border border-google-border bg-black/35 p-4">
+                    <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-sm font-medium text-neutral-100">
+                          {latestMetric.name || "Observed value"} trend
+                        </h3>
+                        <p className="mt-0.5 text-[11px] text-neutral-400">
+                          {alertSeries.length} recorded {alertSeries.length === 1 ? "measurement" : "measurements"}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <div className="font-mono text-lg font-semibold text-white">
+                          {formatMetricValue(alertSeries[alertSeries.length - 1].value, alertSeries[alertSeries.length - 1].item.metric_unit) || alertSeries[alertSeries.length - 1].value}
+                        </div>
+                        <div className="text-[10px] text-neutral-500">latest recorded</div>
+                      </div>
+                    </div>
+
+                    <div className="overflow-hidden rounded-lg border border-google-border/70 bg-black/30 px-2 pt-2">
+                      <svg
+                        viewBox="0 0 1000 170"
+                        className="h-36 w-full overflow-visible sm:h-44"
+                        role="img"
+                        aria-label={`${latestMetric.name || "Alert metric"} trend across ${alertSeries.length} measurements`}
+                        preserveAspectRatio="none"
+                      >
+                        <defs>
+                          <linearGradient id="alertTrendFill" x1="0" x2="0" y1="0" y2="1">
+                            <stop offset="0%" stopColor="#60a5fa" stopOpacity="0.25" />
+                            <stop offset="100%" stopColor="#60a5fa" stopOpacity="0" />
+                          </linearGradient>
+                        </defs>
+                        {[0, 1, 2].map((line) => {
+                          const y = 28 + line * 52;
+                          return <line key={line} x1="30" x2="970" y1={y} y2={y} stroke="rgba(163,163,163,0.12)" strokeDasharray="3 6" />;
+                        })}
+                        <text x="4" y="23" fill="#737373" fontSize="10">
+                          {formatMetricValue(chartHigh, latestMetric.unit) || chartHigh}
+                        </text>
+                        <text x="4" y="137" fill="#737373" fontSize="10">
+                          {formatMetricValue(chartLow, latestMetric.unit) || chartLow}
+                        </text>
+                        <path d={chartAreaPath} fill="url(#alertTrendFill)" />
+                        <path d={chartPath} fill="none" stroke="#60a5fa" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                        {alertSeries.map((point, index) => {
+                          const resolved = ["resolved", "recovered"].includes(String(point.item.alert_state || "").toLowerCase());
+                          const fill = resolved ? "#34d399" : "#f87171";
+                          const pointValue = formatMetricValue(point.value, point.item.metric_unit) || point.value;
+                          const pointTimestamp = point.timestamp ? formatLocalDateTime(point.timestamp) : "Timestamp unavailable";
+                          return (
+                            <circle
+                              key={point.item.id || `${point.index}-${index}`}
+                              cx={chartX(index)}
+                              cy={chartY(point.value)}
+                              r={hoveredAlertPoint === index ? "7" : "5"}
+                              fill={fill}
+                              stroke="#111827"
+                              strokeWidth="2"
+                              tabIndex="0"
+                              role="img"
+                              aria-label={`${point.item.alert_state || "Alert"}: ${pointValue} at ${pointTimestamp}`}
+                              className="cursor-crosshair outline-none"
+                              onMouseEnter={() => setHoveredAlertPoint(index)}
+                              onMouseLeave={() => setHoveredAlertPoint(null)}
+                              onFocus={() => setHoveredAlertPoint(index)}
+                              onBlur={() => setHoveredAlertPoint(null)}
+                            />
+                          );
+                        })}
+                        {hoveredAlertPoint !== null && alertSeries[hoveredAlertPoint] && (() => {
+                          const point = alertSeries[hoveredAlertPoint];
+                          const x = chartX(hoveredAlertPoint);
+                          const y = chartY(point.value);
+                          const tooltipX = Math.max(8, Math.min(770, x - 110));
+                          const tooltipY = y < 60 ? y + 12 : y - 52;
+                          const pointValue = formatMetricValue(point.value, point.item.metric_unit) || point.value;
+                          const pointTimestamp = point.timestamp ? formatLocalDateTime(point.timestamp) : "Timestamp unavailable";
+                          return (
+                            <g pointerEvents="none">
+                              <rect x={tooltipX} y={tooltipY} width="222" height="40" rx="6" fill="#171717" stroke="#525252" />
+                              <text x={tooltipX + 10} y={tooltipY + 15} fill="#f5f5f5" fontSize="11" fontWeight="600">
+                                {point.item.alert_state || "Alert"} · {pointValue}
+                              </text>
+                              <text x={tooltipX + 10} y={tooltipY + 31} fill="#a3a3a3" fontSize="10">
+                                {pointTimestamp}
+                              </text>
+                            </g>
+                          );
+                        })()}
+                      </svg>
+                    </div>
+
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-neutral-500">
+                      <span>{formatAlertChartTime(alertSeries[0].timestamp) || "Earliest"}</span>
+                      <div className="flex items-center gap-3 text-neutral-400">
+                        <span className="inline-flex items-center gap-1.5"><i className="h-2 w-2 rounded-full bg-red-400" />Firing</span>
+                        <span className="inline-flex items-center gap-1.5"><i className="h-2 w-2 rounded-full bg-emerald-400" />Resolved</span>
+                      </div>
+                      <span>{formatAlertChartTime(alertSeries[alertSeries.length - 1].timestamp) || "Latest"}</span>
+                    </div>
+                  </div>
+                )}
+
+                <details className="group overflow-hidden rounded-xl border border-google-border bg-black/35">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs text-neutral-300 hover:bg-white/[0.03]">
+                    <span className="font-medium">Event history</span>
+                    <span className="text-neutral-500">{timelineItems.length} events</span>
+                  </summary>
+                  <div className="divide-y divide-google-border/70 border-t border-google-border/70">
                 {timelineItems.map((item, idx) => (
                   <article key={item.id || idx} className="px-4 py-3 space-y-1.5 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -417,6 +573,8 @@ function IncidentDetailPage() {
                     </details>
                   </article>
                 ))}
+                  </div>
+                </details>
               </div>
             )}
           </section>
@@ -441,16 +599,15 @@ function IncidentDetailPage() {
             </div>
 
             {settings &&
-              settings.llm_api_key_configured === false &&
-              selectedWorkflow !== "deterministic" && (
+              settings.llm_api_key_configured === false && (
                 <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   No API key is configured for{" "}
                   {settings.llm_provider === "gemini"
                     ? "Google Gemini"
                     : settings.llm_provider === "nvidia"
                     ? "NVIDIA"
-                    : "Groq"} in Settings.
-                  Configure credentials in Settings or choose the Deterministic approach.
+                  : "Groq"} in Settings.
+                  Configure credentials in Settings to run an Agentic investigation.
                 </p>
               )}
 
@@ -511,71 +668,41 @@ function IncidentDetailPage() {
             )}
           </section>
 
-          {/* Linked Draft Pull Requests (when present) */}
-          {linkedPrs.map((pr) => (
-            <div
-              key={pr.pr_number}
-              className="rounded-xl border border-google-border bg-black/40 p-4 flex items-center justify-between gap-3 text-xs"
-            >
-              <div className="flex items-start gap-2.5">
-                <GitPullRequest size={15} className="text-emerald-400 mt-0.5 shrink-0" />
-                <div>
-                  <div className="text-sm font-semibold text-white">
-                    PR #{pr.pr_number} — {pr.title}
-                  </div>
-                  <div className="text-neutral-400 mt-0.5">
-                    {pr.status} · Awaiting GitHub review
-                  </div>
-                </div>
-              </div>
-              {pr.url && (
-                <a
-                  href={pr.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={`Open PR #${pr.pr_number} on GitHub`}
-                  className="text-neutral-400 hover:text-white"
-                >
-                  <ExternalLink size={14} />
-                </a>
-              )}
-            </div>
-          ))}
-
-          {/* Incident Resolution Actions */}
-          {error && (
-            <p role="alert" className="text-sm text-red-300">
-              {error}
-            </p>
-          )}
-          <div className="pt-1 flex flex-col sm:flex-row gap-2.5">
+          <div className="flex flex-wrap justify-end gap-2 border-t border-google-border pt-4">
             {!isResolved ? (
               <>
                 <button
                   type="button"
                   onClick={() => changeStatus("resolved")}
-                  className="flex-1 rounded-xl border border-google-border bg-black py-2.5 px-4 text-sm font-medium text-white hover:bg-google-hover transition-colors"
+                  disabled={Boolean(statusAction)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-400 px-3.5 py-2 text-xs font-semibold text-neutral-950 shadow-sm transition-colors hover:bg-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-google-surface disabled:cursor-wait disabled:opacity-70"
                 >
-                  Mark incident resolved
+                  {statusAction === "resolved" && <Loader2 size={13} className="animate-spin" />}
+                  {statusAction === "resolved" ? "Resolving…" : "Mark incident resolved"}
                 </button>
                 <button
                   type="button"
                   onClick={() => changeStatus("closed")}
-                  className="rounded-xl border border-google-border bg-black py-2.5 px-5 text-sm font-medium text-neutral-300 hover:text-white hover:bg-google-hover transition-colors"
+                  disabled={Boolean(statusAction)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-google-border bg-neutral-900 px-3.5 py-2 text-xs font-medium text-neutral-300 transition-colors hover:border-neutral-600 hover:bg-neutral-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-500 disabled:cursor-wait disabled:opacity-60"
                 >
-                  Close
+                  {statusAction === "closed" && <Loader2 size={13} className="animate-spin" />}
+                  {statusAction === "closed" ? "Closing…" : "Close"}
                 </button>
               </>
             ) : (
               <button
                 type="button"
                 onClick={() => changeStatus("open")}
-                className="flex-1 rounded-xl border border-google-border bg-black py-2.5 px-4 text-sm font-medium text-white hover:bg-google-hover transition-colors"
+                  disabled={Boolean(statusAction)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-google-border bg-neutral-900 px-3.5 py-2 text-xs font-medium text-neutral-200 transition-colors hover:border-neutral-600 hover:bg-neutral-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-500 disabled:cursor-wait disabled:opacity-60"
               >
-                Reopen incident
+                  {statusAction === "open" && <Loader2 size={13} className="animate-spin" />}
+                  {statusAction === "open" ? "Reopening…" : "Reopen incident"}
               </button>
             )}
           </div>
+
         </div>
       </main>
     </AppLayout>

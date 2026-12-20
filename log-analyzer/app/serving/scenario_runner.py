@@ -681,11 +681,10 @@ class ScenarioInvestigationManager:
                     mcp_rows = [
                         integration for integration in integrations
                         if integration.enabled
-                        and integration.integration_type in {"grafana_mcp", "supabase_mcp", "github_mcp"}
+                        and integration.integration_type in {"grafana_mcp", "supabase_mcp"}
                         and str((integration.config_json or {}).get({
                             "grafana_mcp": "mcp_endpoint",
                             "supabase_mcp": "endpoint",
-                            "github_mcp": "server_url",
                         }[integration.integration_type]) or "").strip()
                     ]
                     if mcp_rows:

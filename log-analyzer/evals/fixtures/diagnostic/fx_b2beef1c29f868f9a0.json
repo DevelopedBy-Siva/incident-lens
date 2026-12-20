@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_b2beef1c29f868f9a0",
+  "incident": {
+    "incident_id": "replay-29f868f9a0",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout becomes slow only for unusually large carts",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "cart has 200 items; validation per item invokes remote pricing; calls=200"
+  },
+  "metrics": {
+    "text": "external calls/request scales with cart size; provider p95 15ms",
+    "numeric_samples": [
+      15.0
+    ]
+  },
+  "traces": {
+    "text": "200 sequential pricing spans at ~15ms each; DB fast",
+    "duration_ms": 15.0
+  },
+  "database": {
+    "text": "order/inventory query time normal"
+  },
+  "alert": {
+    "title": "Checkout becomes slow only for unusually large carts",
+    "state": "firing"
+  }
+}

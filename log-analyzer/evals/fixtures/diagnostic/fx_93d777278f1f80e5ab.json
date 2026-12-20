@@ -1,0 +1,39 @@
+{
+  "fixture_id": "fx_93d777278f1f80e5ab",
+  "incident": {
+    "incident_id": "replay-8f1f80e5ab",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Product search p95 exceeds threshold",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "search query duration 1.8s for category filter; no lock timeout"
+  },
+  "metrics": {
+    "text": "search p95 95ms->1.9s; DB reads rise; CPU 32%->63%",
+    "numeric_samples": [
+      95.0,
+      1.9
+    ]
+  },
+  "traces": {
+    "text": "GET products 1.9s; SELECT products 1.8s",
+    "duration_ms": 1800.0
+  },
+  "database": {
+    "text": "read-only plan: sequential scan over 200k synthetic rows, filter category; index inventory shows no usable category index"
+  },
+  "alert": {
+    "title": "Product search p95 exceeds threshold",
+    "state": "firing"
+  }
+}

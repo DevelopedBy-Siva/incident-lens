@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_2e47309eb7e43a2be4",
+  "incident": {
+    "incident_id": "replay-b7e43a2be4",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Requests time out before handler starts",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "worker queue timeout; active_workers=8 capacity=8"
+  },
+  "metrics": {
+    "text": "queue wait p95 2s; worker occupancy 100%; CPU not saturated",
+    "numeric_samples": [
+      100.0
+    ]
+  },
+  "traces": {
+    "text": "request queue span 2s; handler absent for timeout cases",
+    "duration_ms": 2000.0
+  },
+  "database": {
+    "text": "DB pool has spare connections; no DB waits"
+  },
+  "alert": {
+    "title": "Requests time out before handler starts",
+    "state": "firing"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_6a7aa400de8ee89565",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Repeated delivery attempts duplicate insert",
+  "reference_root_cause": "Duplicate callback not handled idempotently",
+  "acceptable_equivalents": "duplicate webhook replay; missing idempotent handling inferred from errors",
+  "unsupported_or_alternative": "Provider outage unsupported by successful first callback",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:b720e4bb5a0a109486"
+}

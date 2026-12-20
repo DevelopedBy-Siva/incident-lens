@@ -108,19 +108,6 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with AppDataCont
           },
         },
         {
-          key: "github_mcp",
-          name: "GitHub MCP",
-          required: false,
-          connected: true,
-          config: {
-            repository_owner: "shopeasy",
-            repository_name: "checkout-service",
-            authorized_refs: ["main"],
-            source_directories: ["log-server/shopeasy"],
-            tools: [{ name: "get_file_contents", platform_locked: false }],
-          },
-        },
-        {
           key: "langsmith",
           name: "LangSmith",
           required: false,
@@ -185,7 +172,6 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with AppDataCont
 
     expect(screen.getByRole("button", { name: /Grafana MCP/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Supabase MCP/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /GitHub MCP/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /LangSmith/i })).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
@@ -205,21 +191,13 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with AppDataCont
     expect(screen.getByText("Blocked by platform policy")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
 
-    // Click GitHub MCP -> opens modal with authorized repo owner, repo name, refs, and directories
-    fireEvent.click(screen.getByRole("button", { name: /GitHub MCP/i }));
-    expect(screen.getByRole("dialog", { name: /Configure GitHub MCP/i })).toBeInTheDocument();
-    expect(screen.getByDisplayValue("shopeasy")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("checkout-service")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("log-server/shopeasy")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Close dialog" }));
-
     // Click LangSmith -> opens modal with project input
     fireEvent.click(screen.getByRole("button", { name: /LangSmith/i }));
     expect(screen.getByRole("dialog", { name: /Configure LangSmith/i })).toBeInTheDocument();
     expect(screen.getByDisplayValue("shopeasy-incident-lens")).toBeInTheDocument();
   });
 
-  test("IncidentDetailPage shows metric, timeline, linked PR, and resolve/reopen actions", async () => {
+  test("IncidentDetailPage shows metric, timeline, and resolve/reopen actions", async () => {
     incidentsAPI.get.mockResolvedValue({
       data: {
         id: "inc-1042",
@@ -239,14 +217,6 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with AppDataCont
             triggered_at: "2026-12-16T02:48:10Z",
           },
         ],
-        linked_prs: [
-          {
-            pr_number: 42,
-            title: "Fix checkout pool leak",
-            status: "Draft",
-            url: "https://github.com/shopeasy/checkout-service/pull/42",
-          },
-        ],
         investigations: [],
       },
     });
@@ -258,7 +228,7 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with AppDataCont
     expect(screen.getByText("Alert condition")).toBeInTheDocument();
     expect(screen.getByText("14.2%")).toBeInTheDocument();
     expect(screen.getByText(/Alert condition breached/i)).toBeInTheDocument();
-    expect(screen.getByText(/PR #42/i)).toBeInTheDocument();
+    expect(screen.queryByText(/PR #42/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Mark incident resolved/i }));
     await waitFor(() =>

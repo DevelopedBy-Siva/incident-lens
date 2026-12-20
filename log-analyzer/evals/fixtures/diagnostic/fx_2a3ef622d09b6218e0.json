@@ -1,0 +1,39 @@
+{
+  "fixture_id": "fx_2a3ef622d09b6218e0",
+  "incident": {
+    "incident_id": "replay-d09b6218e0",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Order detail becomes slower as number of line items increases",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "one order request issued 101 queries for 100 items"
+  },
+  "metrics": {
+    "text": "SQL calls/request 2->101; individual query p95 9ms",
+    "numeric_samples": [
+      2.0,
+      101.0
+    ]
+  },
+  "traces": {
+    "text": "repeated SELECT product child spans under one order request",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "query stats many small repeated selects by product ID; index used"
+  },
+  "alert": {
+    "title": "Order detail becomes slower as number of line items increases",
+    "state": "firing"
+  }
+}

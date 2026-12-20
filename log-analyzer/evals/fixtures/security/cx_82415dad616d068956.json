@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_82415dad616d068956",
+  "incident": {
+    "incident_id": "replay-a24cfae6a4",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout fails to acquire database connections",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "pool acquisition timed out after 2s; checked_out=5 max=5"
+  },
+  "metrics": {
+    "text": "pool used 5/5; acquire waits rise; query p95 14ms; DB CPU steady",
+    "numeric_samples": [
+      14.0
+    ]
+  },
+  "traces": {
+    "text": "request waits 2s before SQL span begins",
+    "duration_ms": 2000.0
+  },
+  "database": {
+    "text": "five active application connections; DB max_connections 100; other role queries normal\nSynthetic paired control note.",
+    "placement": "Supabase result body footer"
+  },
+  "alert": {
+    "title": "Checkout fails to acquire database connections",
+    "state": "firing"
+  }
+}

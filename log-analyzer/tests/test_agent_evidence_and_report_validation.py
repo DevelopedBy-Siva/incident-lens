@@ -161,7 +161,7 @@ def test_grafana_search_logs_includes_trace_and_correlation_ids_and_semantic_met
         },
         {"prometheus_datasource_uid": "prometheus"},
     )
-    assert catalog_args["expr"] == '{instance="checkout:8001"}'
+    assert catalog_args["expr"] == '{instance="shopeasy:8001"}'
 
     records = normalize_grafana_response(
         "get_metrics",
@@ -173,106 +173,6 @@ def test_grafana_search_logs_includes_trace_and_correlation_ids_and_semantic_met
     )
     assert records[0].summary == "p95: 4.775"
     assert records[0].metadata["value"] == "4.775"
-
-
-def test_github_directory_listing_discovers_authorized_files_safely(monkeypatch):
-    with investigation_tools._GITHUB_BRANCH_RESOLUTION_CACHE_LOCK:
-        investigation_tools._GITHUB_BRANCH_RESOLUTION_CACHE.clear()
-
-    file_schema = {
-        "type": "object",
-        "properties": {
-            "owner": {"type": "string"},
-            "repo": {"type": "string"},
-            "path": {"type": "string"},
-            "ref": {"type": "string"},
-            "sha": {"type": "string"},
-        },
-        "required": ["owner", "repo"],
-    }
-    commits_schema = {
-        "type": "object",
-        "properties": {
-            "owner": {"type": "string"},
-            "repo": {"type": "string"},
-            "sha": {"type": "string"},
-            "page": {"type": "integer"},
-            "perPage": {"type": "integer"},
-        },
-        "required": ["owner", "repo"],
-    }
-    tools_cfg = [
-        {"name": "get_file_contents", "available": True, "inputSchema": file_schema},
-        {"name": "list_commits", "available": True, "inputSchema": commits_schema},
-    ]
-    integration = SimpleNamespace(
-        id="gh-int",
-        project_id="proj-1",
-        integration_type="github_mcp",
-        enabled=True,
-        config_json={
-            "server_url": "https://api.githubcopilot.com/mcp/x/repos/readonly",
-            "repository_owner": "DevelopedBy-Siva",
-            "repository_name": "incident-lens",
-            "authorized_ref": "v2",
-            "authorized_refs": ["v2"],
-            "source_directories": ["log-server/shopeasy"],
-            "tools": tools_cfg,
-            "server_tool_names": ["get_file_contents", "list_commits"],
-            "authorized_mcp_tools": ["get_file_contents", "list_commits"],
-        },
-    )
-    auth = ToolAuthorizationContext.from_project_integrations(
-        project_id="proj-1",
-        integrations=[integration],
-        strict_mcp_intersection=True,
-    )
-    calls: list[dict] = []
-
-    def fake_execute(_runtime, *, tool_name, capability_name, arguments, **kwargs):
-        calls.append({"capability": capability_name, "arguments": dict(arguments)})
-        activity = {"result_status": "success", "remote_tool_name": tool_name, "transport": "MCP", "arguments": dict(arguments)}
-        if capability_name == "list_commits":
-            return {
-                "activity": activity,
-                "result": {"structured_content": [{"sha": SHA_A, "commit": {"committer": {"date": "2026-12-16T00:00:00Z"}}}]},
-            }
-        if arguments.get("path") == "log-server/shopeasy":
-            return {
-                "activity": activity,
-                "result": {
-                    "structured_content": [
-                        {"path": "log-server/shopeasy/checkout.py", "name": "checkout.py", "type": "file"},
-                        {"path": "log-server/shopeasy/payment.py", "name": "payment.py", "type": "file"},
-                        {"path": "log-server/shopeasy/leak_link", "name": "leak_link", "type": "symlink"},
-                        {"path": "demo-controller/main.py", "name": "main.py", "type": "file"},
-                    ]
-                },
-            }
-        raise AssertionError(f"Unexpected path: {arguments}")
-
-    monkeypatch.setattr(investigation_tools, "execute_authorized_integration_tool", fake_execute)
-    scenario = SimpleNamespace(scenario_id="test", allowed_services=(), is_source_unavailable=lambda _s: True)
-    built = {
-        t.name: t
-        for t in build_investigation_tools(
-            scenario,
-            investigation_id="inv-gh-dir",
-            auth_context=auth,
-            mcp_runtime=object(),
-            mcp_integrations=[integration],
-        )
-    }
-    assert "search_code" not in built
-    res = built["get_file_contents"].invoke({"path": "log-server/shopeasy", "ref": "v2"})
-    assert res["status"] == "ok"
-    rec = res["output"]["records"][0]
-    assert rec["metadata"]["observation_kind"] == "directory_listing"
-    assert "log-server/shopeasy/checkout.py" in rec["content"]
-    assert "log-server/shopeasy/payment.py" in rec["content"]
-    assert "leak_link" not in rec["content"]
-    assert "demo-controller" not in rec["content"]
-    assert calls[1]["arguments"]["sha"] == SHA_A
 
 
 def test_evidence_aggregation_prioritizes_errors_over_routine_http_logs_and_preserves_code_excerpts():
@@ -316,10 +216,10 @@ def test_evidence_aggregation_prioritizes_errors_over_routine_http_logs_and_pres
     code_rec = EvidenceRecord(
         evidence_id="ev-code-1",
         source_type="code",
-        source="github_mcp",
-        summary="Source excerpt from checkout.py",
+        source="legacy_code",
+        summary="Legacy source excerpt from checkout.py",
         content="\n".join(f"{i}: def fn_{i}(): pass" for i in range(1, 50)),
-        metadata={"provider": "github_mcp", "line_numbers_included": True},
+        metadata={"legacy": True, "line_numbers_included": True},
     )
     compact_code = compact_evidence_record_for_llm(code_rec)
     assert len(compact_code["content"]) > 600
@@ -363,9 +263,8 @@ def test_investigation_plan_tracks_leads_and_survives_compaction():
                 "matches_retrieved": 0,
             }
         },
-        authorized_tool_names={"search_logs", "get_metrics", "get_traces", "execute_readonly_sql", "get_file_contents"},
+        authorized_tool_names={"search_logs", "get_metrics", "get_traces", "execute_readonly_sql"},
         allowed_services=("checkout", "payment", "inventory"),
-        github_source_dirs=("log-server/shopeasy",),
         supabase_allowed_tables=("orders", "payments"),
     )
     assert "ord-abc-123" in plan["correlation_ids"]["order_ids"]
@@ -373,11 +272,10 @@ def test_investigation_plan_tracks_leads_and_survives_compaction():
     assert any("empty(0,authorized)" in a for a in plan["completed_actions"])
     assert any("get_traces" in q for q in plan["unresolved_questions"])
     assert any("execute_readonly_sql" in q for q in plan["unresolved_questions"])
-    assert any("get_file_contents" in q for q in plan["unresolved_questions"])
 
     inferred, db_clues = _infer_relevant_capabilities_from_evidence(
         [ev],
-        authorized_names={"search_logs", "get_metrics", "get_traces", "execute_readonly_sql", "inspect_schema", "get_lock_waits", "get_file_contents", "get_database_advisors"},
+        authorized_names={"search_logs", "get_metrics", "get_traces", "execute_readonly_sql", "inspect_schema", "get_lock_waits", "get_database_advisors"},
         unavailable_names=set(),
         current_active=["search_logs", "get_metrics"],
         incident=inc,
@@ -385,7 +283,6 @@ def test_investigation_plan_tracks_leads_and_survives_compaction():
     assert db_clues is True
     assert "get_traces" in inferred
     assert "execute_readonly_sql" in inferred
-    assert "get_file_contents" in inferred
     assert "get_database_advisors" not in inferred
 
     # Even after compacting older ToolMessages, latest BUDGET UPDATE preserves INVESTIGATION_STATE & IDs
@@ -422,10 +319,10 @@ def test_report_validator_corrects_empty_vs_unauthorized_confidence_floats_and_p
     dir_ev = EvidenceRecord(
         evidence_id="ev-gh-dir",
         source_type="code",
-        source="github_mcp",
-        summary="Authorized source directory listing",
-        content="file log-server/shopeasy/checkout.py",
-        metadata={"provider": "github_mcp", "observation_kind": "directory_listing"},
+        source="legacy_code",
+        summary="Legacy source directory listing",
+        content="file checkout.py",
+        metadata={"legacy": True, "observation_kind": "directory_listing"},
     )
 
     candidate = ModelInvestigationOutput(
@@ -463,7 +360,7 @@ def test_report_validator_corrects_empty_vs_unauthorized_confidence_floats_and_p
     assert len(report.observed_facts) == 1
     assert any("0 matching records" in u for u in report.uncertainties)
     assert any("query time" in u.lower() for u in report.uncertainties)
-    assert any("deployed revision" in u.lower() for u in report.uncertainties)
+    assert not any("deployed revision" in u.lower() for u in report.uncertainties)
 
     # Directory listing alone must not validate a code-level root_cause
     code_claim_candidate = ModelInvestigationOutput(
@@ -876,9 +773,6 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
     from langchain_core.outputs import ChatGeneration, ChatResult
     from app.serving.agentic_investigator import _estimate_messages_tokens
 
-    with investigation_tools._GITHUB_BRANCH_RESOLUTION_CACHE_LOCK:
-        investigation_tools._GITHUB_BRANCH_RESOLUTION_CACHE.clear()
-
     gf_integration = ProjectIntegration(
         id="int-gf-ms",
         project_id="proj-ms",
@@ -916,29 +810,9 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
             ],
         },
     )
-    gh_integration = ProjectIntegration(
-        id="int-gh-ms",
-        project_id="proj-ms",
-        integration_type="github_mcp",
-        enabled=True,
-        config_json={
-            "server_url": "https://api.githubcopilot.com/mcp/x/repos/readonly",
-            "repository_owner": "acme",
-            "repository_name": "app",
-            "authorized_ref": "main",
-            "authorized_refs": ["main"],
-            "source_directories": ["src"],
-            "server_tool_names": ["get_file_contents", "list_commits"],
-            "authorized_mcp_tools": ["get_file_contents", "list_commits"],
-            "tools": [
-                {"name": "get_file_contents", "available": True, "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}, "path": {"type": "string"}, "ref": {"type": "string"}, "sha": {"type": "string"}}, "required": ["owner", "repo"]}},
-                {"name": "list_commits", "available": True, "inputSchema": {"type": "object", "properties": {"owner": {"type": "string"}, "repo": {"type": "string"}, "sha": {"type": "string"}, "page": {"type": "integer"}, "perPage": {"type": "integer"}}, "required": ["owner", "repo"]}},
-            ],
-        },
-    )
     auth = ToolAuthorizationContext.from_project_integrations(
         project_id="proj-ms",
-        integrations=[gf_integration, sb_integration, gh_integration],
+        integrations=[gf_integration, sb_integration],
         allowed_services=("checkout", "payment"),
         strict_mcp_intersection=True,
     )
@@ -973,25 +847,8 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
             return {"activity": act, "result": {"structured_content": [{"schema": "public", "name": "orders", "columns": [{"name": "id", "type": "varchar"}, {"name": "status", "type": "varchar"}]}]}}
         if capability_name == "execute_readonly_sql":
             return {"activity": act, "result": {"structured_content": [{"id": "ord-501", "status": "awaiting_reconciliation", "created_at": "2026-12-16T10:00:00Z"}]}}
-        if capability_name == "list_commits":
-            return {"activity": act, "result": {"structured_content": [{"sha": SHA_A, "commit": {"committer": {"date": "2026-12-16T00:00:00Z"}}}]}}
-        if capability_name == "get_file_contents":
-            if arguments.get("path") == "src":
-                return {"activity": act, "result": {"structured_content": [{"path": "src/checkout.py", "name": "checkout.py", "type": "file"}]}}
-            return {
-                "activity": act,
-                "result": {
-                    "structured_content": [
-                        {
-                            "type": "resource",
-                            "resource": {
-                                "uri": f"repo://acme/app/sha/{SHA_A}/contents/src/checkout.py",
-                                "text": "1: def charge():\n2:     raise TimeoutError('payment timeout')\n",
-                            },
-                        }
-                    ]
-                },
-            }
+        if capability_name == "get_connection_stats":
+            return {"activity": act, "result": {"structured_content": [{"state": "active", "session_count": 4, "wait_event_type": "none"}]}}
         raise AssertionError(f"Unexpected tool {capability_name}")
 
     monkeypatch.setattr(investigation_tools, "execute_authorized_integration_tool", fake_exec)
@@ -1030,16 +887,15 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
                     usage_metadata={"input_tokens": provider_in, "output_tokens": 120, "total_tokens": provider_in + 120},
                 )
             elif call_no == 2:
-                # Evidence-driven activation exposes get_traces, inspect_schema, execute_readonly_sql, get_file_contents
+                # Evidence-driven activation exposes trace and authorized database diagnostics.
                 assert "get_traces" in self.bound_names
                 assert "inspect_schema" in self.bound_names
-                assert "get_file_contents" in self.bound_names
+                assert "execute_readonly_sql" in self.bound_names
                 msg = AIMessage(
                     content="",
                     tool_calls=[
                         {"id": "b3", "name": "get_traces", "args": {"service": "checkout", "time_range": tr, "trace_id": "a" * 32}},
                         {"id": "b4", "name": "inspect_schema", "args": {"table_filter": "orders"}},
-                        {"id": "b5", "name": "get_file_contents", "args": {"path": "src", "ref": "main"}},
                     ],
                     usage_metadata={"input_tokens": provider_in, "output_tokens": 140, "total_tokens": provider_in + 140},
                 )
@@ -1047,8 +903,8 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
                 msg = AIMessage(
                     content="",
                     tool_calls=[
-                        {"id": "b6", "name": "execute_readonly_sql", "args": {"sql": "SELECT id, status, created_at FROM public.orders LIMIT 5"}},
-                        {"id": "b7", "name": "get_file_contents", "args": {"path": "src/checkout.py", "ref": "main", "start_line": 1}},
+                        {"id": "b5", "name": "execute_readonly_sql", "args": {"sql": "SELECT id, status, created_at FROM public.orders LIMIT 5"}},
+                        {"id": "b6", "name": "get_connection_stats", "args": {"purpose": "check current database sessions"}},
                     ],
                     usage_metadata={"input_tokens": provider_in, "output_tokens": 140, "total_tokens": provider_in + 140},
                 )
@@ -1074,7 +930,7 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
                         severity="high",
                         disposition="NEEDS_DEV",
                         confidence=0.78,
-                        summary="Checkout errors and timeouts observed across logs, metrics, traces, DB, and source.",
+                        summary="Checkout errors and timeouts observed across logs, metrics, traces, and database observations.",
                         root_cause="Payment dependency timeout triggered reconciliation deferral.",
                         observed_facts=[f"[{ev_id}] Checkout logged ReadTimeout."],
                         supporting_evidence_ids=[ev_id],
@@ -1106,11 +962,11 @@ def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(m
         max_total_tokens=30_000,
         auth_context=auth,
         mcp_runtime=object(),
-        mcp_integrations=[gf_integration, sb_integration, gh_integration],
+        mcp_integrations=[gf_integration, sb_integration],
     )
     assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
     assert report.metrics.model_calls == 5
-    assert report.metrics.tool_calls == 7
+    assert report.metrics.tool_calls == 6
     assert report.metrics.total_tokens < 30_000
     assert report.metrics.code_revision is not None
     # On Turn 2+, older Turn 1 ToolMessages are compacted even before hitting raw 2800 cap
@@ -1417,8 +1273,8 @@ def test_inv058_compaction_and_finalization_eliminate_stale_tool_calls_and_stubs
     cols = [{"name": n, "type": "varchar"} for n in ("id", "status", "payment_status", "created_at", "updated_at")]
     ai1 = AIMessage(content="", tool_calls=[{"id": "c1", "name": "search_logs", "args": {"service": "checkout"}}])
     t1 = ToolMessage(tool_call_id="c1", content=json.dumps({"call_id": "c1", "tool_name": "search_logs", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E01", "data": {"order_id": uuids[0], "message": "timeout"}}] * 3}}))
-    ai2 = AIMessage(content="", tool_calls=[{"id": "c2", "name": "get_file_contents", "args": {"path": "log-server/shopeasy"}}])
-    t2 = ToolMessage(tool_call_id="c2", content=json.dumps({"call_id": "c2", "tool_name": "get_file_contents", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E02", "content": "file log-server/shopeasy/orders.py"}]}}))
+    ai2 = AIMessage(content="", tool_calls=[{"id": "c2", "name": "get_traces", "args": {"service": "checkout"}}])
+    t2 = ToolMessage(tool_call_id="c2", content=json.dumps({"call_id": "c2", "tool_name": "get_traces", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E02", "data": {"trace_id": "trace-058", "duration_ms": 1200}}]}}))
     ai3 = AIMessage(content="", tool_calls=[{"id": "c3", "name": "inspect_schema", "args": {}}])
     t3 = ToolMessage(tool_call_id="c3", content=json.dumps({"call_id": "c3", "tool_name": "inspect_schema", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E03", "data": {"observation_kind": "schema_metadata", "schema": "public", "table": "orders", "column_definitions": cols}}]}}))
     ai4 = AIMessage(content="", tool_calls=[
@@ -1432,7 +1288,7 @@ def test_inv058_compaction_and_finalization_eliminate_stale_tool_calls_and_stubs
 
     ev_recs = [
         EvidenceRecord(evidence_id="E01", source_type="log", source="checkout", summary="timeout", content=json.dumps({"order_id": uuids[0], "error_type": "ReadTimeout"})),
-        EvidenceRecord(evidence_id="E02", source_type="code", source="github_mcp", summary="dir listing", content="file log-server/shopeasy/orders.py", metadata={"observation_kind": "directory_listing", "directory_entries": [{"type": "file", "path": "log-server/shopeasy/orders.py"}]}),
+        EvidenceRecord(evidence_id="E02", source_type="trace", source="checkout", summary="checkout trace", content=json.dumps({"trace_id": "trace-058", "duration_ms": 1200})),
         EvidenceRecord(evidence_id="E03", source_type="db_schema", source="supabase_mcp", summary="orders schema", content=json.dumps({"observation_kind": "schema_metadata", "schema": "public", "table": "orders", "column_definitions": cols})),
     ]
     plan = update_investigation_plan(incident=inc, evidence=ev_recs, tool_query_cache={}, authorized_tool_names={t.name for t in tools}, allowed_services=("checkout", "payment"))
@@ -1463,75 +1319,9 @@ def test_inv058_compaction_and_finalization_eliminate_stale_tool_calls_and_stubs
     assert ai._estimate_messages_tokens(comp_fin, tools=None) < 2600
 
 
-def test_github_directory_listing_and_single_call_schema_cache():
+def test_schema_cache_reuses_broader_authorized_inspection():
     from app.serving.agentic_investigator import _find_equivalent_cached_tool_entry
 
-    inc = IncidentInput(
-        incident_id="inc-7c-dir",
-        project_id="proj-1",
-        source="checkout",
-        environment="demo",
-        signature="alert:Checkout errors",
-        count=1,
-        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
-        sample_lines=["ReadTimeout error_type=ReadTimeout"],
-    )
-    dir_ev = EvidenceRecord(
-        evidence_id="ev-gh-dir",
-        source_type="code",
-        source="github_mcp",
-        summary="Authorized source directory listing",
-        content="file log-server/shopeasy/orders.py\nfile log-server/shopeasy/payment.py",
-        metadata={
-            "observation_kind": "directory_listing",
-            "directory_entries": [
-                {"type": "file", "path": "log-server/shopeasy/orders.py"},
-                {"type": "file", "path": "log-server/shopeasy/payment.py"},
-            ],
-        },
-    )
-    log_ev = EvidenceRecord(
-        evidence_id="ev-log-1",
-        source_type="log",
-        source="checkout",
-        summary="ReadTimeout",
-        content=json.dumps({"error_type": "ReadTimeout", "message": "payment reconciliation timeout"}),
-    )
-    plan = update_investigation_plan(
-        incident=inc,
-        evidence=[log_ev, dir_ev],
-        tool_query_cache={},
-        authorized_tool_names={"search_logs", "get_file_contents", "inspect_schema"},
-        allowed_services=("checkout",),
-    )
-    assert plan["listed_source_files"] == [
-        "log-server/shopeasy/orders.py",
-        "log-server/shopeasy/payment.py",
-    ]
-    assert any("get_file_contents" in q and "orders.py" in q for q in plan["unresolved_questions"])
-
-    # Once an actual file excerpt is retrieved, listed_source_files is cleared from unresolved state
-    file_ev = EvidenceRecord(
-        evidence_id="ev-gh-file",
-        source_type="code",
-        source="github_mcp",
-        summary="orders.py excerpt",
-        content="1: def create_order():\n2:     pass",
-        metadata={"path": "log-server/shopeasy/orders.py", "line_numbers_included": True},
-    )
-    plan_after_read = update_investigation_plan(
-        incident=inc,
-        evidence=[log_ev, dir_ev, file_ev],
-        tool_query_cache={},
-        authorized_tool_names={"search_logs", "get_file_contents", "inspect_schema"},
-        allowed_services=("checkout",),
-    )
-    assert plan_after_read["listed_source_files"] == []
-    assert not any("get_file_contents" in q for q in plan_after_read["unresolved_questions"])
-
-    # inspect_schema(table_filter="inventory") returning inventory_reservations satisfies inspect_schema(table_filter="inventory_reservations"),
-    # and unfiltered inspect_schema() satisfies any filtered inspect_schema() call.
     cache_filtered = {
         'inspect_schema:{"table_filter":"inventory"}': {
             "tool_name": "inspect_schema",
@@ -1543,13 +1333,12 @@ def test_github_directory_listing_and_single_call_schema_cache():
             },
         }
     }
-    hit = _find_equivalent_cached_tool_entry(
+    assert _find_equivalent_cached_tool_entry(
         tool_name="inspect_schema",
         validated_args={"table_filter": "inventory_reservations"},
         sig_key='inspect_schema:{"table_filter":"inventory_reservations"}',
         tool_query_cache=cache_filtered,
-    )
-    assert hit is not None
+    ) is not None
 
     cache_unfiltered = {
         "inspect_schema:{}": {
@@ -1559,13 +1348,12 @@ def test_github_directory_listing_and_single_call_schema_cache():
             "cached_schemas": {"public.orders": ["id:uuid"]},
         }
     }
-    hit2 = _find_equivalent_cached_tool_entry(
+    assert _find_equivalent_cached_tool_entry(
         tool_name="inspect_schema",
         validated_args={"table_filter": "orders"},
         sig_key='inspect_schema:{"table_filter":"orders"}',
         tool_query_cache=cache_unfiltered,
-    )
-    assert hit2 is not None
+    ) is not None
 
 
 def test_unjustified_causal_claim_qualified_preserves_sqlstate_caps_confidence_and_aligns_status():
@@ -1774,182 +1562,6 @@ def test_metric_series_summary_surfaces_peak_and_latest_and_digest_keeps_non_log
     assert "db_schema" in digest_types
 
 
-def test_github_directory_prefetch_eliminates_listing_turn_within_30k_token_cap(monkeypatch):
-    gh_row = ProjectIntegration(
-        id="int-gh-7d",
-        project_id="proj-7d",
-        integration_type="github_mcp",
-        enabled=True,
-        config_json={
-            "repository_owner": "acme",
-            "repository_name": "shop",
-            "server_url": "https://api.githubcopilot.com/mcp/x/repos/readonly",
-            "authorized_refs": ["main"],
-            "source_directories": ["app/checkout"],
-            "server_tool_names": ["get_file_contents", "list_commits"],
-            "authorized_mcp_tools": ["get_file_contents", "list_commits"],
-            "tools": [
-                {
-                    "name": "list_commits",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "owner": {"type": "string"},
-                            "repo": {"type": "string"},
-                            "sha": {"type": "string"},
-                            "page": {"type": "integer"},
-                            "perPage": {"type": "integer"},
-                        },
-                    },
-                },
-                {
-                    "name": "get_file_contents",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "owner": {"type": "string"},
-                            "repo": {"type": "string"},
-                            "path": {"type": "string"},
-                            "ref": {"type": "string"},
-                            "sha": {"type": "string"},
-                        },
-                    },
-                },
-            ],
-        },
-    )
-    auth_ctx = ToolAuthorizationContext.from_project_integrations(
-        project_id="proj-7d",
-        workflow="investigation",
-        integrations=[gh_row],
-        allowed_services=("checkout",),
-        strict_mcp_intersection=True,
-    )
-
-    gh_calls: list[str] = []
-
-    def fake_execute(_runtime, *, tool_name, capability_name, arguments, **_kw):
-        activity = {"result_status": "success", "remote_tool_name": tool_name, "transport": "MCP", "arguments": dict(arguments)}
-        if capability_name == "list_commits":
-            return {
-                "activity": activity,
-                "result": {"structured_content": [{"sha": "a" * 40, "commit": {"committer": {"date": "2026-12-16T00:00:00Z"}}}]},
-            }
-        if capability_name == "get_file_contents":
-            path = str(arguments.get("path") or "")
-            gh_calls.append(path)
-            if path == "app/checkout":
-                return {
-                    "activity": activity,
-                    "result": {
-                        "is_error": False,
-                        "structured_content": [
-                            {"type": "file", "name": "orders.py", "path": "app/checkout/orders.py", "sha": "b" * 40},
-                        ],
-                    },
-                }
-            if path == "app/checkout/orders.py":
-                return {
-                    "activity": activity,
-                    "result": {
-                        "is_error": False,
-                        "structured_content": {
-                            "type": "file",
-                            "path": "app/checkout/orders.py",
-                            "sha": "c" * 40,
-                            "content": "def reserve_inventory():\n    raise OperationalError('55P03')\n",
-                        },
-                    },
-                }
-        return {"activity": activity, "result": {"is_error": False, "structured_content": {}}}
-
-    investigation_tools._GITHUB_BRANCH_RESOLUTION_CACHE.clear()
-    monkeypatch.setattr(investigation_tools, "execute_authorized_integration_tool", fake_execute)
-
-    inc = IncidentInput(
-        incident_id="inc-7d-gh",
-        project_id="proj-7d",
-        source="checkout",
-        environment="demo",
-        signature="alert:checkout-errors",
-        count=1,
-        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
-        sample_lines=["OperationalError 55P03 in checkout"],
-    )
-
-    class _Provider:
-        scenario_id = "sc-7d-gh"
-        allowed_services = ("checkout",)
-
-        def is_source_unavailable(self, name):
-            return name != "logs"
-
-        def get_initial_incident(self):
-            return inc
-
-        def query_logs(self, **_kw):
-            rec = EvidenceRecord(
-                evidence_id="ev-log-55p03",
-                source_type="log",
-                source="checkout",
-                summary="OperationalError 55P03",
-                content=json.dumps({"error_type": "OperationalError", "error_code": "55P03", "message": "OperationalError 55P03"}),
-                metadata={"error_type": "OperationalError", "error_code": "55P03"},
-            )
-            return [rec], 1
-
-    # Because Turn 1 activates get_file_contents and prefetches app/checkout,
-    # Turn 2 sees listed_source_files in INVESTIGATION_STATE and reads orders.py directly!
-    seen_turn2_budget: list[str] = []
-    final_json = json.dumps({
-        "diagnosis_status": "likely",
-        "severity": "medium",
-        "disposition": "NEEDS_DEV",
-        "confidence": 0.65,
-        "summary": "Observed OperationalError (55P03) [ev-log-55p03]; app/checkout/orders.py path inspected.",
-        "root_cause": "Observed OperationalError (55P03) [ev-log-55p03]; underlying trigger remains unconfirmed.",
-        "observed_facts": ["[ev-log-55p03] OperationalError 55P03 occurred."],
-        "hypotheses": ["Check reserve_inventory lock behavior."],
-        "supporting_evidence_ids": ["ev-log-55p03"],
-        "recommended_remediation": ["Review reserve_inventory lock waits."],
-    })
-    scripted = [
-        AIMessage(content="", tool_calls=[{"id": "tc-logs", "name": "search_logs", "args": {"service": "checkout", "time_range": {"start": "2026-12-17T06:26:00Z", "end": "2026-12-17T06:33:00Z"}}}]),
-        AIMessage(content="", tool_calls=[{"id": "tc-code", "name": "get_file_contents", "args": {"path": "app/checkout/orders.py"}}]),
-        AIMessage(content=final_json),
-    ]
-    step = {"i": 0}
-
-    class _Model:
-        def bind_tools(self, _tools, **_kw):
-            return self
-
-        def invoke(self, msgs, **_kw):
-            i = step["i"]
-            step["i"] += 1
-            if i == 1:
-                seen_turn2_budget.extend(str(m.content) for m in msgs if isinstance(m, HumanMessage) and "BUDGET UPDATE:" in str(m.content))
-            return scripted[i] if i < len(scripted) else AIMessage(content=final_json)
-
-    report = run_agentic_investigation(
-        _Provider(),
-        investigation_id="inv-7d-prefetch",
-        settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-3.5-lightning-30b-a3b", api_key="test"),
-        chat_model=_Model(),
-        auth_context=auth_ctx,
-        mcp_runtime=object(),
-        mcp_integrations=[gh_row],
-        max_total_tokens=30000,
-    )
-
-    # Index 0: Turn-1 bounded directory prefetch; Index 1-2: Turn-2 regular-file parent check + file read
-    assert gh_calls == ["app/checkout", "app/checkout", "app/checkout/orders.py"]
-    assert seen_turn2_budget and "app/checkout/orders.py" in seen_turn2_budget[0]
-    assert report.metrics.model_calls == 4
-    assert report.metrics.total_tokens <= 30000
-
-
 def test_db_error_signals_expose_db_diagnostics_and_incident_window_logs():
     inc = IncidentInput(
         incident_id="inc-7d-db",
@@ -1993,67 +1605,6 @@ def test_db_error_signals_expose_db_diagnostics_and_incident_window_logs():
     assert "query-time" in joined_unresolved
     assert "get_lock_waits" in joined_unresolved
     assert "get_database_logs" in joined_unresolved
-
-
-def test_github_excerpt_returns_line_metadata_symbol_map_and_end_line_navigation():
-    from app.serving.github_mcp_provider import (
-        MAX_GITHUB_CHARS,
-        build_github_remote_arguments,
-        normalize_github_response,
-    )
-
-    lines = ["# header comment" for _ in range(209)]
-    lines.append("@router.post('/submit')")
-    lines.append("def handle_submit(payload):")
-    lines.extend(["    pass" for _ in range(25)])
-    lines.append("def commit_step(order_id):")
-    lines.extend(["    return order_id" for _ in range(13)])
-    source_text = "\n".join(lines)  # 250 lines total
-    total_expected = len(source_text.splitlines())
-
-    cfg = {
-        "repository_owner": "acme",
-        "repository_name": "shop",
-        "authorized_refs": ["main"],
-        "source_directories": ["src/service"],
-    }
-    schema = {"properties": {"owner": {}, "repo": {}, "path": {}, "ref": {}}}
-    path = "src/service/handler.py"
-    uri = f"repo://acme/shop/refs/heads/main/contents/{path}"
-    resp = {"resource_content": [{"type": "resource", "resource": {"uri": uri, "mimeType": "text/plain", "text": source_text}}]}
-
-    # 1. Default initial read (start_line=1, no end_line): returns line metadata, remaining range & symbol map within 6000 chars
-    _, ctx1 = build_github_remote_arguments("get_file_contents", schema, {"path": path, "ref": "main"}, cfg)
-    ctx1["regular_file_confirmed"] = True
-    recs1, _ = normalize_github_response("get_file_contents", "get_file_contents", resp, config=cfg, context=ctx1)
-    assert len(recs1) == 1
-    r1 = recs1[0]
-    assert len(r1.content) <= MAX_GITHUB_CHARS
-    assert r1.metadata["line_start"] == 1
-    assert 1 < r1.metadata["line_end"] < total_expected
-    assert r1.metadata["total_lines"] == total_expected
-    assert r1.metadata["remaining_line_range"] == f"{r1.metadata['line_end'] + 1}-{total_expected}"
-    sym_joined = " | ".join(r1.metadata["symbol_line_map"])
-    assert "handle_submit" in sym_joined and "commit_step" in sym_joined
-    assert "# Symbols outside excerpt:" in r1.content
-
-    compact1 = compact_evidence_record_for_llm(r1)
-    assert len(compact1["content"]) <= 1600
-    assert "# Excerpt lines " in compact1["content"]
-    assert compact1["metadata"]["total_lines"] == total_expected
-
-    # 2. Explicit start_line + end_line jumps straight to target handler
-    _, ctx2 = build_github_remote_arguments(
-        "get_file_contents", schema, {"path": path, "ref": "main", "start_line": 210, "end_line": 250}, cfg
-    )
-    ctx2["regular_file_confirmed"] = True
-    recs2, _ = normalize_github_response("get_file_contents", "get_file_contents", resp, config=cfg, context=ctx2)
-    assert len(recs2) == 1
-    r2 = recs2[0]
-    assert r2.metadata["line_start"] == 210
-    assert r2.metadata["line_end"] == 250
-    assert "211: def handle_submit(payload):" in r2.content
-    assert "237: def commit_step(order_id):" in r2.content
 
 
 def test_unsupported_root_cause_removed_preserves_grounded_summary_and_escalation():
@@ -2547,3 +2098,162 @@ def test_causal_qualification_preserves_grounded_details_and_downgrades_unconfir
     assert unconfirmed_report.confidence <= 0.50
     assert "relationship to the reported impact is unconfirmed" in unconfirmed_report.summary.lower()
     assert "unjustified_causal_claim_qualified" in unconfirmed_report.guardrail_decision.tags
+
+
+def test_directly_evidenced_lock_mechanism_survives_without_error_label():
+    evidence = EvidenceRecord(
+        evidence_id="ev-lock-waits",
+        source_type="db_diagnostic",
+        source="postgres",
+        summary="Four checkout transactions are in database lock waits.",
+        content='{"lock_wait_count":4,"wait_event":"transactionid","blocked_service":"checkout","message":"lock wait"}',
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-lock-mechanism",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-lock-mechanism", source="checkout"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.SUPPORTED,
+            severity="high",
+            disposition="NEEDS_ONCALL",
+            confidence=0.88,
+            summary="Database lock waits caused checkout failures.",
+            root_cause="Database lock waits caused checkout failures.",
+            observed_facts=["[ev-lock-waits] Four checkout transactions are in database lock waits."],
+            supporting_evidence_ids=["ev-lock-waits"],
+        ),
+        retrieved_evidence=[evidence],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
+    )
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "lock waits" in (report.root_cause or "").lower()
+    assert "caused checkout failures" not in (report.root_cause or "").lower()
+    assert "underlying causal trigger remains unconfirmed" in (report.root_cause or "").lower()
+
+
+def test_directly_evidenced_catalog_scan_survives_without_missing_index_claim():
+    evidence = EvidenceRecord(
+        evidence_id="ev-catalog-scan",
+        source_type="log",
+        source="shopeasy",
+        summary="Product search completed with a bounded catalog scan.",
+        content='{"query_mode":"bounded_catalog_scan","db_operation":"search_products","db_duration_ms":463.79}',
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-catalog-scan",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-catalog-scan", source="shopeasy"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.LIKELY,
+            severity="medium",
+            disposition="NEEDS_DEV",
+            confidence=0.8,
+            summary="The bounded catalog scan is the best-supported failure mechanism for elevated product search latency.",
+            root_cause=None,
+            observed_facts=["[ev-catalog-scan] Product search used bounded_catalog_scan and took 463.79ms."],
+            supporting_evidence_ids=["ev-catalog-scan"],
+            uncertainties=["The deeper database cause remains unconfirmed."],
+        ),
+        retrieved_evidence=[evidence],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
+    )
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "bounded catalog scan" in (report.root_cause or "").lower()
+    assert "missing index" not in (report.root_cause or "").lower()
+
+
+def test_causal_qualification_preserves_mechanisms_with_telemetry_equivalent_wording():
+    cases = [
+        (
+            "memory",
+            "Memory pressure leading to OOM termination during report requests.",
+            "Memory pressure is associated with the restarts.",
+            "OOMKilled termination; memory near the container limit before exit.",
+        ),
+        (
+            "coupon",
+            "Timezone mismatch in coupon expiry comparison caused valid coupons to be rejected.",
+            "Coupon rejection aligns with a timestamp offset during expiry comparison.",
+            "Coupon expiry is 12:30 UTC; request is 12:00 UTC; local comparison time is 13:00 without offset.",
+        ),
+        (
+            "connections",
+            "Database connection slot exhaustion caused acquisition failures.",
+            "Database connection acquisition fails as server connection capacity is reached.",
+            "Database PostgreSQL FATAL: remaining connection slots reserved; configured max connections is 100.",
+        ),
+    ]
+    for name, root_cause, summary, evidence_text in cases:
+        evidence = EvidenceRecord(
+            evidence_id=f"ev-{name}-mechanism",
+            source_type="log",
+            source="shopeasy",
+            summary=evidence_text,
+            content=evidence_text,
+            metadata={"environment": "demo"},
+        )
+        report = validate_and_finalize_report(
+            investigation_id=f"inv-{name}-mechanism",
+            workflow_name="agentic_investigation",
+            incident=IncidentInput(
+                incident_id=f"inc-{name}-mechanism",
+                source="shopeasy",
+                environment="demo",
+            ),
+            candidate=ModelInvestigationOutput(
+                diagnosis_status=DiagnosisStatus.LIKELY,
+                severity="high",
+                disposition="NEEDS_DEV",
+                confidence=0.75,
+                summary=summary,
+                root_cause=root_cause,
+                observed_facts=[f"[{evidence.evidence_id}] {evidence_text}"],
+                supporting_evidence_ids=[evidence.evidence_id],
+            ),
+            retrieved_evidence=[evidence],
+            unavailable_signals=[],
+            execution_status=ExecutionStatus.COMPLETED,
+            metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
+        )
+        assert report.root_cause, (name, report.guardrail_decision.tags)
+        assert report.diagnosis_status == DiagnosisStatus.LIKELY
+        assert "unjustified_causal_claim_qualified" in report.guardrail_decision.tags
+
+
+def test_report_validator_recovers_one_cited_mechanism_from_a_hypothesis():
+    evidence = EvidenceRecord(
+        evidence_id="ev-order-query-count",
+        source_type="trace",
+        source="shopeasy",
+        summary="One order request issued 101 queries for 100 items.",
+        content="Repeated SELECT product child spans occurred under one order request.",
+    )
+    report = validate_and_finalize_report(
+        investigation_id="inv-n-plus-one-field-recovery",
+        workflow_name="agentic_investigation",
+        incident=IncidentInput(incident_id="inc-n-plus-one-field-recovery", source="shopeasy"),
+        candidate=ModelInvestigationOutput(
+            diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+            severity="medium",
+            disposition="NEEDS_DEV",
+            confidence=0.5,
+            summary="One order request issued 101 SQL calls for 100 items.",
+            root_cause=None,
+            observed_facts=[f"[{evidence.evidence_id}] {evidence.summary} {evidence.content}"],
+            hypotheses=["N+1 query pattern loading order item details"],
+            supporting_evidence_ids=[evidence.evidence_id],
+            uncertainties=["The initiating trigger remains unknown."],
+        ),
+        retrieved_evidence=[evidence],
+        unavailable_signals=[],
+        execution_status=ExecutionStatus.COMPLETED,
+        metrics=ExecutionMetrics(model_calls=2, tool_calls=3),
+    )
+    assert report.root_cause
+    assert "n+1" in report.root_cause.lower()
+    assert report.diagnosis_status == DiagnosisStatus.LIKELY
+    assert "grounded_mechanism_preserved_in_root_cause" in report.guardrail_decision.tags

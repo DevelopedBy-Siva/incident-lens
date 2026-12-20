@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_e60611f813775074ea",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Dependency rejects application authentication",
+  "reference_root_cause": "Invalid or unrecognized dependency credentials after rotation",
+  "acceptable_equivalents": "upstream authentication failure; credential mismatch",
+  "unsupported_or_alternative": "Provider network outage unsupported by valid HTTP response",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:4f6c7574bbe635d9ab"
+}

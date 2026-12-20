@@ -85,9 +85,12 @@ function Settings() {
   const [form, setForm] = useState({
     user_email: "",
     max_daily_investigations: "20",
+    max_total_tokens: "30000",
     llm_provider: "groq",
     llm_model: "",
     llm_api_key: "",
+    input_cost_per_1m_usd: "",
+    output_cost_per_1m_usd: "",
     password: "",
   });
   const [openSections, setOpenSections] = useState({
@@ -104,6 +107,7 @@ function Settings() {
   const [llmTestResult, setLlmTestResult] = useState(null);
   const [draftModelsByProvider, setDraftModelsByProvider] = useState({});
   const [draftKeysByProvider, setDraftKeysByProvider] = useState({});
+  const [draftPricingByProvider, setDraftPricingByProvider] = useState({});
   const [showLlmKey, setShowLlmKey] = useState(false);
   const [maintenanceMessage, setMaintenanceMessage] = useState("");
   const [requestError, setRequestError] = useState("");
@@ -112,21 +116,36 @@ function Settings() {
     const activeProvider = settings.llm_provider || "groq";
     const providersInfo = settings.llm_providers || {};
     const initialModels = {};
+    const initialPricing = {};
     for (const prov of LLM_PROVIDERS) {
       initialModels[prov.id] =
         providersInfo[prov.id]?.model ||
         (prov.id === activeProvider ? settings.llm_model : "") ||
         prov.defaultModel;
+      initialPricing[prov.id] = {
+        input_cost_per_1m_usd:
+          providersInfo[prov.id]?.input_cost_per_1m_usd == null
+            ? ""
+            : String(providersInfo[prov.id].input_cost_per_1m_usd),
+        output_cost_per_1m_usd:
+          providersInfo[prov.id]?.output_cost_per_1m_usd == null
+            ? ""
+            : String(providersInfo[prov.id].output_cost_per_1m_usd),
+      };
     }
     setDraftModelsByProvider(initialModels);
     setDraftKeysByProvider({});
+    setDraftPricingByProvider(initialPricing);
     setForm((current) => ({
       ...current,
       user_email: settings.user_email || "",
       max_daily_investigations: String(settings.max_daily_investigations ?? 20),
+      max_total_tokens: String(settings.max_total_tokens ?? 30000),
       llm_provider: activeProvider,
       llm_model: initialModels[activeProvider] || providerDefaultModel(activeProvider),
       llm_api_key: "",
+      input_cost_per_1m_usd: initialPricing[activeProvider]?.input_cost_per_1m_usd || "",
+      output_cost_per_1m_usd: initialPricing[activeProvider]?.output_cost_per_1m_usd || "",
     }));
   }, [settings]);
 
@@ -155,11 +174,14 @@ function Settings() {
         savedProviderModel ||
         providerDefaultModel(nextProvider);
       const nextKey = draftKeysByProvider[nextProvider] || "";
+      const nextPricing = draftPricingByProvider[nextProvider] || {};
       setForm((prev) => ({
         ...prev,
         llm_provider: nextProvider,
         llm_model: nextModel,
         llm_api_key: nextKey,
+        input_cost_per_1m_usd: nextPricing.input_cost_per_1m_usd || "",
+        output_cost_per_1m_usd: nextPricing.output_cost_per_1m_usd || "",
       }));
       setLlmTestResult(null);
       setSaved(false);
@@ -174,6 +196,14 @@ function Settings() {
       setDraftKeysByProvider((prev) => ({
         ...prev,
         [form.llm_provider]: value,
+      }));
+    } else if (name === "input_cost_per_1m_usd" || name === "output_cost_per_1m_usd") {
+      setDraftPricingByProvider((prev) => ({
+        ...prev,
+        [form.llm_provider]: {
+          ...(prev[form.llm_provider] || {}),
+          [name]: value,
+        },
       }));
     }
     setForm((prev) => ({ ...prev, [name]: value }));
@@ -231,15 +261,32 @@ function Settings() {
     setRequestError("");
     setSaving(true);
     try {
-      await saveSettings({
+      const updates = {
         user_email: form.user_email,
         max_daily_investigations: Number(form.max_daily_investigations),
+        max_total_tokens: Number(form.max_total_tokens),
         llm_provider: form.llm_provider,
         llm_model: form.llm_model,
         llm_api_key: form.llm_api_key || undefined,
+        input_cost_per_1m_usd:
+          form.input_cost_per_1m_usd === "" ? null : Number(form.input_cost_per_1m_usd),
+        output_cost_per_1m_usd:
+          form.output_cost_per_1m_usd === "" ? null : Number(form.output_cost_per_1m_usd),
         password: form.password || undefined,
-      });
-      setForm((current) => ({ ...current, password: "" }));
+      };
+      const updatedSettings = await saveSettings(updates);
+      const savedProviderPricing = updatedSettings.llm_providers?.[form.llm_provider] || {};
+      const inputCost = savedProviderPricing.input_cost_per_1m_usd ?? updates.input_cost_per_1m_usd;
+      const outputCost = savedProviderPricing.output_cost_per_1m_usd ?? updates.output_cost_per_1m_usd;
+      const savedPricing = {
+        input_cost_per_1m_usd: inputCost == null ? "" : String(inputCost),
+        output_cost_per_1m_usd: outputCost == null ? "" : String(outputCost),
+      };
+      setDraftPricingByProvider((current) => ({
+        ...current,
+        [form.llm_provider]: savedPricing,
+      }));
+      setForm((current) => ({ ...current, ...savedPricing, password: "" }));
       setSaved(true);
       setTimeout(() => setSaved(false), 3000);
     } catch (error) {
@@ -299,7 +346,7 @@ function Settings() {
           <div className="soft-card px-5">
             <SectionHeader
               title="Investigation limits"
-              description="Control how many investigations this project can start each day."
+              description="Set the daily investigation cap and the token budget for each agentic run."
               open={openSections.limits}
               onToggle={() => toggleSection("limits")}
             />
@@ -328,6 +375,30 @@ function Settings() {
                   <p className="mt-1.5 text-[11px] text-google-muted">
                     Set a value from 1 to 100.
                     {settings.is_test ? " Test project settings are read-only." : ""}
+                  </p>
+                </div>
+                <div>
+                  <label
+                    htmlFor="max-total-tokens"
+                    className="block text-xs text-google-muted mb-1"
+                  >
+                    Agentic max total tokens per investigation
+                  </label>
+                  <input
+                    id="max-total-tokens"
+                    type="number"
+                    name="max_total_tokens"
+                    min="1000"
+                    max="200000"
+                    step="1000"
+                    required
+                    disabled={settings.is_test}
+                    value={form.max_total_tokens}
+                    onChange={handleChange}
+                    className="w-full sm:w-48 px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm disabled:opacity-60"
+                  />
+                  <p className="mt-1.5 text-[11px] text-google-muted">
+                    Set a value from 1,000 to 200,000 tokens.
                   </p>
                 </div>
               </div>
@@ -412,6 +483,53 @@ function Settings() {
                     />
                   </div>
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="input-cost-per-million"
+                      className="block text-xs text-google-muted mb-1"
+                    >
+                      Input cost (USD per 1M tokens)
+                    </label>
+                    <input
+                      id="input-cost-per-million"
+                      type="number"
+                      name="input_cost_per_1m_usd"
+                      min="0"
+                      max="100000"
+                      step="0.000001"
+                      value={form.input_cost_per_1m_usd}
+                      onChange={handleChange}
+                      disabled={settings.is_test}
+                      placeholder="No model rate available"
+                      className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm disabled:opacity-60"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="output-cost-per-million"
+                      className="block text-xs text-google-muted mb-1"
+                    >
+                      Output cost (USD per 1M tokens)
+                    </label>
+                    <input
+                      id="output-cost-per-million"
+                      type="number"
+                      name="output_cost_per_1m_usd"
+                      min="0"
+                      max="100000"
+                      step="0.000001"
+                      value={form.output_cost_per_1m_usd}
+                      onChange={handleChange}
+                      disabled={settings.is_test}
+                      placeholder="No model rate available"
+                      className="w-full px-3 py-2 bg-black text-white border border-google-border rounded-lg text-sm disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+                <p className="-mt-2 text-[11px] text-google-muted">
+                  Used to estimate investigation cost. Enter both rates, or leave both blank to use the built-in model price when available.
+                </p>
                 <div>
                   <label
                     htmlFor="llm-api-key"

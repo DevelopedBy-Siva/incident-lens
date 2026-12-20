@@ -39,15 +39,17 @@ def test_json_formatter_includes_safe_business_fields_without_secrets():
         )
         record.event_name = "checkout.completed"
         record.order_id = "synthetic-order-1"
+        record.query_mode = "bounded_catalog_scan"
         record.authorization = "must-not-appear"
-        payload = json.loads(common.JsonFormatter("checkout").format(record))
+        payload = json.loads(common.JsonFormatter("shopeasy").format(record))
     finally:
         common._request_id.reset(request_token)
         common._correlation_id.reset(correlation_token)
 
-    assert payload["service_name"] == "checkout"
+    assert payload["service_name"] == "shopeasy"
     assert payload["event_name"] == "checkout.completed"
     assert payload["order_id"] == "synthetic-order-1"
     assert payload["request_id"] == "request-1"
     assert payload["correlation_id"] == "order-flow-1"
+    assert payload["query_mode"] == "bounded_catalog_scan"
     assert "authorization" not in payload

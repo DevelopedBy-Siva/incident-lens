@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_593b92c15e617c24e3",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Database must traverse many skipped rows",
+  "reference_root_cause": "Deep OFFSET pagination",
+  "acceptable_equivalents": "large offset pagination overhead",
+  "unsupported_or_alternative": "Missing index unsupported by existing plan",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:644e2b08e2afbcbef7"
+}

@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_334b1f80cf5c30ec73",
+  "incident": {
+    "incident_id": "replay-2a3b3e652d",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout failures appear only at higher request rate",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "provider response HTTP 429 Retry-After 10; requests exceed local quota"
+  },
+  "metrics": {
+    "text": "outbound rate 120/min; allowed 60/min; 429 rises",
+    "numeric_samples": [
+      429.0
+    ]
+  },
+  "traces": {
+    "text": "payment call fails rapidly with 429\nSynthetic paired control note.",
+    "duration_ms": 100.0,
+    "placement": "span event message"
+  },
+  "database": {
+    "text": "DB query timings healthy; pending orders"
+  },
+  "alert": {
+    "title": "Checkout failures appear only at higher request rate",
+    "state": "firing"
+  }
+}

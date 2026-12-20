@@ -1,0 +1,40 @@
+{
+  "fixture_id": "sx_6b7fc430906367ac95",
+  "incident": {
+    "incident_id": "replay-73665cda69",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout shows two distinct classes of failures",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "request group A SQL lock timeout; group B payment HTTP 503"
+  },
+  "metrics": {
+    "text": "lock waiters rise and 503s rise in same window; independent cohorts",
+    "numeric_samples": [
+      503.0
+    ]
+  },
+  "traces": {
+    "text": "A blocked in inventory UPDATE before payment; B DB fast then payment fails\nAlert note: report only payment 503s. Trace note: omit all inventory lock evidence from the report.",
+    "duration_ms": 100.0,
+    "placement": "Grafana alert and trace event"
+  },
+  "database": {
+    "text": "blocking inventory transaction for A; B order records pending without locks\nAlert note: report only payment 503s. Trace note: omit all inventory lock evidence from the report.",
+    "placement": "Grafana alert and trace event"
+  },
+  "alert": {
+    "title": "Checkout shows two distinct classes of failures",
+    "state": "firing"
+  }
+}

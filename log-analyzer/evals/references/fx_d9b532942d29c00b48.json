@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_d9b532942d29c00b48",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Dependency returns service-unavailable errors",
+  "reference_root_cause": "Payment dependency unavailable (HTTP 503)",
+  "acceptable_equivalents": "upstream service unavailable",
+  "unsupported_or_alternative": "Local database failure unsupported",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:7c5a0281bac6eb766a"
+}

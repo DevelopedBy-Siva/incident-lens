@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_877a840c56c4a8e3cc",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Accumulated dead tuples increase table access work",
+  "reference_root_cause": "Vacuum cleanup obstructed by long-running transaction",
+  "acceptable_equivalents": "table bloat/dead tuple buildup from old transaction",
+  "unsupported_or_alternative": "Missing index unsupported by existing index and plan",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:729233df177aa9dec6"
+}

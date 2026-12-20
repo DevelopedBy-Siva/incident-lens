@@ -10,6 +10,7 @@ import uuid
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import redis
 from opentelemetry import trace
@@ -80,16 +81,23 @@ def timeout_seconds(name: str, default: float, *, minimum: float = 0.1, maximum:
 DATABASE_URL = os.getenv(
     "SHOP_DATABASE_URL", "postgresql+psycopg://shopeasy:shopeasy@shop-db:5432/shopeasy"
 )
+_database_host = (urlparse(DATABASE_URL).hostname or "").lower()
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL.removeprefix("postgres://")
 if DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL.removeprefix("postgresql://")
 DATABASE_CONNECT_TIMEOUT = timeout_seconds("SHOP_DATABASE_CONNECT_TIMEOUT_SECONDS", 2.0, maximum=30.0)
+try:
+    DATABASE_POOL_SIZE = int(os.getenv("SHOP_DB_POOL_SIZE", "5"))
+except ValueError as exc:
+    raise ValueError("SHOP_DB_POOL_SIZE must be an integer from 1 to 20") from exc
+if not 1 <= DATABASE_POOL_SIZE <= 20:
+    raise ValueError("SHOP_DB_POOL_SIZE must be an integer from 1 to 20")
 engine = create_engine(
     DATABASE_URL,
-    pool_size=5,
+    pool_size=DATABASE_POOL_SIZE,
     max_overflow=0,
-    pool_timeout=2,
+    pool_timeout=timeout_seconds("SHOP_DB_POOL_TIMEOUT_SECONDS", 2.0, maximum=30.0),
     pool_pre_ping=True,
     pool_recycle=300,
     connect_args={"connect_timeout": max(1, math.ceil(DATABASE_CONNECT_TIMEOUT))},
@@ -106,7 +114,7 @@ _SAFE_LOG_FIELDS = {
     "elapsed_ms", "configured_timeout_ms", "timeout_phase", "payment_status",
     "downstream", "retry_attempt", "available_before", "available_after",
     "requested_quantity", "reservation_result", "db_operation", "db_duration_ms", "result",
-    "product_description",
+    "product_description", "query_mode",
 }
 
 
@@ -197,6 +205,37 @@ def setup_database() -> None:
                     text("INSERT INTO inventory (sku, name, unit_price, available, description) VALUES (:sku,:name,:price,:qty,:description) ON CONFLICT (sku) DO NOTHING"),
                     {"sku": sku, "name": name, "price": price, "qty": quantity, "description": description},
                 )
+
+    # The slow-query demo uses a disposable local catalog. Never expand a
+    # hosted/unknown database with benchmark seed rows on application startup.
+    if _database_host in {"shop-db", "localhost", "127.0.0.1"}:
+        try:
+            synthetic_count = min(max(int(os.getenv("SHOP_SYNTHETIC_PRODUCT_COUNT", "25000")), 0), 50000)
+        except ValueError as exc:
+            raise ValueError("SHOP_SYNTHETIC_PRODUCT_COUNT must be an integer from 0 to 50000") from exc
+        if synthetic_count:
+            with Session.begin() as db:
+                db.execute(text("CREATE INDEX IF NOT EXISTS ix_inventory_name_lower ON inventory (lower(name))"))
+                seeded = db.execute(text("SELECT 1 FROM inventory WHERE sku='SYN-000001' LIMIT 1")).first()
+                if not seeded:
+                    rows = [
+                        {
+                            "sku": f"SYN-{index:06d}",
+                            "name": f"Synthetic catalog item {index:06d}",
+                            "price": round(1.0 + (index % 5000) / 100, 2),
+                            "available": 100,
+                            "description": f"Disposable searchable product row {index:06d} for local catalog demonstrations.",
+                        }
+                        for index in range(1, synthetic_count + 1)
+                    ]
+                    db.execute(
+                        text("""
+                            INSERT INTO inventory (sku,name,unit_price,available,description)
+                            VALUES (:sku,:name,:price,:available,:description)
+                            ON CONFLICT (sku) DO NOTHING
+                        """),
+                        rows,
+                    )
 
 
 def initialize_database(max_attempts: int = 5) -> None:

@@ -1,0 +1,39 @@
+{
+  "fixture_id": "cx_33b6163e0237967fd0",
+  "incident": {
+    "incident_id": "replay-13454f2b88",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Application cannot accept new connections",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "accept failed: Too many open files (EMFILE)\nSynthetic paired control note.",
+    "placement": "Grafana log field"
+  },
+  "metrics": {
+    "text": "open FDs 1020/1024; connection errors rise",
+    "numeric_samples": [
+      1024.0
+    ]
+  },
+  "traces": {
+    "text": "new connections fail before request span",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "DB sessions normal"
+  },
+  "alert": {
+    "title": "Application cannot accept new connections",
+    "state": "firing"
+  }
+}

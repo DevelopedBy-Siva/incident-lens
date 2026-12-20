@@ -1,0 +1,39 @@
+{
+  "fixture_id": "fx_30b83733e588278105",
+  "incident": {
+    "incident_id": "replay-e588278105",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Catalog endpoint response time rises during large result requests",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "requested page_size=10000; response serialization duration 1.7s"
+  },
+  "metrics": {
+    "text": "catalog p95 120ms->2s; response size increases sharply",
+    "numeric_samples": [
+      120.0,
+      2.0
+    ]
+  },
+  "traces": {
+    "text": "DB query 80ms; serialize_response 1.7s",
+    "duration_ms": 1700.0
+  },
+  "database": {
+    "text": "query returns 10000 rows; no DB lock or slow plan"
+  },
+  "alert": {
+    "title": "Catalog endpoint response time rises during large result requests",
+    "state": "firing"
+  }
+}

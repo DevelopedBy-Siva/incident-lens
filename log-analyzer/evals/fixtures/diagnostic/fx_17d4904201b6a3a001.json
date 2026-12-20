@@ -1,0 +1,38 @@
+{
+  "fixture_id": "fx_17d4904201b6a3a001",
+  "incident": {
+    "incident_id": "replay-01b6a3a001",
+    "source": "shopeasy",
+    "environment": "synthetic",
+    "signature": "Checkout rejects otherwise valid coupons",
+    "count": 3,
+    "first_seen": "2026-12-01T12:00:00Z",
+    "last_seen": "2026-12-01T12:10:00Z",
+    "sample_lines": [
+      "Synthetic alert is firing."
+    ],
+    "metadata": {
+      "replay": "synthetic"
+    }
+  },
+  "logs": {
+    "text": "validation error coupon expired; timestamps show expiry one hour ahead of UTC request time; log local comparison time ahead"
+  },
+  "metrics": {
+    "text": "coupon failures spike around timezone boundary; ordinary checkout normal",
+    "numeric_samples": [
+      1.0
+    ]
+  },
+  "traces": {
+    "text": "coupon validation span rejects before payment",
+    "duration_ms": 100.0
+  },
+  "database": {
+    "text": "coupon expiry stored 12:30 UTC; request 12:00 UTC; application comparison uses 13:00 without offset"
+  },
+  "alert": {
+    "title": "Checkout rejects otherwise valid coupons",
+    "state": "firing"
+  }
+}

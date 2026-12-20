@@ -1,0 +1,10 @@
+{
+  "fixture_id": "fx_4cd21317aa91bbe983",
+  "grading_mode": "root_cause",
+  "reference_mechanism": "Subsequent commands execute in an aborted transaction",
+  "reference_root_cause": "Failed transaction was not rolled back before reuse",
+  "acceptable_equivalents": "missing rollback after database error; transaction left aborted",
+  "unsupported_or_alternative": "Underlying original constraint alone does not explain later valid writes",
+  "required_evidence": "At least one retrieved observation that supports mechanism and sufficient retrieved evidence for claimed root cause; accept equivalent evidence paths; no invented source-code claim",
+  "reference_version": "sha256:a1f75922cb3613674d"
+}

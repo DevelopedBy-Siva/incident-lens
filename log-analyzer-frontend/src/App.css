@@ -8,8 +8,8 @@ body {
   font-family: Inter, "SF Pro Display", "SF Pro Text", "Helvetica Neue", sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background: #f3f3f5;
-  color: #111114;
+  background: #1b1c1b;
+  color: #f0f1ee;
 }
 
 code {
@@ -37,12 +37,12 @@ code {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cfd0d7;
+  background: #3a3b39;
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #bdc1c6;
+  background: #50514e;
 }
 
 @keyframes fadeIn {
@@ -61,7 +61,7 @@ code {
 }
 
 .skeleton {
-  background: linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%);
+  background: linear-gradient(90deg, #191a19 25%, #242523 50%, #191a19 75%);
   background-size: 200% 100%;
   animation: loading 1.5s ease-in-out infinite;
 }
@@ -94,7 +94,7 @@ a:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
-  outline: 2px solid #111114;
+  outline: 2px solid #34d399;
   outline-offset: 3px;
 }
 
