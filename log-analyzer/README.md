@@ -1,4 +1,4 @@
-# FastAPI backend
+# FastAPI backend - LogAnalyzer
 
 The backend is a FastAPI modular monolith. `app/api` exposes the HTTP API; `app/control` handles projects, auth, and persistence; `app/data` handles incidents and evidence; `app/serving` contains investigation workflows, tool authorization, and MCP adapters; `app/evaluation` contains the offline runners and scoring code.
 

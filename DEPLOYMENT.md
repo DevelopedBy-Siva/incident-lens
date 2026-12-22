@@ -4,24 +4,7 @@ This document describes the current production deployment of IncidentLens. AWS r
 
 ## Architecture
 
-```text
-Browser
-  | HTTPS
-  v
-Vercel React app
-  | /api/* rewrite (current upstream is the ALB over HTTP)
-  v
-Application Load Balancer :80
-  | target group :8000
-  v
-ECS Fargate API service -----> Supabase PostgreSQL
-  |
-  | SendMessage
-  v
-SQS investigation queue ---> Lambda worker -----> Supabase PostgreSQL
-          |
-          +-- redrive after repeated failures --> SQS DLQ
-```
+![IncidentLens production deployment](./img/deployment.webp)
 
 The API and worker share the IncidentLens PostgreSQL database. The production Supabase project is managed separately from AWS. ShopEasy's demo database and local Compose services are separate from this deployment.
 

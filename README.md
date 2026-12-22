@@ -6,11 +6,31 @@
 
 ## Product Preview
 
-<!-- Add screenshots to docs/images/ and uncomment when available. -->
-<!-- ![IncidentLens dashboard](docs/images/dashboard-overview.png) -->
-<!-- Dashboard: incidents and service status. -->
-<!-- ![Investigation view](docs/images/investigation-detail.png) -->
-<!-- Investigation: agent progress, evidence, and findings. -->
+<p align="center">
+  <img src="img/1.webp" alt="IncidentLens application screenshot 1" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td><img src="img/2.webp" alt="IncidentLens application screenshot 2" width="100%" /></td>
+    <td><img src="img/3.webp" alt="IncidentLens application screenshot 3" width="100%" /></td>
+  </tr>
+  <tr>
+    <td><img src="img/4.webp" alt="IncidentLens application screenshot 4" width="100%" /></td>
+    <td><img src="img/5.webp" alt="IncidentLens application screenshot 5" width="100%" /></td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="img/6.webp" alt="IncidentLens application screenshot 6" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <td><img src="img/7.webp" alt="IncidentLens application screenshot 7" width="100%" /></td>
+    <td><img src="img/8.webp" alt="IncidentLens application screenshot 8" width="100%" /></td>
+  </tr>
+</table>
 
 ## Why IncidentLens
 
@@ -41,24 +61,7 @@ Responders often need to search several systems before they can explain an alert
 
 ## How the Agent Works
 
-```mermaid
-flowchart LR
-    Alerts[Grafana alerts / webhooks] -->|ingest| API[FastAPI on ECS]
-    API -->|store incidents and investigations| DB[(IncidentLens PostgreSQL)]
-
-    Engineer[Engineer] --> Dashboard[Vercel dashboard]
-    Dashboard -->|POST /api/incidents/id/investigate| API
-    API -->|IDs and workflow| Queue[(SQS main queue)]
-    Queue --> Worker[Lambda worker]
-    Queue -->|after max receives| DLQ[(SQS DLQ)]
-
-    Worker -->|load incident and project config| DB
-    Worker --> Agent[LangGraph agent]
-    Agent <-->|request evidence| Tools[Grafana MCP / optional Supabase MCP]
-    Worker -->|progress and validated report| DB
-    Dashboard -->|read investigation state through API| API
-    API -->|investigation state| Dashboard
-```
+![IncidentLens production architecture](img/arch.webp)
 
 The agent starts with available alert and service context, then follows evidence gaps with scoped tools. It can stop when it has enough evidence or reaches its configured limits. Report checks confirm evidence references and apply investigation policy before the result is displayed.
 
@@ -161,6 +164,8 @@ Configure IncidentLens with `https://<tunnel-host>` as **Grafana URL** and `http
 `log-analyzer` and `log-analyzer-frontend` are run separately outside the root Compose stack (see [Deployment](#deployment) for the AWS/Vercel setup).
 
 ## Deployment
+
+![IncidentLens production deployment](./img/deployment.webp)
 
 The production setup runs the FastAPI service on ECS Fargate, queues investigations through SQS, and processes them with a Lambda worker. The React frontend is hosted on Vercel and proxies `/api/*` requests to the API. GitHub Actions tests changes and publishes API and worker images to ECR; ECS and Lambda releases are selected separately after publication.
 
