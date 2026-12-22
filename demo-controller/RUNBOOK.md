@@ -1,23 +1,23 @@
 # ShopEasy demo runbook
 
-The demo uses one ShopEasy process, one local ShopEasy PostgreSQL database, Redis for bounded fault/traffic state, Locust, and the local Grafana telemetry stack. IncidentLens uses its own PostgreSQL database. The demo controller is loopback-published on port `5010` and is not joined to the IncidentLens networks.
+The demo uses one ShopEasy process, one local ShopEasy PostgreSQL database, Redis for bounded fault/traffic state, Locust, and the local Grafana telemetry stack. IncidentLens is not part of this Compose stack. The demo controller is loopback-published on port `5010`.
 
 ## Configure and start
 
-Copy `.env.example` to `.env`. Set a supported model API key, a random `GRAFANA_MCP_TRANSPORT_TOKEN`, and a valid read-only Grafana service-account token. For first setup, start local telemetry and Grafana before configuring that account:
+Copy `.env.example` to `.env`. For first setup, start local telemetry and Grafana:
 
 ```sh
 docker compose up -d prometheus loki tempo alloy grafana postgres shop-db redis
 ```
 
-In Grafana at <http://localhost:3001>, sign in using the configured admin credentials, create a service account with Viewer access, create a token, and copy it to `GRAFANA_MCP_SERVICE_ACCOUNT_TOKEN` in `.env`. Set the separate random MCP transport token, then start the full stack:
+Start the full stack:
 
 ```sh
 docker compose up --build -d
 docker compose ps
 ```
 
-The optional Supabase MCP server is configured in IncidentLens using its setup page. Point it at the ShopEasy database only, using a dedicated read-only role with access limited to diagnostic schema/tables and safe functions. Do not use the IncidentLens platform database. The local database URL from another container is `postgresql://shopeasy:<password>@shop-db:5432/shopeasy`.
+IncidentLens is deployed separately. If you want Grafana alerts delivered to it, set `INCIDENTLENS_WEBHOOK_URL` to the externally reachable webhook URL before starting Grafana. The local ShopEasy database URL from another container is `postgresql://shopeasy:<password>@shop-db:5432/shopeasy`.
 
 Check the live services:
 
@@ -89,7 +89,6 @@ Each controller fault is capped at 600 seconds and has a Redis expiry. If manual
 
 ## Troubleshooting
 
-- **Compose waits for `grafana-mcp`:** Confirm a valid Grafana service-account token and separate MCP transport token are in `.env`; restart `grafana-mcp` after changing them.
 - **No Grafana evidence:** Verify the Grafana Viewer token, data-source health, Prometheus target, Loki readiness, and MCP server health.
 - **No Supabase evidence:** Confirm the integration uses only the ShopEasy database, its read-only role can perform the requested diagnostics, and the discovered MCP tools include compatible read-only capabilities.
 - **No traces:** Check OTLP `4317`, Alloy health and Tempo's data source. A missing trace is unavailable evidence; do not infer its contents.

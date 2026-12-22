@@ -1,55 +1,4 @@
 services:
-  # Platform database and ShopEasy database have separate services and volumes.
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-incidentlens}
-      POSTGRES_USER: ${POSTGRES_USER:-incidentlens}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-incidentlens}
-    ports: ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
-    volumes: ["incidentlens-postgres-data:/var/lib/postgresql/data"]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-    networks: [incidentlens-platform]
-  log-analyzer:
-    build:
-      context: ./log-analyzer
-      args:
-        INCIDENTLENS_GIT_SHA: ${INCIDENTLENS_GIT_SHA:-unknown}
-        INCIDENTLENS_GIT_DIRTY: ${INCIDENTLENS_GIT_DIRTY:-}
-    environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://incidentlens:incidentlens@postgres:5432/incidentlens}
-      APP_ENV: ${APP_ENV:-development}
-      SECRET_KEY: ${SECRET_KEY:-local-development-only-change-me}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
-      LLM_PROVIDER: ${LLM_PROVIDER:-groq}
-      LLM_MODEL: ${LLM_MODEL:-llama-3.3-70b-versatile}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
-      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
-      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-https://api.smith.langchain.com}
-      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-incident-lens}
-      DEFAULT_OBSERVABILITY_PROVIDER: ${DEFAULT_OBSERVABILITY_PROVIDER:-grafana}
-      GRAFANA_PUBLIC_URL: ${GRAFANA_PUBLIC_URL:-http://localhost:3001}
-      MCP_ALLOWED_DOCKER_HOSTS: ${MCP_ALLOWED_DOCKER_HOSTS:-grafana-mcp}
-    ports: ["127.0.0.1:${APP_PORT:-8000}:8000"]
-    depends_on:
-      postgres: {condition: service_healthy}
-      grafana-mcp: {condition: service_healthy}
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=5)"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-    restart: unless-stopped
-    networks: [incidentlens-platform]
   shop-db:
     image: postgres:16-alpine
     environment:
@@ -194,7 +143,7 @@ services:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
       GF_SERVER_ROOT_URL: ${GRAFANA_PUBLIC_URL:-http://localhost:3001}
-      INCIDENTLENS_WEBHOOK_URL: ${INCIDENTLENS_WEBHOOK_URL:-http://log-analyzer:8000/api/webhooks/grafana/demo?secret=replace-me}
+      INCIDENTLENS_WEBHOOK_URL: ${INCIDENTLENS_WEBHOOK_URL:-}
     volumes:
       - "./log-server/infra/grafana/provisioning:/etc/grafana/provisioning:ro"
       - "./log-server/infra/grafana/dashboards:/var/lib/grafana/dashboards:ro"
@@ -204,71 +153,19 @@ services:
       prometheus: {condition: service_healthy}
       loki: {condition: service_healthy}
       tempo: {condition: service_healthy}
-    networks: [shopeasy-telemetry, incidentlens-platform]
+    networks: [shopeasy-telemetry]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health >/dev/null"]
       interval: 15s
       timeout: 5s
       retries: 8
-  grafana-mcp:
-    # Official Grafana MCP server. Keep this on the private observability and
-    # IncidentLens networks; do not publish its Streamable HTTP listener.
-    build:
-      context: ./log-analyzer
-      dockerfile: Dockerfile.grafana-mcp
-    entrypoint: ["/app/mcp-grafana"]
-    command:
-      - --transport
-      - streamable-http
-      - --address
-      - 0.0.0.0:8000
-      - --disable-write
-      - --disable-api
-      - --disable-dsquery
-      - --enabled-tools
-      - loki,prometheus,tempo,alerting,datasource
-      - --loki-enforced-matchers
-      - service_name="shopeasy"
-      - --prometheus-enforced-matchers
-      - job="shopeasy"
-      - --prometheus-guardrail-mode
-      - enforce
-      - --prometheus-guardrail-max-range
-      - 24h
-      - --prometheus-guardrail-max-points
-      - "2000"
-      - --loki-guardrail-mode
-      - enforce
-      - --loki-guardrail-max-range
-      - 24h
-      - --loki-guardrail-on-estimate-failure
-      - block
-      - --allowed-hosts
-      - grafana-mcp:8000,localhost:8000,127.0.0.1:8000,[::1]:8000
-    environment:
-      GRAFANA_URL: http://grafana:3000
-      GRAFANA_SERVICE_ACCOUNT_TOKEN: ${GRAFANA_MCP_SERVICE_ACCOUNT_TOKEN:?Set a read-only Grafana service account token for the ShopEasy observability project}
-      GRAFANA_MCP_SERVER_NAME: incidentlens-shopeasy-grafana
-      MCP_GRAFANA_SERVER_TOKEN: ${GRAFANA_MCP_TRANSPORT_TOKEN:?Set a separate token for IncidentLens-to-MCP caller authentication}
-    depends_on:
-      grafana: {condition: service_healthy}
-    healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8000/healthz"]
-      interval: 10s
-      timeout: 4s
-      retries: 10
-      start_period: 10s
-    restart: unless-stopped
-    networks: [incidentlens-platform, shopeasy-telemetry]
 volumes:
-  incidentlens-postgres-data:
   shopeasy-postgres-data:
   shopeasy-redis-data:
   shopeasy-prometheus-data:
   shopeasy-tempo-data:
   shopeasy-grafana-data:
 networks:
-  incidentlens-platform:
   shopeasy-private:
     # ShopEasy needs outbound connectivity to its hosted Supabase project.
   shopeasy-telemetry:

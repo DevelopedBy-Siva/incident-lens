@@ -121,7 +121,7 @@ Results are from a development-informed synthetic replay, not a production accur
 
 ## Run Locally
 
-You’ll need Docker with Compose, Git, Node.js/npm, and an API key for your chosen model provider. The backend container uses Python 3.11.
+You’ll need Docker with Compose and Git. The root Compose stack runs the ShopEasy demo, demo controller, traffic generator, and observability services. It does not start IncidentLens or its frontend.
 
 1. Create your local environment file:
 
@@ -129,7 +129,7 @@ You’ll need Docker with Compose, Git, Node.js/npm, and an API key for your cho
    cp .env.example .env
    ```
 
-   Set a model provider and API key. Add the Grafana MCP credentials required by Compose. Keep `.env` local.
+   Keep `.env` local. Set Grafana admin credentials before sharing the demo.
 
 2. Start the services:
 
@@ -143,15 +143,7 @@ You’ll need Docker with Compose, Git, Node.js/npm, and an API key for your cho
    docker compose up --build -d
    ```
 
-3. In another terminal, start the web app:
-
-   ```sh
-   cd log-analyzer-frontend
-   npm ci
-   npm start
-   ```
-
-Open the dashboard at `http://localhost:3000`, the API at `http://localhost:8000`, and API documentation at `http://localhost:8000/docs`. Grafana is at `http://localhost:3001`.
+ShopEasy is at `http://localhost:8001`, the demo controller is at `http://localhost:5010`, Locust is at `http://localhost:8089`, and Grafana is at `http://localhost:3001`. IncidentLens and its frontend run separately.
 
 ## Use and Verify
 
