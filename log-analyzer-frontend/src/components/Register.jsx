@@ -103,7 +103,6 @@ function Register() {
                 required
                 minLength={3}
                 maxLength={50}
-                pattern="[-A-Za-z0-9_]+"
                 aria-invalid={Boolean(touched.name && validateField("name", formData.name))}
                 aria-describedby={touched.name && validateField("name", formData.name) ? "project-name-error" : undefined}
                 onBlur={handleBlur}
