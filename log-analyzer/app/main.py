@@ -24,6 +24,7 @@ from app.api import (
     routes_investigations,
 )
 from app.control.maintenance import cleanup_all_data
+from app.serving.investigation_queue import queue_status
 from app.serving.scenario_runner import (
     get_investigation_manager,
     mark_interrupted_investigations,
@@ -192,6 +193,7 @@ def health():
             "max_workers": manager.max_workers,
             "max_concurrent": manager.max_concurrent,
         },
+        "queue": queue_status(),
     }
 
 

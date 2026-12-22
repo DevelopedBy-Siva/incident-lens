@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import os
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
@@ -19,9 +19,13 @@ from app.data.alert_normalization import (
     utc_now,
 )
 from app.data.models import Incident, IncidentAlertEvent
+from app.serving.investigation_queue import (
+    QueueNotConfiguredError,
+    QueuePublishError,
+)
 from app.serving.live_incident_runner import (
     DailyProjectInvestigationLimitError,
-    run_incident_investigation_sync,
+    enqueue_incident_investigation,
 )
 from app.serving.models import Analysis, ScenarioInvestigation
 from app.shared.database import get_db
@@ -635,14 +639,14 @@ def update_incident_status(
     return {"id": incident.id, "status": incident.status}
 
 
-@router.post("/incidents/{incident_id}/investigate")
+@router.post("/incidents/{incident_id}/investigate", status_code=status.HTTP_202_ACCEPTED)
 def trigger_manual_investigation(
     incident_id: str,
     body: ManualIncidentInvestigateRequest = ManualIncidentInvestigateRequest(),
     project: Project = Depends(get_current_project),
     db: Session = Depends(get_db),
 ):
-    """Manually trigger an investigation for an incident without auto-resolving it."""
+    """Queue an incident investigation on AWS SQS without blocking FastAPI or auto-resolving it."""
     incident = (
         db.query(Incident)
         .filter(Incident.id == incident_id, Incident.project_id == project.id)
@@ -652,13 +656,17 @@ def trigger_manual_investigation(
         raise HTTPException(status_code=404, detail="Incident not found")
 
     try:
-        row = run_incident_investigation_sync(
+        row, message_id = enqueue_incident_investigation(
             db,
             project=project,
             incident=incident,
             workflow=body.workflow,
             trigger_source="manual",
         )
+    except QueueNotConfiguredError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except QueuePublishError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except DailyProjectInvestigationLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     return {
@@ -666,6 +674,9 @@ def trigger_manual_investigation(
         "display_id": row.display_id or row.id,
         "incident_id": incident.id,
         "incident_status": incident.status,
+        "workflow": row.workflow,
         "status": row.status,
         "diagnosis_status": row.diagnosis_status,
+        "queue_message_id": message_id,
+        "created_at": _iso_utc(row.created_at),
     }

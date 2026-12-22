@@ -109,11 +109,22 @@ def _iso_utc(dt: datetime | None) -> str | None:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+IN_PROCESS_TELEMETRY_SOURCES = ("fixture_replay", "live_grafana_loki")
+
+
 def mark_interrupted_investigations(db: Session) -> int:
-    """Mark any active queued/running investigations left by shutdown as interrupted."""
+    """Mark active in-process worker investigations left by shutdown as interrupted.
+
+    SQS/Lambda-backed live investigations (``grafana_mcp``, ``alert_snapshot``)
+    run outside the FastAPI process and must not be marked interrupted on API
+    startup or restart.
+    """
     stale = (
         db.query(ScenarioInvestigation)
-        .filter(ScenarioInvestigation.status.in_(ACTIVE_STATUSES))
+        .filter(
+            ScenarioInvestigation.status.in_(ACTIVE_STATUSES),
+            ScenarioInvestigation.telemetry_source.in_(IN_PROCESS_TELEMETRY_SOURCES),
+        )
         .all()
     )
     if not stale:

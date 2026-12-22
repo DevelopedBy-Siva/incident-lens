@@ -426,8 +426,24 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
         assert len(inc_detail["alert_timeline"]) == 1
         assert len(inc_detail["investigations"]) == 0
 
-        manual_inv = client.post(f"/api/incidents/{inc_id}/investigate", json={})
-        assert manual_inv.status_code == 200
+        with (
+            patch(
+                "app.serving.investigation_queue.get_sqs_queue_url",
+                return_value="https://sqs.us-east-1.amazonaws.com/123456789012/incidentlens-investigations",
+            ),
+            patch(
+                "app.serving.investigation_queue.enqueue_investigation_message",
+                return_value="sqs-msg-manual-1",
+            ),
+            patch(
+                "app.serving.live_incident_runner._resolve_project_llm_settings",
+                return_value=(True, None),
+            ),
+        ):
+            manual_inv = client.post(f"/api/incidents/{inc_id}/investigate", json={})
+        assert manual_inv.status_code == 202
+        assert manual_inv.json()["status"] == "queued"
+        assert manual_inv.json()["queue_message_id"] == "sqs-msg-manual-1"
         inv_id = manual_inv.json()["investigation_id"]
         inc_detail = client.get(f"/api/incidents/{inc_id}").json()
         assert len(inc_detail["investigations"]) == 1

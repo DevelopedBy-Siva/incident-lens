@@ -1,0 +1,9 @@
+FROM public.ecr.aws/lambda/python:3.11
+
+COPY requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
+
+COPY app/ ${LAMBDA_TASK_ROOT}/app/
+COPY fixtures/scenarios/ ${LAMBDA_TASK_ROOT}/fixtures/scenarios/
+
+CMD ["app.serving.lambda_handler.handler"]

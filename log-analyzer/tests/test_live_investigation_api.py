@@ -624,7 +624,17 @@ def test_live_endpoint_without_integrations_falls_back_to_alert_snapshot():
     app.dependency_overrides[get_current_project] = lambda: project_proxy
     try:
         client = TestClient(app)
-        with patch("app.serving.live_incident_runner.has_llm_credentials", return_value=False):
+        with (
+            patch("app.serving.live_incident_runner.has_llm_credentials", return_value=False),
+            patch(
+                "app.serving.investigation_queue.get_sqs_queue_url",
+                return_value="https://sqs.us-east-1.amazonaws.com/123456789012/incidentlens-investigations",
+            ),
+            patch(
+                "app.serving.investigation_queue.enqueue_investigation_message",
+                return_value="sqs-msg-det-1",
+            ) as mock_enqueue,
+        ):
             res_det = client.post(
                 f"/api/incidents/{inc.id}/investigate",
                 json={"workflow": "deterministic"},
@@ -633,9 +643,11 @@ def test_live_endpoint_without_integrations_falls_back_to_alert_snapshot():
                 f"/api/incidents/{inc.id}/investigate",
                 json={"workflow": "agentic"},
             )
-        assert res_det.status_code == 200
+        assert res_det.status_code == 202
         body = res_det.json()
-        assert body["status"] == "completed"
+        assert body["status"] == "queued"
+        assert body["queue_message_id"] == "sqs-msg-det-1"
+        mock_enqueue.assert_called_once()
         inv_id = body["investigation_id"]
         with SessionTesting() as check_db:
             persisted = (
@@ -645,12 +657,13 @@ def test_live_endpoint_without_integrations_falls_back_to_alert_snapshot():
             )
             assert persisted.telemetry_source == "alert_snapshot"
             assert persisted.workflow == "deterministic"
-            assert persisted.metrics_json["latency_ms"] >= 0
-            assert len(persisted.evidence_json) == 1
+            assert persisted.status == "queued"
+            assert len(persisted.steps_json) == 1
 
-        assert res_ai.status_code == 200
+        assert res_ai.status_code == 202
         ai_body = res_ai.json()
         assert ai_body["status"] == "failed"
+        assert ai_body["queue_message_id"] is None
         with SessionTesting() as check_db:
             ai_row = (
                 check_db.query(ScenarioInvestigation)

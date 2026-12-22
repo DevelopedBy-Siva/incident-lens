@@ -933,17 +933,15 @@ class _LiveInvestigationEventAdapter:
             self.db.commit()
 
 
-def run_incident_investigation_sync(
+def _build_investigation_preparation(
     db: Session,
     *,
     project: Project,
     incident: Incident,
-    workflow: str = "agentic",
-    trigger_source: str = "manual",
-) -> ScenarioInvestigation:
-    """Create and execute an auditable investigation for a live incident without auto-resolving it."""
-    enforce_project_daily_investigation_limit(db, project)
-
+    workflow: str,
+    trigger_source: str,
+) -> dict[str, Any]:
+    """Load integrations, policy context, LLM settings, and scoped incident metadata."""
     integrations = (
         db.query(ProjectIntegration)
         .filter(ProjectIntegration.project_id == project.id)
@@ -1006,11 +1004,7 @@ def run_incident_investigation_sync(
         max_total_tokens = DEFAULT_MAX_TOTAL_TOKENS
     if max_total_tokens < 1_000 or max_total_tokens > 200_000:
         max_total_tokens = DEFAULT_MAX_TOTAL_TOKENS
-    resolved_workflow = workflow
 
-    display_id = _next_display_id(db, project.id)
-    now = datetime.utcnow()
-    started_monotonic = perf_counter()
     alert_events = (
         db.query(IncidentAlertEvent)
         .filter(IncidentAlertEvent.incident_id == incident.id)
@@ -1021,10 +1015,10 @@ def run_incident_investigation_sync(
     scoped_first_seen, scoped_last_seen = _resolve_episode_investigation_window(
         incident, alert_events
     )
-
     grafana_config = resolve_project_grafana_config(
         db, project, service_fallback=canonical_telemetry_service(incident.source)
     )
+    telemetry_source = "grafana_mcp" if grafana_config else "alert_snapshot"
     inc_input = IncidentInput(
         incident_id=incident.id,
         project_id=incident.project_id,
@@ -1036,7 +1030,7 @@ def run_incident_investigation_sync(
         last_seen=scoped_last_seen,
         sample_lines=list(incident.sample_lines or []),
         metadata={
-            "telemetry_mode": "grafana_mcp" if grafana_config else "alert_snapshot",
+            "telemetry_mode": telemetry_source,
             "trigger_source": trigger_source,
             "monitor_name": incident.monitor_name,
             "telemetry_service": canonical_telemetry_service(incident.source),
@@ -1044,80 +1038,150 @@ def run_incident_investigation_sync(
             "alert_history": _alert_history_context(alert_events),
         },
     )
+    return {
+        "integrations": integrations,
+        "allowed_services": allowed_services,
+        "extra_secrets": extra_secrets,
+        "auth_context": auth_context,
+        "llm_ready": llm_ready,
+        "llm_settings": llm_settings,
+        "max_total_tokens": max_total_tokens,
+        "resolved_workflow": workflow,
+        "alert_events": alert_events,
+        "scoped_first_seen": scoped_first_seen,
+        "scoped_last_seen": scoped_last_seen,
+        "grafana_config": grafana_config,
+        "telemetry_source": telemetry_source,
+        "inc_input": inc_input,
+    }
 
-    if resolved_workflow != "deterministic" and not llm_ready:
-        selected_provider = llm_settings.provider if llm_settings else DEFAULT_LLM_PROVIDER
-        provider_label = SUPPORTED_PROJECT_LLM_PROVIDERS.get(
-            selected_provider, {}
-        ).get("label", selected_provider)
-        config_error = (
-            f"LLM provider credentials are not configured for {provider_label}. "
-            "Configure an API key in Settings or select the Deterministic workflow."
-        )
-        steps_log = [
-            {
-                "step_index": 1,
-                "stage": "queued",
-                "status": "completed",
-                "title": f"Investigation triggered ({trigger_source})",
-                "detail": f"Evaluating alert for {incident.source} ({incident.priority or 'P2'})",
-                "timestamp": _iso_utc(now),
-            },
-            {
-                "step_index": 2,
-                "stage": "configuration_check",
-                "status": "failed",
-                "title": "LLM configuration required",
-                "detail": config_error,
-                "timestamp": _iso_utc(now),
-            },
-        ]
-        code_revision, code_dirty = resolve_code_revision()
+
+def _build_llm_missing_error(llm_settings: LLMSettings | None) -> tuple[str, str]:
+    selected_provider = llm_settings.provider if llm_settings else DEFAULT_LLM_PROVIDER
+    provider_label = SUPPORTED_PROJECT_LLM_PROVIDERS.get(
+        selected_provider, {}
+    ).get("label", selected_provider)
+    config_error = (
+        f"LLM provider credentials are not configured for {provider_label}. "
+        "Configure an API key in Settings or select the Deterministic workflow."
+    )
+    return selected_provider, config_error
+
+
+def _persist_config_failed_row(
+    db: Session,
+    *,
+    project: Project,
+    incident: Incident,
+    prep: dict[str, Any],
+    trigger_source: str,
+    started_monotonic: float,
+    now: datetime,
+    existing_row: ScenarioInvestigation | None = None,
+) -> ScenarioInvestigation:
+    selected_provider, config_error = _build_llm_missing_error(prep["llm_settings"])
+    resolved_workflow = prep["resolved_workflow"]
+    steps_log = [
+        {
+            "step_index": 1,
+            "stage": "queued",
+            "status": "completed",
+            "title": f"Investigation triggered ({trigger_source})",
+            "detail": f"Evaluating alert for {incident.source} ({incident.priority or 'P2'})",
+            "timestamp": _iso_utc(now),
+        },
+        {
+            "step_index": 2,
+            "stage": "configuration_check",
+            "status": "failed",
+            "title": "LLM configuration required",
+            "detail": config_error,
+            "timestamp": _iso_utc(now),
+        },
+    ]
+    code_revision, code_dirty = resolve_code_revision()
+    metrics_json = {
+        "model_calls": 0,
+        "tool_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "total_tokens": 0,
+        "latency_ms": round((perf_counter() - started_monotonic) * 1000.0, 3),
+        "provider": selected_provider,
+        "model_name": prep["llm_settings"].model if prep["llm_settings"] else None,
+        "code_revision": code_revision,
+        "code_dirty": code_dirty,
+        "estimated_cost_usd": None,
+        "max_total_tokens": prep["max_total_tokens"],
+    }
+    if existing_row is None:
         row = ScenarioInvestigation(
             project_id=project.id,
             incident_id=incident.id,
-            display_id=display_id,
+            display_id=_next_display_id(db, project.id),
             scenario_id=incident.monitor_id or f"inc-{incident.id[:8]}",
-            telemetry_source="grafana_mcp" if grafana_config else "alert_snapshot",
+            telemetry_source=prep["telemetry_source"],
             workflow=resolved_workflow,
             status="failed",
             diagnosis_status="inconclusive",
             error_message=config_error,
-            initial_incident_json=inc_input.model_dump(mode="json"),
+            initial_incident_json=prep["inc_input"].model_dump(mode="json"),
             steps_json=steps_log,
             tool_events_json=[],
             evidence_json=[],
-            metrics_json={
-                "model_calls": 0,
-                "tool_calls": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "reasoning_tokens": 0,
-                "cached_tokens": 0,
-                "total_tokens": 0,
-                "latency_ms": round((perf_counter() - started_monotonic) * 1000.0, 3),
-                "provider": selected_provider,
-                "model_name": llm_settings.model if llm_settings else None,
-                "code_revision": code_revision,
-                "code_dirty": code_dirty,
-                "estimated_cost_usd": None,
-            "max_total_tokens": max_total_tokens,
-            },
+            metrics_json=metrics_json,
             started_at=now,
             finished_at=now,
         )
         db.add(row)
-        db.commit()
-        db.refresh(row)
-        logger.warning(
-            "[LIVE_INVESTIGATION_TERMINATED] investigation_id=%s incident_id=%s project_id=%s workflow=%s stage=configuration_check status=failed diagnosis=inconclusive error=%s",
-            row.id,
-            incident.id,
-            project.id,
-            resolved_workflow,
-            config_error,
-        )
-        return row
+    else:
+        row = existing_row
+        row.status = "failed"
+        row.diagnosis_status = "inconclusive"
+        row.error_message = config_error
+        row.steps_json = steps_log
+        row.metrics_json = metrics_json
+        row.started_at = row.started_at or now
+        row.finished_at = now
+        row.updated_at = now
+    db.commit()
+    db.refresh(row)
+    logger.warning(
+        "[LIVE_INVESTIGATION_TERMINATED] investigation_id=%s incident_id=%s project_id=%s workflow=%s stage=configuration_check status=failed diagnosis=inconclusive error=%s",
+        row.id,
+        incident.id,
+        project.id,
+        resolved_workflow,
+        config_error,
+    )
+    return row
+
+
+def _execute_incident_investigation_row(
+    db: Session,
+    *,
+    row: ScenarioInvestigation,
+    project: Project,
+    incident: Incident,
+    prep: dict[str, Any],
+    steps_log: list[dict[str, Any]],
+    started_monotonic: float,
+) -> ScenarioInvestigation:
+    """Execute an investigation against a persisted row and store progress/results in DB."""
+    integrations = prep["integrations"]
+    allowed_services = prep["allowed_services"]
+    extra_secrets = prep["extra_secrets"]
+    auth_context = prep["auth_context"]
+    llm_settings = prep["llm_settings"]
+    max_total_tokens = prep["max_total_tokens"]
+    resolved_workflow = prep["resolved_workflow"]
+    alert_events = prep["alert_events"]
+    scoped_first_seen = prep["scoped_first_seen"]
+    scoped_last_seen = prep["scoped_last_seen"]
+    grafana_config = prep["grafana_config"]
+    inc_input = prep["inc_input"]
 
     if grafana_config is not None:
         from app.serving.grafana_mcp_provider import configured_grafana_mcp_sources
@@ -1129,7 +1193,6 @@ def run_incident_investigation_sync(
             allowed_services=allowed_services,
             available_sources=configured_grafana_mcp_sources(integrations),
         )
-        telemetry_source = "grafana_mcp"
     else:
         provider = AlertSnapshotProvider(
             incident=incident,
@@ -1137,44 +1200,6 @@ def run_incident_investigation_sync(
             first_seen=scoped_first_seen,
             last_seen=scoped_last_seen,
         )
-        telemetry_source = "alert_snapshot"
-
-    steps_log: list[dict[str, Any]] = [
-        {
-            "step_index": 1,
-            "stage": "queued",
-            "status": "completed",
-            "title": f"Investigation triggered ({trigger_source})",
-            "detail": f"Evaluating alert for {incident.source} ({incident.priority or 'P2'})",
-            "timestamp": _iso_utc(now),
-        },
-        {
-            "step_index": 2,
-            "stage": "policy_check",
-            "status": "completed",
-            "title": "Agent safety policies loaded",
-            "detail": "Read-only diagnostics enforced; no automated service mutations or incident auto-resolution.",
-            "timestamp": _iso_utc(now),
-        },
-    ]
-
-    row = ScenarioInvestigation(
-        project_id=project.id,
-        incident_id=incident.id,
-        display_id=display_id,
-        scenario_id=incident.monitor_id or f"inc-{incident.id[:8]}",
-        telemetry_source=telemetry_source,
-        workflow=resolved_workflow,
-        status="running",
-        initial_incident_json=inc_input.model_dump(mode="json"),
-        steps_json=steps_log,
-        tool_events_json=[],
-        evidence_json=[],
-        started_at=now,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
 
     adapter = _LiveInvestigationEventAdapter(
         db=db,
@@ -1398,3 +1423,386 @@ def run_incident_investigation_sync(
     db.commit()
     db.refresh(row)
     return row
+
+
+def enqueue_incident_investigation(
+    db: Session,
+    *,
+    project: Project,
+    incident: Incident,
+    workflow: str = "agentic",
+    trigger_source: str = "manual",
+) -> tuple[ScenarioInvestigation, str | None]:
+    """Persist a queued investigation record and publish it to AWS SQS.
+
+    Strictly requires ``SQS_QUEUE_URL`` to be configured so investigations never
+    run inline on the FastAPI request thread.
+    """
+    from app.serving.investigation_queue import (
+        enqueue_investigation_message,
+        get_sqs_queue_url,
+    )
+
+    # Fail fast before writing any DB row when SQS is not configured.
+    get_sqs_queue_url()
+
+    # Deduplicate already-queued or running runs for the same incident & workflow.
+    existing = (
+        db.query(ScenarioInvestigation)
+        .filter(
+            ScenarioInvestigation.project_id == project.id,
+            ScenarioInvestigation.incident_id == incident.id,
+            ScenarioInvestigation.workflow == workflow,
+            ScenarioInvestigation.status.in_(("queued", "running")),
+        )
+        .order_by(ScenarioInvestigation.created_at.desc())
+        .first()
+    )
+    if existing is not None:
+        return existing, None
+
+    enforce_project_daily_investigation_limit(db, project)
+
+    now = datetime.utcnow()
+    started_monotonic = perf_counter()
+    prep = _build_investigation_preparation(
+        db,
+        project=project,
+        incident=incident,
+        workflow=workflow,
+        trigger_source=trigger_source,
+    )
+
+    if prep["resolved_workflow"] != "deterministic" and not prep["llm_ready"]:
+        failed_row = _persist_config_failed_row(
+            db,
+            project=project,
+            incident=incident,
+            prep=prep,
+            trigger_source=trigger_source,
+            started_monotonic=started_monotonic,
+            now=now,
+        )
+        return failed_row, None
+
+    steps_log: list[dict[str, Any]] = [
+        {
+            "step_index": 1,
+            "stage": "queued",
+            "status": "queued",
+            "title": f"Investigation queued ({trigger_source})",
+            "detail": f"Submitted {workflow} investigation for {incident.source} ({incident.priority or 'P2'}) to background queue.",
+            "timestamp": _iso_utc(now),
+        },
+    ]
+
+    row = ScenarioInvestigation(
+        project_id=project.id,
+        incident_id=incident.id,
+        display_id=_next_display_id(db, project.id),
+        scenario_id=incident.monitor_id or f"inc-{incident.id[:8]}",
+        telemetry_source=prep["telemetry_source"],
+        workflow=prep["resolved_workflow"],
+        status="queued",
+        initial_incident_json=prep["inc_input"].model_dump(mode="json"),
+        steps_json=steps_log,
+        tool_events_json=[],
+        evidence_json=[],
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    try:
+        message_id = enqueue_investigation_message(
+            investigation_id=row.id,
+            incident_id=incident.id,
+            project_id=project.id,
+            workflow=row.workflow,
+            trigger_source=trigger_source,
+            enqueued_at=now,
+        )
+    except Exception as exc:
+        failed_at = datetime.utcnow()
+        err_text = str(exc) or f"{type(exc).__name__} while enqueueing investigation"
+        failed_steps = list(row.steps_json or [])
+        failed_steps.append(
+            {
+                "step_index": len(failed_steps) + 1,
+                "stage": "enqueue_failed",
+                "status": "failed",
+                "title": "Failed to enqueue investigation",
+                "detail": err_text,
+                "timestamp": _iso_utc(failed_at),
+            }
+        )
+        row.status = "failed"
+        row.diagnosis_status = "inconclusive"
+        row.error_message = err_text
+        row.steps_json = failed_steps
+        row.finished_at = failed_at
+        row.updated_at = failed_at
+        db.commit()
+        raise
+
+    logger.info(
+        "[LIVE_INVESTIGATION_QUEUED] investigation_id=%s incident_id=%s project_id=%s workflow=%s message_id=%s",
+        row.id,
+        incident.id,
+        project.id,
+        row.workflow,
+        message_id,
+    )
+    return row, message_id
+
+
+def execute_queued_incident_investigation(
+    db: Session,
+    *,
+    investigation_id: str,
+    sqs_message_id: str | None = None,
+    receive_count: int = 1,
+) -> ScenarioInvestigation | None:
+    """Execute a queued investigation job consumed from AWS SQS inside AWS Lambda."""
+    row = (
+        db.query(ScenarioInvestigation)
+        .filter(ScenarioInvestigation.id == investigation_id)
+        .first()
+    )
+    if row is None:
+        logger.warning(
+            "[LAMBDA_WORKER] Investigation %s not found; skipping message_id=%s",
+            investigation_id,
+            sqs_message_id,
+        )
+        return None
+
+    # Idempotency: never re-run terminal investigations or duplicate initial deliveries.
+    if row.status in ("completed", "failed", "timed_out", "interrupted"):
+        logger.info(
+            "[LAMBDA_WORKER] Skipping already-terminal investigation_id=%s status=%s",
+            row.id,
+            row.status,
+        )
+        return row
+    if row.status == "running" and receive_count <= 1:
+        logger.info(
+            "[LAMBDA_WORKER] Skipping already-running investigation_id=%s receive_count=%d",
+            row.id,
+            receive_count,
+        )
+        return row
+
+    now = datetime.utcnow()
+    project = db.query(Project).filter(Project.id == row.project_id).first() if row.project_id else None
+    incident = db.query(Incident).filter(Incident.id == row.incident_id).first() if row.incident_id else None
+    if project is None or incident is None:
+        missing = "project" if project is None else "incident"
+        err_text = f"Queued investigation {row.id} cannot run because its {missing} record was not found."
+        steps = list(row.steps_json or [])
+        steps.append(
+            {
+                "step_index": len(steps) + 1,
+                "stage": "failed",
+                "status": "failed",
+                "title": "Investigation context missing",
+                "detail": err_text,
+                "timestamp": _iso_utc(now),
+            }
+        )
+        row.status = "failed"
+        row.diagnosis_status = "inconclusive"
+        row.error_message = err_text
+        row.steps_json = steps
+        row.finished_at = now
+        row.updated_at = now
+        db.commit()
+        db.refresh(row)
+        return row
+
+    metadata = (row.initial_incident_json or {}).get("metadata") or {}
+    trigger_source = str(metadata.get("trigger_source") or "manual")
+    started_monotonic = perf_counter()
+    prep = _build_investigation_preparation(
+        db,
+        project=project,
+        incident=incident,
+        workflow=row.workflow,
+        trigger_source=trigger_source,
+    )
+    if prep["resolved_workflow"] != "deterministic" and not prep["llm_ready"]:
+        return _persist_config_failed_row(
+            db,
+            project=project,
+            incident=incident,
+            prep=prep,
+            trigger_source=trigger_source,
+            started_monotonic=started_monotonic,
+            now=now,
+            existing_row=row,
+        )
+
+    steps_log = list(row.steps_json or [])
+    attempt_suffix = f" (attempt {receive_count})" if receive_count > 1 else ""
+    steps_log.append(
+        {
+            "step_index": len(steps_log) + 1,
+            "stage": "started",
+            "status": "running",
+            "title": f"Worker started investigation{attempt_suffix}",
+            "detail": f"Executing {row.workflow} investigation for {incident.source}.",
+            "timestamp": _iso_utc(now),
+        }
+    )
+    steps_log.append(
+        {
+            "step_index": len(steps_log) + 1,
+            "stage": "policy_check",
+            "status": "completed",
+            "title": "Agent safety policies loaded",
+            "detail": "Read-only diagnostics enforced; no automated service mutations or incident auto-resolution.",
+            "timestamp": _iso_utc(now),
+        }
+    )
+    row.status = "running"
+    row.started_at = row.started_at or now
+    row.steps_json = steps_log
+    row.updated_at = now
+    db.commit()
+    db.refresh(row)
+
+    return _execute_incident_investigation_row(
+        db,
+        row=row,
+        project=project,
+        incident=incident,
+        prep=prep,
+        steps_log=steps_log,
+        started_monotonic=started_monotonic,
+    )
+
+
+def mark_investigation_dlq_failed(
+    db: Session,
+    *,
+    investigation_id: str,
+    error_message: str | None = None,
+) -> ScenarioInvestigation | None:
+    """Mark an investigation that landed in the SQS DLQ as failed so the UI stops polling."""
+    row = (
+        db.query(ScenarioInvestigation)
+        .filter(ScenarioInvestigation.id == investigation_id)
+        .first()
+    )
+    if row is None:
+        return None
+    if row.status in ("completed", "failed", "timed_out", "interrupted"):
+        return row
+
+    now = datetime.utcnow()
+    detail = (
+        error_message
+        or "Investigation failed after maximum queue retry attempts and was moved to the dead-letter queue."
+    )
+    steps = list(row.steps_json or [])
+    steps.append(
+        {
+            "step_index": len(steps) + 1,
+            "stage": "dlq_failed",
+            "status": "failed",
+            "title": "Investigation moved to DLQ",
+            "detail": detail,
+            "timestamp": _iso_utc(now),
+        }
+    )
+    row.status = "failed"
+    row.diagnosis_status = "inconclusive"
+    row.error_message = detail
+    row.steps_json = steps
+    row.finished_at = now
+    row.updated_at = now
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def run_incident_investigation_sync(
+    db: Session,
+    *,
+    project: Project,
+    incident: Incident,
+    workflow: str = "agentic",
+    trigger_source: str = "manual",
+) -> ScenarioInvestigation:
+    """Create and execute an auditable investigation for a live incident without auto-resolving it."""
+    enforce_project_daily_investigation_limit(db, project)
+
+    now = datetime.utcnow()
+    started_monotonic = perf_counter()
+    prep = _build_investigation_preparation(
+        db,
+        project=project,
+        incident=incident,
+        workflow=workflow,
+        trigger_source=trigger_source,
+    )
+
+    if prep["resolved_workflow"] != "deterministic" and not prep["llm_ready"]:
+        return _persist_config_failed_row(
+            db,
+            project=project,
+            incident=incident,
+            prep=prep,
+            trigger_source=trigger_source,
+            started_monotonic=started_monotonic,
+            now=now,
+        )
+
+    steps_log: list[dict[str, Any]] = [
+        {
+            "step_index": 1,
+            "stage": "queued",
+            "status": "completed",
+            "title": f"Investigation triggered ({trigger_source})",
+            "detail": f"Evaluating alert for {incident.source} ({incident.priority or 'P2'})",
+            "timestamp": _iso_utc(now),
+        },
+        {
+            "step_index": 2,
+            "stage": "policy_check",
+            "status": "completed",
+            "title": "Agent safety policies loaded",
+            "detail": "Read-only diagnostics enforced; no automated service mutations or incident auto-resolution.",
+            "timestamp": _iso_utc(now),
+        },
+    ]
+
+    row = ScenarioInvestigation(
+        project_id=project.id,
+        incident_id=incident.id,
+        display_id=_next_display_id(db, project.id),
+        scenario_id=incident.monitor_id or f"inc-{incident.id[:8]}",
+        telemetry_source=prep["telemetry_source"],
+        workflow=prep["resolved_workflow"],
+        status="running",
+        initial_incident_json=prep["inc_input"].model_dump(mode="json"),
+        steps_json=steps_log,
+        tool_events_json=[],
+        evidence_json=[],
+        started_at=now,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    return _execute_incident_investigation_row(
+        db,
+        row=row,
+        project=project,
+        incident=incident,
+        prep=prep,
+        steps_log=steps_log,
+        started_monotonic=started_monotonic,
+    )
