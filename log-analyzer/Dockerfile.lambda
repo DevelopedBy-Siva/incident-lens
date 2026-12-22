@@ -1,7 +1,11 @@
 FROM public.ecr.aws/lambda/python:3.11
 
 COPY requirements.txt ${LAMBDA_TASK_ROOT}/requirements.txt
-RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
+COPY constraints-lambda.txt ${LAMBDA_TASK_ROOT}/constraints-lambda.txt
+RUN python -m pip install --no-cache-dir --upgrade pip \
+    && python -m pip install --no-cache-dir \
+        --constraint ${LAMBDA_TASK_ROOT}/constraints-lambda.txt \
+        -r ${LAMBDA_TASK_ROOT}/requirements.txt
 
 COPY app/ ${LAMBDA_TASK_ROOT}/app/
 COPY fixtures/scenarios/ ${LAMBDA_TASK_ROOT}/fixtures/scenarios/
