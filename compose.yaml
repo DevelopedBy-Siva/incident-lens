@@ -159,6 +159,54 @@ services:
       interval: 15s
       timeout: 5s
       retries: 8
+  grafana-mcp:
+    image: grafana/mcp-grafana:2.10.0
+    command:
+      - "-t"
+      - "streamable-http"
+      - "--address"
+      - ":8000"
+      - "--disable-write"
+      - "--allowed-hosts=${GRAFANA_MCP_ALLOWED_HOSTS:-localhost:8000,127.0.0.1:8000,localhost:8002,127.0.0.1:8002,grafana-mcp:8000}"
+    environment:
+      GRAFANA_URL: http://grafana:3000
+      GRAFANA_SERVICE_ACCOUNT_TOKEN: ${GRAFANA_SERVICE_ACCOUNT_TOKEN:-}
+      MCP_GRAFANA_SERVER_TOKEN: ${MCP_GRAFANA_SERVER_TOKEN:-}
+    ports: ["127.0.0.1:${GRAFANA_MCP_PORT:-8002}:8000"]
+    depends_on:
+      grafana: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/8000'"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+    restart: unless-stopped
+    networks: [shopeasy-telemetry]
+  gateway:
+    image: caddy:2.8-alpine
+    volumes:
+      - "./log-server/infra/gateway/Caddyfile:/etc/caddy/Caddyfile:ro"
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8080}:8080"]
+    depends_on:
+      grafana: {condition: service_healthy}
+      grafana-mcp: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/health >/dev/null && wget -qO- http://127.0.0.1:8080/mcp/healthz >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+    networks: [shopeasy-telemetry]
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      gateway: {condition: service_healthy}
+    restart: unless-stopped
+    networks: [shopeasy-telemetry]
 volumes:
   shopeasy-postgres-data:
   shopeasy-redis-data:

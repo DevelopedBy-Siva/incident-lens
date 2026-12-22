@@ -32,6 +32,47 @@ curl -fsS http://localhost:12345/-/ready
 
 Confirm Prometheus target `shopeasy:8001` is `UP`, the **ShopEasy Live Operations** dashboard loads, and Locust is reachable at <http://localhost:8089>. Grafana alert delivery requires a configured project webhook URL and valid webhook secret; a placeholder URL does not verify delivery.
 
+## Connect the hosted IncidentLens app to Grafana and Grafana MCP
+
+The Compose stack starts Grafana, Loki, Prometheus, Tempo, `grafana-mcp`, and a single Caddy `gateway` on loopback port `8080`. The gateway routes:
+
+- `/mcp` and `/mcp/*` → `grafana-mcp:8000` (read-only Streamable HTTP MCP server, with `Host` rewritten internally to `grafana-mcp:8000` so tunnel hostnames work safely without disabling Host validation).
+- `/mcp/healthz` → `grafana-mcp:8000/healthz`.
+- Everything else (`/*`) → `grafana:3000` (UI and direct Grafana/Loki datasource proxy APIs).
+
+1. In the repository-root `.env`, set:
+   - `GRAFANA_SERVICE_ACCOUNT_TOKEN` to a Grafana Viewer/read-only service-account token (`glsa_...`).
+   - `MCP_GRAFANA_SERVER_TOKEN` to a **separate** long random bearer token for callers (AWS IncidentLens).
+   - `INCIDENTLENS_WEBHOOK_URL` to your deployed IncidentLens HTTPS webhook endpoint (for example `https://incident-lens-delta.vercel.app/api/webhooks/grafana/<project-id>?secret=<webhook-secret>`).
+   Keep all values local; never commit or share them.
+2. Start the stack and run the end-to-end check:
+
+   ```sh
+   docker compose up -d
+   ./scripts/verify-local.sh
+   ```
+
+   `verify-local.sh` checks every local service, Prometheus scraping, Loki JSON logs with `trace_id`, Tempo traces, Grafana Loki-proxy auth, and both unauthenticated rejection and authenticated `initialize` + `tools/list` on `http://127.0.0.1:8080/mcp`.
+3. Expose **both** Grafana and `/mcp` through **one** Cloudflare Quick Tunnel:
+
+   ```sh
+   cloudflared tunnel --url http://localhost:8080
+   ```
+
+   Keep the terminal open. The tunnel prints one HTTPS hostname (for example `https://<tunnel-host>`). In the hosted IncidentLens Grafana integration, set:
+   - **Grafana URL:** `https://<tunnel-host>`
+   - **Grafana MCP Endpoint:** `https://<tunnel-host>/mcp`
+   - **Grafana service-account token:** your `GRAFANA_SERVICE_ACCOUNT_TOKEN` (`glsa_...`)
+   - **MCP transport bearer token:** your `MCP_GRAFANA_SERVER_TOKEN`
+
+   If you later switch to a **named Cloudflare Tunnel** so the hostname never changes, set `CLOUDFLARE_TUNNEL_TOKEN` in `.env`, point the tunnel ingress rule in Cloudflare Zero Trust to `http://gateway:8080`, and run:
+
+   ```sh
+   docker compose --profile tunnel up -d cloudflared
+   ```
+
+The MCP server uses Grafana's read-only mode (`--disable-write`). Direct local access remains available at `http://localhost:3001` (Grafana) and `http://localhost:8002` (`grafana-mcp`).
+
 ## Baseline, trigger, and collect evidence
 
 Before a reset or traffic run, confirm `SHOP_DATABASE_URL` resolves to the Compose `shop-db` service (`postgresql+psycopg://shopeasy:shopeasy@shop-db:5432/shopeasy`). The controller refuses destructive `/reset` and `lock_contention` calls against non-local database hosts unless `DEMO_ALLOW_REMOTE_DB=true` is explicitly set. Check `database_host_local` via `GET http://localhost:5010/status` before resetting. Controller reset deletes ShopEasy reservations, payments and orders and restores the seeded inventory values.

@@ -1,6 +1,6 @@
 # Run the unmodified official Grafana MCP server. Curl is added only so
 # Compose can probe its documented /healthz endpoint.
-FROM grafana/mcp-grafana:2.7.0
+FROM grafana/mcp-grafana:2.10.0
 
 USER root
 RUN apt-get update \

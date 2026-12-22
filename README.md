@@ -19,6 +19,7 @@ Responders often need to search several systems before they can explain an alert
 ## What It Does
 
 - Starts an investigation with alert context, metrics, logs, and traces.
+- Runs manual investigations asynchronously through SQS and a Lambda worker, so the API can return while the investigation continues.
 - Uses a LangGraph agent to form hypotheses and request follow-up evidence.
 - Keeps tool access scoped and checks database queries against SQL policies.
 - Links report claims to evidence and validates citations before showing the result.
@@ -36,29 +37,32 @@ Responders often need to search several systems before they can explain an alert
 | Data | PostgreSQL 16, Redis 7 |
 | Web app | React 19 |
 | Local services | Docker Compose |
+| Deployment | AWS ECS/Fargate, Lambda, SQS, ECR, ALB; Vercel |
 
 ## How the Agent Works
 
-<!-- Add the architecture diagram to docs/images/architecture.png when ready. -->
-<!-- ![IncidentLens architecture](docs/images/architecture.png) -->
+```mermaid
+flowchart LR
+    Alerts[Grafana alerts / webhooks] -->|ingest| API[FastAPI on ECS]
+    API -->|store incidents and investigations| DB[(IncidentLens PostgreSQL)]
 
-```text
-Alert
-  |
-  v
-Gather initial context and telemetry
-  |
-  v
-LangGraph agent: plan <-> gather evidence -> update findings
-  |
-  v
-Validate report and citations
-  |
-  v
-API and dashboard
+    Engineer[Engineer] --> Dashboard[Vercel dashboard]
+    Dashboard -->|POST /api/incidents/id/investigate| API
+    API -->|IDs and workflow| Queue[(SQS main queue)]
+    Queue --> Worker[Lambda worker]
+    Queue -->|after max receives| DLQ[(SQS DLQ)]
+
+    Worker -->|load incident and project config| DB
+    Worker --> Agent[LangGraph agent]
+    Agent <-->|request evidence| Tools[Grafana MCP / optional Supabase MCP]
+    Worker -->|progress and validated report| DB
+    Dashboard -->|read investigation state through API| API
+    API -->|investigation state| Dashboard
 ```
 
 The agent starts with available alert and service context, then follows evidence gaps with scoped tools. It can stop when it has enough evidence or reaches its configured limits. Report checks confirm evidence references and apply investigation policy before the result is displayed.
+
+In production, a manual **Investigate** request creates a queued record and publishes its IDs and workflow to SQS. A Lambda worker consumes the message, runs the investigation, and saves progress and results in PostgreSQL; the dashboard reads the updated state through the API. See the [production deployment guide](DEPLOYMENT.md) for the queue, retry, and DLQ configuration.
 
 | Tool source | Agent capabilities |
 | --- | --- |
@@ -121,7 +125,7 @@ Results are from a development-informed synthetic replay, not a production accur
 
 ## Run Locally
 
-You’ll need Docker with Compose and Git. The root Compose stack runs the ShopEasy demo, demo controller, traffic generator, and observability services. It does not start IncidentLens or its frontend.
+You’ll need Docker with Compose. The root Compose stack runs the **ShopEasy demo app**, **demo controller**, **Locust traffic generator**, **telemetry pipeline** (Alloy, Prometheus, Loki, Tempo), **Grafana**, **`grafana-mcp`**, and the unified **Caddy gateway**. It does **not** run `log-analyzer` or `log-analyzer-frontend` — those run separately (or on AWS + Vercel).
 
 1. Create your local environment file:
 
@@ -129,21 +133,38 @@ You’ll need Docker with Compose and Git. The root Compose stack runs the ShopE
    cp .env.example .env
    ```
 
-   Keep `.env` local. Set Grafana admin credentials before sharing the demo.
+   Keep `.env` local. Set `GRAFANA_ADMIN_PASSWORD`, `GRAFANA_SERVICE_ACCOUNT_TOKEN`, `MCP_GRAFANA_SERVER_TOKEN`, and (if sending alerts to a deployed IncidentLens instance) `INCIDENTLENS_WEBHOOK_URL`.
 
-2. Start the services:
+2. Start the local demo and telemetry stack:
 
    ```sh
-   export INCIDENTLENS_GIT_SHA="$(git rev-parse --short HEAD)"
-   if test -n "$(git status --porcelain)"; then
-     export INCIDENTLENS_GIT_DIRTY=true
-   else
-     export INCIDENTLENS_GIT_DIRTY=false
-   fi
    docker compose up --build -d
    ```
 
-ShopEasy is at `http://localhost:8001`, the demo controller is at `http://localhost:5010`, Locust is at `http://localhost:8089`, and Grafana is at `http://localhost:3001`. IncidentLens and its frontend run separately.
+| Service | Local URL |
+| --- | --- |
+| ShopEasy demo app | `http://localhost:8001` |
+| Demo controller | `http://localhost:5010` |
+| Locust load generator | `http://localhost:8089` |
+| Grafana UI | `http://localhost:3001` |
+| Grafana MCP (direct) | `http://localhost:8002` |
+| Unified gateway (Grafana + `/mcp`) | `http://localhost:8080` |
+
+To connect a hosted IncidentLens instance to this local stack, expose the gateway through **one** Cloudflare Tunnel:
+
+```sh
+cloudflared tunnel --url http://localhost:8080
+```
+
+Configure IncidentLens with `https://<tunnel-host>` as **Grafana URL** and `https://<tunnel-host>/mcp` as **Grafana MCP Endpoint**. For named tunnels and full fault-injection steps, see [demo-controller/RUNBOOK.md](demo-controller/RUNBOOK.md).
+
+`log-analyzer` and `log-analyzer-frontend` are run separately outside the root Compose stack (see [Deployment](#deployment) for the AWS/Vercel setup).
+
+## Deployment
+
+The production setup runs the FastAPI service on ECS Fargate, queues investigations through SQS, and processes them with a Lambda worker. The React frontend is hosted on Vercel and proxies `/api/*` requests to the API. GitHub Actions tests changes and publishes API and worker images to ECR; ECS and Lambda releases are selected separately after publication.
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for the AWS resources, runtime configuration, queue and retry behavior, GitHub Actions release flow, Vercel routing, and troubleshooting steps. The deployment guide also documents the current ALB TLS limitation.
 
 ## Use and Verify
 
@@ -180,6 +201,7 @@ cd log-analyzer && .venv/bin/python evals/run_benchmark.py \
 ```text
 incident-lens/
 ├── compose.yaml                 # Local services
+├── DEPLOYMENT.md                # AWS, queue, image release, and Vercel deployment guide
 ├── log-analyzer/
 │   ├── app/                     # API, agent, tools, and report checks
 │   ├── evals/                   # Agent benchmark and saved results

@@ -1,0 +1,24 @@
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	handle /mcp/healthz {
+		rewrite * /healthz
+		reverse_proxy grafana-mcp:8000 {
+			header_up Host grafana-mcp:8000
+		}
+	}
+
+	handle /mcp* {
+		reverse_proxy grafana-mcp:8000 {
+			header_up Host grafana-mcp:8000
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy grafana:3000
+	}
+}
