@@ -43,28 +43,18 @@ def test_dockerfile_and_dockerignore_isolate_eval_references_and_gpu_deps():
     assert "COPY main.py ." in controller_dockerfile
 
 
-def test_deployment_workflow_enforces_safety_and_rollback():
-    deploy_wf = (REPO_ROOT / ".github" / "workflows" / "deploy-log-analyzer.yml").read_text(
+def test_log_analyzer_workflow_runs_backend_tests_and_builds_image_without_deploying():
+    ci_wf = (REPO_ROOT / ".github" / "workflows" / "log-analyzer-ci.yml").read_text(
         encoding="utf-8"
     )
-    assert "backend-ci:" in deploy_wf
-    assert "frontend-ci:" in deploy_wf
-    assert "docker-build:" in deploy_wf
-    assert "needs: [backend-ci, frontend-ci, docker-build]" in deploy_wf
-    assert "--exclude='log-analyzer/fixtures/evaluations'" in deploy_wf
-    assert "--exclude='log-analyzer/app/evaluation'" in deploy_wf
-    assert "http://localhost:8000/ready" in deploy_wf
-    assert "http://localhost:8000/scenarios" in deploy_wf
-    assert "Rolled back to" in deploy_wf
-    assert "MAX_CONCURRENT_INVESTIGATIONS" in deploy_wf
-    assert "GLOBAL_INVESTIGATION_RATE_LIMIT_PER_MINUTE" in deploy_wf
-    assert "TRUST_PROXY_HEADERS" in deploy_wf
-    assert "DATADOG" not in deploy_wf.upper()
-    assert "LANGSMITH_API_KEY" in deploy_wf
-
-    shopeasy_wf = (REPO_ROOT / ".github" / "workflows" / "shopeasy-ci.yml").read_text(encoding="utf-8")
-    assert "log-server/tests" in shopeasy_wf
-    assert "demo-controller" in shopeasy_wf
+    assert "Run backend tests" in ci_wf
+    assert "python -m pytest -v" in ci_wf
+    assert "docker build" in ci_wf
+    assert "Verify image contents" in ci_wf
+    assert "deploy:" not in ci_wf
+    assert "EC2_" not in ci_wf
+    assert not (REPO_ROOT / ".github" / "workflows" / "deploy-log-analyzer.yml").exists()
+    assert not (REPO_ROOT / ".github" / "workflows" / "shopeasy-ci.yml").exists()
 
 
 def test_vercel_spa_rewrites_and_readme_sections_present():
@@ -74,12 +64,12 @@ def test_vercel_spa_rewrites_and_readme_sections_present():
 
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for heading in (
-        "## Architecture",
-        "## Investigation flow",
-        "## Security and reliability boundaries",
-        "## Evaluation and limitations",
-        "## Local demo",
-        "## Verification",
+        "## Why IncidentLens",
+        "## What It Does",
+        "## Tech Stack",
+        "## How the Agent Works",
+        "## Evaluation",
+        "## Run Locally",
+        "## Use and Verify",
     ):
         assert heading in readme
-    assert "diagnostic_scenarios.csv" in readme
