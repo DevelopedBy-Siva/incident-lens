@@ -124,7 +124,7 @@ class GrafanaLiveProvider:
         self._incident = incident
         self._config = grafana_config
         self._connector_factory = connector_factory
-        self.available_sources = set(available_sources or {"logs"})
+        self.available_sources = set({"logs"} if available_sources is None else available_sources)
         self.last_query: str | None = None
         self.scenario_id = f"live-{incident.incident_id}"
         self.title = f"Live Grafana Investigation: {incident.source}"
@@ -147,7 +147,10 @@ class GrafanaLiveProvider:
         return source.strip().lower() not in self.available_sources
 
     def is_metric_unavailable(self, _service: str, _metric: str) -> bool:
-        return True
+        # Live metrics are queried through the authorized Grafana MCP wrapper.
+        # Reflect the configured/discovered capability instead of treating the
+        # live provider as logs-only (which hid query_prometheus from the agent).
+        return "metrics" not in self.available_sources
 
     def query_logs(
         self,

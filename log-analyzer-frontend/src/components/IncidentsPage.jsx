@@ -5,11 +5,11 @@ import { useAppData } from "../data/AppDataContext";
 import { incidentSeverityPalette, incidentStatusClass } from "../utils/incidentStatus";
 import {
   Activity,
-  AlertCircle,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  CircleDot,
   Loader2,
   RefreshCw,
   Search,
@@ -109,7 +109,6 @@ function IncidentsPage() {
     all: incidents.length,
   }), [incidents]);
 
-  const activeIncidents = counts.open + counts.investigating;
   const weeklyBuckets = useMemo(() => buildWeeklySeverityBuckets(incidents), [incidents]);
   const maxWeeklyCount = Math.max(1, ...weeklyBuckets.map((bucket) => bucket.total));
 
@@ -174,7 +173,7 @@ function IncidentsPage() {
           <SummaryCard
             label="Open now"
             value={counts.open}
-            icon={AlertCircle}
+            icon={CircleDot}
             tone={counts.open > 0 ? "text-amber-200" : "text-neutral-100"}
           />
           <SummaryCard
@@ -207,12 +206,26 @@ function IncidentsPage() {
                 <div
                   key={bucket.label}
                   tabIndex={0}
-                  aria-label={`${bucket.label}: ${bucket.total} incidents`}
+                  aria-label={`${bucket.label}: ${bucket.total} ${bucket.total === 1 ? "incident" : "incidents"}; Critical ${bucket.P1}, High ${bucket.P2}, Medium ${bucket.P3}, Low ${bucket.P4}`}
                   className="group relative flex h-full min-w-0 flex-col justify-end outline-none focus-visible:z-10"
                 >
-                  <span className="pointer-events-none absolute bottom-[calc(100%+4px)] left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-google-border bg-neutral-900 px-2 py-1 text-[10px] font-medium text-neutral-100 opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
-                    {bucket.total} {bucket.total === 1 ? "incident" : "incidents"}
-                  </span>
+                  <div
+                    role="tooltip"
+                    className="pointer-events-none absolute bottom-[calc(100%+4px)] left-1/2 z-20 w-32 -translate-x-1/2 rounded-md border border-google-border bg-neutral-900 px-2.5 py-2 text-[10px] text-neutral-100 opacity-0 shadow-lg transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                  >
+                    <div className="mb-1 border-b border-google-border pb-1 font-medium">
+                      {bucket.label}: {bucket.total} {bucket.total === 1 ? "incident" : "incidents"}
+                    </div>
+                    {["P1", "P2", "P3", "P4"].map((severity) => (
+                      <div key={severity} className="flex items-center justify-between gap-2 py-0.5">
+                        <span className="inline-flex items-center gap-1.5 text-neutral-300">
+                          <i className={`h-1.5 w-1.5 rounded-full ${SEVERITY_STYLE[severity].dot}`} />
+                          {SEVERITY_STYLE[severity].label}
+                        </span>
+                        <span className="font-mono tabular-nums">{bucket[severity]}</span>
+                      </div>
+                    ))}
+                  </div>
                   <span className="mb-1 h-3 text-center text-[9px] tabular-nums text-neutral-500">
                     {bucket.total || ""}
                   </span>
@@ -344,7 +357,7 @@ function IncidentsPage() {
                       <th scope="col" className="px-3 py-3 font-medium">Severity</th>
                       <th scope="col" className="px-3 py-3 font-medium">Status</th>
                       <th scope="col" className="px-3 py-3 font-medium">Service</th>
-                      <th scope="col" className="px-3 py-3 text-right font-medium">Events</th>
+                      <th scope="col" className="px-3 py-3 text-right font-medium">Alert events</th>
                       <th scope="col" className="px-4 py-3 text-right font-medium">First seen</th>
                       <th scope="col" className="w-8 px-2 py-3"><span className="sr-only">Open</span></th>
                     </tr>
@@ -352,7 +365,7 @@ function IncidentsPage() {
                   <tbody className="divide-y divide-google-border/70">
                     {pageIncidents.map((incident) => {
                       const severity = SEVERITY_STYLE[incident.priority] || SEVERITY_STYLE.P3;
-                      const eventCount = Number(incident.count || 1);
+                      const eventCount = Number(incident.alert_event_count ?? incident.count ?? 0);
                       return (
                         <tr
                           key={incident.id}
@@ -370,7 +383,7 @@ function IncidentsPage() {
                         >
                           <td className="max-w-[27rem] px-4 py-3.5">
                             <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                              <span className="text-sm font-medium text-neutral-100 group-hover:text-white">{incident.title}</span>
+                              <span className="text-sm font-normal text-neutral-100 group-hover:text-white">{incident.title}</span>
                               <span className="font-mono text-[10px] text-neutral-600">{incident.display_id}</span>
                             </span>
                             {incidentSubtitle(incident) && (
@@ -408,7 +421,6 @@ function IncidentsPage() {
               <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-google-border px-4 py-3 text-[11px] text-neutral-500">
                 <span>
                   Showing {(currentPage - 1) * PAGE_SIZE + 1}–{Math.min(currentPage * PAGE_SIZE, filteredIncidents.length)} of {filteredIncidents.length} incidents
-                  {activeIncidents > 0 ? ` · ${activeIncidents} active` : ""}
                 </span>
               </footer>
             </>

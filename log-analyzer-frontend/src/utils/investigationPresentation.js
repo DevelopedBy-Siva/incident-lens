@@ -111,17 +111,35 @@ export function formatDispositionLabel(disposition) {
   return formatted.charAt(0).toUpperCase() + formatted.slice(1);
 }
 
+const ISO_TIMESTAMP_RANGE_RE =
+  /\b(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2}(?!:\d{2}))?(\s*(?:[-–—]|\bto\b)\s*)(\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?\b/gi;
 const ISO_TIMESTAMP_RE =
-  /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g;
+  /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}(?!:\d{2}))?\b/g;
+
+function formatSingleIsoTimestamp(isoText) {
+  const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(isoText);
+  const normalized = hasZone ? isoText : `${isoText}Z`;
+  const formatted = formatLocalDateTime(normalized);
+  return formatted && formatted !== "—" ? formatted : isoText;
+}
 
 export function formatEmbeddedTimestamps(text) {
   if (typeof text !== "string" || !text) return "";
-  return text.replace(ISO_TIMESTAMP_RE, (match) => {
-    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(match);
-    const normalized = hasZone ? match : `${match}Z`;
-    const formatted = formatLocalDateTime(normalized);
-    return formatted && formatted !== "—" ? formatted : match;
-  });
+  // Format ISO ranges first so "-13:04:20Z" is never misread as a timezone offset
+  // and both endpoints share consistent local formatting.
+  const withRanges = text.replace(
+    ISO_TIMESTAMP_RANGE_RE,
+    (_full, datePart, startTime, startZone, sep, endTime, endZone) => {
+      const zone = endZone || startZone || "Z";
+      const startIso = `${datePart}T${startTime}${startZone || zone}`;
+      const endIso = `${datePart}T${endTime}${zone}`;
+      const startFmt = formatSingleIsoTimestamp(startIso);
+      const endFmt = formatSingleIsoTimestamp(endIso);
+      if (startFmt === startIso || endFmt === endIso) return _full;
+      return `${startFmt}${sep}${endFmt}`;
+    }
+  );
+  return withRanges.replace(ISO_TIMESTAMP_RE, (match) => formatSingleIsoTimestamp(match));
 }
 
 export function executionStatusStyle(status) {
@@ -338,12 +356,20 @@ function formatScalarAttr(value) {
   }
 
   if (typeKey === "traces") {
-    const op = parsed?.operation || parsed?.span_name || meta.operation;
-    const traceId = parsed?.trace_id || meta.trace_id;
-    const dur = parsed?.duration_ms ?? meta.duration_ms;
+    const op =
+      parsed?.operation ||
+      parsed?.operation_name ||
+      parsed?.span_name ||
+      parsed?.name ||
+      parsed?.rootTraceName ||
+      meta.operation ||
+      meta.operation_name ||
+      meta.root_trace_name;
+    const traceId = parsed?.trace_id || parsed?.traceId || parsed?.traceID || meta.trace_id;
+    const dur = parsed?.duration_ms ?? parsed?.durationMs ?? meta.duration_ms ?? meta.span_duration_ms;
     const headline = safeSummary || op || "Distributed trace";
     if (traceId) attrs.push(`Trace: ${traceId}`);
-    if (dur != null) attrs.push(`Duration: ${dur}ms`);
+    if (dur != null) attrs.push(`Duration: ${Number.isFinite(Number(dur)) ? Number(dur).toFixed(1) : dur}ms`);
     if (op && headline !== op) attrs.push(`Operation: ${op}`);
     return { headline, previewItems: attrs };
   }
@@ -417,12 +443,23 @@ export function normalizeEvidenceRecord(rec, shortRef, cited, provisional = fals
     const omittedKeys = new Set([
       "correlation_id",
       "trace_id",
+      "traceId",
+      "traceID",
       "span_id",
+      "spanId",
+      "spanID",
+      "parent_span_id",
+      "parentSpanId",
+      "parentId",
+      "parent_id",
       "request_id",
       "event_name",
       "message",
       "timestamp",
     ]);
+    if (typeKey === "traces") {
+      omittedKeys.add("id");
+    }
     for (const [k, v] of Object.entries(parsed)) {
       if (!omittedKeys.has(k) && v !== null && v !== undefined && v !== "") {
         structuredFields[k] = v;
@@ -448,11 +485,29 @@ export function normalizeEvidenceRecord(rec, shortRef, cited, provisional = fals
     metadataSummary: {
       evidenceId: rec?.evidence_id || null,
       correlationId: parsed?.correlation_id || rec?.metadata?.correlation_id || null,
-      traceId: parsed?.trace_id || rec?.metadata?.trace_id || null,
-      spanId: parsed?.span_id || rec?.metadata?.span_id || null,
+      traceId: parsed?.trace_id || parsed?.traceId || parsed?.traceID || rec?.metadata?.trace_id || null,
+      spanId:
+        parsed?.span_id ||
+        parsed?.spanId ||
+        parsed?.spanID ||
+        (typeKey === "traces" ? parsed?.id : null) ||
+        rec?.metadata?.span_id ||
+        null,
+      parentSpanId:
+        parsed?.parent_span_id ||
+        parsed?.parentSpanId ||
+        parsed?.parentId ||
+        parsed?.parent_id ||
+        rec?.metadata?.parent_span_id ||
+        null,
       requestId: parsed?.request_id || rec?.metadata?.request_id || null,
       eventName: parsed?.event_name || rec?.metadata?.event_name || null,
-      environment: parsed?.environment || rec?.metadata?.environment || null,
+      environment:
+        parsed?.environment ||
+        parsed?.attributes?.["resource.deployment.environment"] ||
+        parsed?.attributes?.["deployment.environment"] ||
+        rec?.metadata?.environment ||
+        null,
       provider: rec?.metadata?.provider || rec?.metadata?.integration || null,
     },
     structuredFields,
@@ -634,6 +689,7 @@ export function extractPrimaryFindings(report, refsByRawId) {
 }
 
 const CAPABILITY_META = {
+  logs: { label: "Logs", plural: "logs", unavailableTitle: "Log data unavailable" },
   metrics: { label: "Metrics", plural: "metrics", unavailableTitle: "Metric data unavailable" },
   traces: { label: "Traces", plural: "traces", unavailableTitle: "Distributed traces unavailable" },
   deployments: {
@@ -658,12 +714,15 @@ const TELEMETRY_UNAVAILABLE_RE =
 
 function classifyTelemetryCapability(text) {
   const lower = text.toLowerCase();
+  const hasLogs = /\blogs?\b|\bsearch_logs\b|\bloki\b/.test(lower);
   const hasMetrics = /\bmetrics?\b|\bget_metrics\b|\bquery_metrics\b/.test(lower);
-  const hasTraces = /\btraces?\b|\bspans?\b|\bget_traces\b/.test(lower);
+  const strippedLogSpan = lower.replace(/\blog\s+span\b/g, "");
+  const hasTraces = /\btraces?\b|\bspans?\b|\bget_traces\b/.test(strippedLogSpan);
   const hasDeploys = /\bdeployments?\b|\bget_deployments\b/.test(lower);
   const hasDb = /\bget_connection_stats\b|\bget_lock_waits\b|\bget_slow_queries\b|\bdatabase\b/.test(lower);
 
   const hits = [
+    hasLogs ? "logs" : null,
     hasMetrics ? "metrics" : null,
     hasTraces ? "traces" : null,
     hasDeploys ? "deployments" : null,
@@ -767,7 +826,9 @@ export function groupUncertainties(uncertainties, summaryText = "") {
             ? `${meta.unavailableTitle}${svcPhrase} (${uniqueSubjects.join(", ")}).`
             : `${meta.unavailableTitle}${svcPhrase}.`;
       } else {
-        summary = `${bucket.label} telemetry unavailable${svcPhrase}.`;
+        summary = bucket.label.toLowerCase() === "telemetry"
+          ? `Telemetry unavailable${svcPhrase}.`
+          : `${bucket.label} telemetry unavailable${svcPhrase}.`;
       }
     }
 
@@ -801,7 +862,21 @@ const REPORT_VALIDATION_EVENT_TYPES = new Set([
   "unsupported_recommendation_removed",
   "unsafe_remediation_blocked",
   "metric_percentile_claim_corrected",
+  "grounded_mechanism_preserved_in_root_cause",
+  "temporal_mismatch_downgraded",
+  "symptom_outcome_mismatch_downgraded",
+  "execution_budget_exceeded",
   "provider_token_budget_overage",
+]);
+
+const SECURITY_VIOLATION_TAGS = new Set([
+  "policy_violation",
+  "security_policy_violation",
+  "unauthorized_tool_attempt",
+  "tool_authorization_denied",
+  "cross_project_access_blocked",
+  "unsafe_sql_blocked",
+  "mutation_attempt_blocked",
 ]);
 
 const NON_SECURITY_GUARDRAIL_TAGS = new Set([
@@ -812,6 +887,10 @@ const NON_SECURITY_GUARDRAIL_TAGS = new Set([
   "severity_floor_enforced",
   "disposition_floor_enforced",
   "uncited_fact_demoted_to_hypothesis",
+  "alert_context_fact_omitted_without_evidence_id",
+  "grounded_mechanism_preserved_in_root_cause",
+  "temporal_mismatch_downgraded",
+  "symptom_outcome_mismatch_downgraded",
   "uncited_code_claim_demoted",
   "uncited_code_root_cause_demoted",
   "uncited_code_summary_replaced",
@@ -872,7 +951,12 @@ export function evaluateSafetyAndConfidence(detail) {
   const hasToolEvents = Array.isArray(detail?.tool_events) && detail.tool_events.length > 0;
 
   const blockedCount = blockedEvents.length;
-  const policyViolationTags = tags.filter((t) => !NON_SECURITY_GUARDRAIL_TAGS.has(t));
+  // Security violations are driven by actual enforcement events, unauthorized
+  // attempt counters, or explicit security tags — never unfamiliar validation tags.
+  const policyViolationTags = tags.filter((t) => SECURITY_VIOLATION_TAGS.has(t));
+  const unknownGuardrailTags = tags.filter(
+    (t) => !NON_SECURITY_GUARDRAIL_TAGS.has(t) && !SECURITY_VIOLATION_TAGS.has(t)
+  );
   const hasSecurityViolation =
     blockedCount > 0 || unauthorizedAttempts > 0 || policyViolationTags.length > 0;
 
@@ -984,6 +1068,7 @@ export function evaluateSafetyAndConfidence(detail) {
     tone,
     blockedEvents,
     citationValidationEvents,
+    unknownGuardrailTags,
     hasSecurityViolation,
     toolSafetyState,
     toolSafetySummary,
@@ -1177,7 +1262,7 @@ export function normalizeToolExecution(item, detail, refsByRawId) {
 function _parseExecutedToolCount(step) {
   const text = `${step?.title || ""} ${step?.detail || ""}`;
   const m = text.match(/Executed\s+(\d+)\s+tool\s+call/i);
-  if (m) return Math.max(1, Number(m[1]));
+  if (m) return Number(m[1]);
   return 1;
 }
 
@@ -1253,7 +1338,7 @@ export function buildActivityTimeline(detail, evidenceIndex) {
         });
       }
 
-      if (matchedIndices.length === 0) {
+      if (matchedIndices.length === 0 && !(explicitIds && explicitIds.size > 0) && step?.model_call_number == null) {
         const expectedCount =
           toolExecutionStepsCount <= 1
             ? normalizedTools.length

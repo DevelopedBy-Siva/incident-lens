@@ -365,6 +365,7 @@ def test_bounded_report_repair_recovers_from_truncated_json_without_rerunning_to
         settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-3.5-lightning-30b-a3b", api_key="nvapi-test"),
         chat_model=fake_model,
         on_event=events.append,
+        prefetch_baseline=False,
     )
 
     assert report.execution_status == ExecutionStatus.COMPLETED
@@ -376,12 +377,12 @@ def test_bounded_report_repair_recovers_from_truncated_json_without_rerunning_to
     assert "ev-log-0106" in report.supporting_evidence_ids
     assert fake_model.calls == 3
     assert len(tool_calls_seen) == 1  # Finalization did not rerun tool execution
-    assert "EVIDENCE_DIGEST" in fake_model.captured_prompts[2]
+    assert "<untrusted_evidence" in fake_model.captured_prompts[2]
     assert not any(event.get("type") == "report_repair" for event in events)
     assert report.metrics.total_tokens == 2000 + 2848 + 930
 
 
-def test_finalization_reserves_budget_for_repair_within_30k_limit():
+def test_low_evidence_context_budget_allows_followup_within_30k_limit():
     scenario = load_scenario("ecom-checkout-500-01")
     scenario.is_source_unavailable = lambda src: src != "logs"  # type: ignore[method-assign]
 
@@ -412,7 +413,7 @@ def test_finalization_reserves_budget_for_repair_within_30k_limit():
                             "query": "ERROR",
                         },
                     }],
-                    # Leaves 3200 tokens (< 2656 + est_input), triggering finalize_without_tools cleanly
+                    # Leaves 3200 tokens; a bounded follow-up can still run within the total cap.
                     usage_metadata={"input_tokens": 25000, "output_tokens": 1800, "total_tokens": 26800},
                 )
             else:
@@ -441,7 +442,7 @@ def test_finalization_reserves_budget_for_repair_within_30k_limit():
     )
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.metrics.total_tokens <= 30_000
-    assert fake_model.had_tools_on_call == [True, False]
+    assert fake_model.had_tools_on_call == [True, True]
 
 
 def test_parse_model_report_truncated_outer_ignores_inner_remediation_dict():
@@ -454,43 +455,4 @@ def test_parse_model_report_truncated_outer_ignores_inner_remediation_dict():
     )
     with pytest.raises(ValueError, match="truncated JSON investigation report"):
         _parse_model_report(truncated)
-
-
-def test_compact_messages_for_llm_finalization_pass4_stubs_tool_messages():
-    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-    from app.serving.agentic_investigator import _compact_messages_for_llm, _estimate_messages_tokens
-
-    huge_record = {
-        "evidence_id": "ev-001",
-        "timestamp": "2026-12-16T02:47:01Z",
-        "data": {"message": "payment upstream timeout " * 40, "correlation_id": "corr-1"},
-    }
-    tool_payload = json.dumps(
-        {
-            "call_id": "tc-1",
-            "tool_name": "search_logs",
-            "status": "ok",
-            "output": {
-                "count": 20,
-                "returned_count": 20,
-                "matches_retrieved": 34,
-                "records": [huge_record, huge_record],
-                "evidence_groups": [{"group_id": "grp-1", "observed_count": 20}],
-            },
-        }
-    )
-    msgs = [
-        SystemMessage(content="System rules " * 80),
-        HumanMessage(content="INITIAL INCIDENT\n\nAVAILABLE TOOLS:\n- search_logs: big doc\n\nTELEMETRY & SCOPE BOUNDARIES:\n- ok"),
-        AIMessage(content="", tool_calls=[{"id": "tc-1", "name": "search_logs", "args": {"service": "checkout"}}]),
-        ToolMessage(tool_call_id="tc-1", content=tool_payload),
-    ]
-    compacted = _compact_messages_for_llm(msgs, target_max_tokens=400, tools=None)
-    compacted_tool = [m for m in compacted if isinstance(m, ToolMessage)][0]
-    parsed = json.loads(compacted_tool.content)
-    assert parsed["status"] == "ok"
-    assert parsed["output"]["matches_retrieved"] == 34
-    assert parsed["output"]["records"] == []
-    assert "evidence_groups" not in parsed["output"]
-    assert _estimate_messages_tokens(compacted, tools=None) < _estimate_messages_tokens(msgs, tools=None)
 

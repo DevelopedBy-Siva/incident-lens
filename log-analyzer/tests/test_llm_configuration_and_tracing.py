@@ -11,10 +11,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
-from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from app.serving.investigation_state import InvestigationState, create_initial_state
 from app.shared import langsmith as langsmith_mod
 from app.shared import llm as llm_mod
 from app.shared.incident_policy import POLICY_VERSION
@@ -229,70 +227,6 @@ def test_shared_schemas_separate_execution_and_diagnosis_statuses():
     }
 
 
-def test_minimal_langgraph_investigation_state_compiles_and_updates():
-    incident = _synthetic_incident()
-    ev = EvidenceRecord(
-        evidence_id="ev-seed-1",
-        source_type="log",
-        source=incident.source,
-        summary="Seed sample log",
-        content=incident.sample_lines[0],
-    )
-    initial = create_initial_state(
-        incident,
-        investigation_id="inv-graph-1",
-        messages=[HumanMessage(content="Start investigation")],
-        initial_evidence=[ev],
-    )
-
-    def record_step(state: InvestigationState) -> dict:
-        tool_res = ToolResult(
-            call_id="call-1",
-            tool_name="collect_logs",
-            success=True,
-            evidence_ids=["ev-tool-1"],
-        )
-        new_ev = EvidenceRecord(
-            evidence_id="ev-tool-1",
-            source_type="log",
-            source=state["incident"].source,
-            summary="Follow-up log",
-            content=state["incident"].sample_lines[1],
-        )
-        return {
-            "messages": [AIMessage(content="Collected evidence")],
-            "retrieved_evidence": [new_ev],
-            "tool_history": [tool_res],
-            "tool_call_count": state["tool_call_count"] + 1,
-            "model_call_count": state["model_call_count"] + 1,
-            "execution_status": ExecutionStatus.COMPLETED,
-        }
-
-    graph = StateGraph(InvestigationState)
-    graph.add_node("record_step", record_step)
-    graph.add_edge(START, "record_step")
-    graph.add_edge("record_step", END)
-    compiled = graph.compile()
-
-    config = langsmith_mod.langsmith_run_config(
-        investigation_id=initial["investigation_id"],
-        workflow_name="state_smoke",
-        model_name="gpt-4o-mini",
-        model_provider="openai",
-    )
-    final_state = compiled.invoke(initial, config=config)
-
-    assert final_state["investigation_id"] == "inv-graph-1"
-    assert final_state["execution_status"] == ExecutionStatus.COMPLETED
-    assert final_state["tool_call_count"] == 1
-    assert final_state["model_call_count"] == 1
-    assert [e.evidence_id for e in final_state["retrieved_evidence"]] == [
-        "ev-seed-1",
-        "ev-tool-1",
-    ]
-    assert len(final_state["tool_history"]) == 1
-    assert len(final_state["messages"]) == 2
-    assert final_state["final_report"] is None
 
 
 def test_langsmith_metadata_sanitization_and_workflow_tracing():

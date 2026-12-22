@@ -162,31 +162,60 @@ function IncidentDetailPage() {
   const incidentInvestigations = incident.investigations || [];
   const timelineItems = incident.alert_timeline || [];
   const latestMetric = incident.latest_metric || {};
+  const firingMetric = incident.firing_metric || {};
+  const firstFiringEvent = [...timelineItems].reverse().find((item) =>
+    ["firing", "alert"].includes(String(item.alert_state || "").toLowerCase())
+  );
+  const displayFiringMetric = Object.keys(firingMetric).length
+    ? firingMetric
+    : firstFiringEvent
+      ? {
+          name: firstFiringEvent.metric_name,
+          unit: firstFiringEvent.metric_unit,
+          value: firstFiringEvent.observed_value,
+          comparator: firstFiringEvent.comparator,
+          threshold: firstFiringEvent.threshold,
+          received_at: firstFiringEvent.received_at,
+        }
+      : {};
+  const recoveryEvent = timelineItems.find((item) =>
+    ["resolved", "recovered"].includes(String(item.alert_state || "").toLowerCase())
+  );
+  const recoveryAt = recoveryEvent?.ends_at || null;
+  const firingObservations = timelineItems
+    .filter((item) => ["firing", "alert"].includes(String(item.alert_state || "").toLowerCase()))
+    .map((item) => ({ item, value: Number.parseFloat(item.observed_value) }))
+    .filter((entry) => Number.isFinite(entry.value));
+  const peakFiringObservation = firingObservations.reduce(
+    (peak, entry) => (!peak || entry.value > peak.value ? entry : peak),
+    null
+  );
   const alertSeries = timelineItems
+    .slice()
+    .reverse()
     .map((item, index) => {
       const value = Number.parseFloat(item.observed_value);
       const threshold = Number.parseFloat(item.threshold);
-      const timestamp = item.received_at || item.triggered_at;
+      const timestamp = item.received_at;
       return {
         item,
         index,
         value,
         threshold,
         timestamp,
-        time: timestamp ? new Date(timestamp).getTime() : Number.NaN,
       };
     })
-    .filter((point) => Number.isFinite(point.value))
-    .sort((a, b) => {
-      if (Number.isFinite(a.time) && Number.isFinite(b.time)) return a.time - b.time;
-      return a.index - b.index;
-    });
+    .filter((point) => Number.isFinite(point.value));
   const chartValues = alertSeries.map((point) => point.value);
+  const chartThreshold = Number.parseFloat(latestMetric.threshold ?? displayFiringMetric.threshold);
+  if (Number.isFinite(chartThreshold) && (chartThreshold >= 0 || chartValues.some((value) => value < 0))) {
+    chartValues.push(chartThreshold);
+  }
   const chartMin = chartValues.length ? Math.min(...chartValues) : 0;
   const chartMax = chartValues.length ? Math.max(...chartValues) : 1;
   const chartPadding = chartMax === chartMin ? Math.max(Math.abs(chartMax) * 0.1, 1) : (chartMax - chartMin) * 0.12;
-  const chartLow = chartMin - chartPadding;
-  const chartHigh = chartMax + chartPadding;
+  const chartLow = chartMin >= 0 ? 0 : chartMin - chartPadding;
+  const chartHigh = chartMax === chartMin ? chartMax + chartPadding : chartMax + chartPadding;
   const chartX = (index) =>
     alertSeries.length < 2 ? 500 : 34 + (index / (alertSeries.length - 1)) * 932;
   const chartY = (value) => 132 - ((value - chartLow) / (chartHigh - chartLow)) * 104;
@@ -208,14 +237,30 @@ function IncidentDetailPage() {
   const chartAreaPath = chartPoints.length
     ? `${chartPath} L${chartPoints[chartPoints.length - 1].x},140 L${chartPoints[0].x},140 Z`
     : "";
-
-  const detectedLabel = formatLocalDateTime(incident.first_seen);
+  const detectionTime = timelineItems.length
+    ? timelineItems.find((item) => item.starts_at)?.starts_at
+    : incident.first_seen;
+  const detectedLabel = detectionTime ? formatLocalDateTime(detectionTime) : "Unavailable";
   const latestMetricValue = formatMetricValue(latestMetric.value, latestMetric.unit);
-  const thresholdValue = formatMetricValue(latestMetric.threshold, latestMetric.unit);
+  const firingMetricValue = formatMetricValue(displayFiringMetric.value, displayFiringMetric.unit);
+  const thresholdValue = formatMetricValue(displayFiringMetric.threshold, displayFiringMetric.unit);
   const alertCondition =
     incident.detection_rule || incident.alert_summary || "Not provided by the alert source";
+  const alertConditionLabel =
+    displayFiringMetric.name && thresholdValue !== null
+      ? `${displayFiringMetric.name} ${displayFiringMetric.comparator || ""} ${thresholdValue}`.trim()
+      : alertCondition;
+  const alertStateLabel =
+    String(incident.alert_state || "").toLowerCase() === "resolved"
+      ? "Alert recovered"
+      : incident.alert_state
+        ? `Alert ${String(incident.alert_state).toLowerCase()}`
+        : "Alert state unavailable";
 
   const isResolved = ["resolved", "closed"].includes(incident.status);
+  const incidentBadgeClass = isResolved
+    ? "border-sky-400/25 bg-sky-400/10 text-sky-300"
+    : incidentStatusClass(incident.status);
   const visibleInvestigations = showAllRuns
     ? incidentInvestigations
     : incidentInvestigations.slice(0, RECENT_INVESTIGATIONS_LIMIT);
@@ -279,8 +324,11 @@ function IncidentDetailPage() {
                 <span className={`rounded-full border px-2.5 py-0.5 font-medium ${sev.badge}`}>
                   {sev.label}
                 </span>
-                <span className={`rounded-full border px-2.5 py-0.5 font-medium capitalize ${incidentStatusClass(incident.status)}`}>
-                  {incident.status}
+                <span className={`rounded-full border px-2.5 py-0.5 font-medium ${alertStateClass(incident.alert_state)}`}>
+                  {alertStateLabel}
+                </span>
+                <span className={`rounded-full border px-2.5 py-0.5 font-medium capitalize ${incidentBadgeClass}`}>
+                  Incident: {incident.status}
                 </span>
               </div>
             </div>
@@ -291,7 +339,13 @@ function IncidentDetailPage() {
                   {incident.title}
                 </h1>
                 <p className="text-xs text-neutral-400">
-                  Service: <span className="text-neutral-200">{incident.source}</span>
+                  Service: <span className="text-neutral-200">{incident.telemetry_service || incident.source}</span>
+                  {incident.application_operation && (
+                    <span> · operation: <span className="text-neutral-200">{incident.application_operation}</span></span>
+                  )}
+                  {incident.alert_service_label && incident.alert_service_label !== incident.telemetry_service && (
+                    <span> · alert label: <span className="text-neutral-200">{incident.alert_service_label}</span></span>
+                  )}
                 </p>
               </div>
 
@@ -301,7 +355,7 @@ function IncidentDetailPage() {
                   onClick={handleTrigger}
                   disabled={busy || investigationIsActive}
                   title={activeInvestigationStatus === "queued" ? "Investigation accepted and queued" : undefined}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-medium text-black hover:bg-neutral-200 transition-colors disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-normal text-black hover:bg-neutral-200 transition-colors disabled:opacity-60"
                 >
                   {busy ? (
                     <Loader2 size={13} className="animate-spin" />
@@ -343,42 +397,46 @@ function IncidentDetailPage() {
             </p>
           )}
 
-          {/* Compact Essential Metadata */}
-          <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-b border-google-border pb-5 text-xs">
+          <dl className="grid grid-cols-1 gap-x-8 gap-y-5 pb-2 sm:grid-cols-2">
             <div className="min-w-0">
-              <dt className="text-[11px] uppercase tracking-wider text-neutral-400">
-                Detection time
-              </dt>
-              <dd className="mt-1 text-sm font-medium text-neutral-100">
-                {detectedLabel}
+              <dt className="text-[11px] font-normal uppercase tracking-wider text-neutral-400">Detection time</dt>
+              <dd className="mt-1 text-sm font-normal text-neutral-100">{detectedLabel}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-[11px] font-normal uppercase tracking-wider text-neutral-400">Recovery notification</dt>
+              <dd className="mt-1 text-sm font-normal text-neutral-100">
+                {recoveryAt ? formatLocalDateTime(recoveryAt) : "Unavailable"}
               </dd>
             </div>
-
             <div className="min-w-0">
-              <dt className="text-[11px] uppercase tracking-wider text-neutral-400">
-                Alert condition
-              </dt>
-              <dd className="mt-1 break-words text-sm font-medium text-neutral-100 [overflow-wrap:anywhere]">
-                {alertCondition}
+              <dt className="text-[11px] font-normal uppercase tracking-wider text-neutral-400">First firing value</dt>
+              <dd className="mt-1 text-xl font-normal text-red-400">
+                {firingMetricValue ?? "Unavailable"}
+                {thresholdValue !== null && (
+                  <span className="ml-2 text-xs font-normal text-neutral-400">
+                    threshold {displayFiringMetric.comparator ? `${displayFiringMetric.comparator} ` : ""}{thresholdValue}
+                  </span>
+                )}
               </dd>
             </div>
-
-            {latestMetricValue !== null && (
-              <div className="min-w-0">
-                <dt className="text-[11px] uppercase tracking-wider text-neutral-400">
-                  Observed value{latestMetric.name ? ` (${latestMetric.name})` : ""}
-                </dt>
-                <dd className="mt-1 text-sm font-medium text-white">
-                  {latestMetricValue}
-                  {thresholdValue !== null && (
-                    <span className="ml-1.5 text-xs font-normal text-neutral-400">
-                      (threshold {latestMetric.comparator ? `${latestMetric.comparator} ` : ""}
-                      {thresholdValue})
-                    </span>
-                  )}
-                </dd>
-              </div>
-            )}
+            <div className="min-w-0">
+              <dt className="text-[11px] font-normal uppercase tracking-wider text-neutral-400">Latest recorded value</dt>
+              <dd className="mt-1 text-xl font-normal text-white">{latestMetricValue ?? "Unavailable"}</dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-[11px] font-normal uppercase tracking-wider text-neutral-400">Peak recorded alert value</dt>
+              <dd className="mt-1 text-xl font-normal text-white">
+                {peakFiringObservation
+                  ? formatMetricValue(peakFiringObservation.value, peakFiringObservation.item.metric_unit || displayFiringMetric.unit) || String(peakFiringObservation.value)
+                  : "Unavailable"}
+              </dd>
+            </div>
+            <div className="min-w-0">
+              <dt className="text-[11px] font-normal uppercase tracking-wider text-neutral-400">Alert condition</dt>
+              <dd className="mt-1 break-words text-sm font-normal text-neutral-100 [overflow-wrap:anywhere]">
+                {alertConditionLabel}
+              </dd>
+            </div>
           </dl>
 
           {/* Compact Alert Timeline */}
@@ -397,15 +455,15 @@ function IncidentDetailPage() {
                     <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
                       <div>
                         <h3 className="text-sm font-medium text-neutral-100">
-                          {latestMetric.name || "Observed value"} trend
+                          {latestMetric.name || "Recorded alert value"} observations
                         </h3>
                         <p className="mt-0.5 text-[11px] text-neutral-400">
-                          {alertSeries.length} recorded {alertSeries.length === 1 ? "measurement" : "measurements"}
+                          {alertSeries.length} recorded {alertSeries.length === 1 ? "notification value" : "notification values"}
                         </p>
                       </div>
                       <div className="text-right">
-                        <div className="font-mono text-lg font-semibold text-white">
-                          {formatMetricValue(alertSeries[alertSeries.length - 1].value, alertSeries[alertSeries.length - 1].item.metric_unit) || alertSeries[alertSeries.length - 1].value}
+                        <div className="font-mono text-lg font-normal text-white">
+                          {latestMetricValue || "—"}
                         </div>
                         <div className="text-[10px] text-neutral-500">latest recorded</div>
                       </div>
@@ -416,7 +474,7 @@ function IncidentDetailPage() {
                         viewBox="0 0 1000 170"
                         className="h-36 w-full overflow-visible sm:h-44"
                         role="img"
-                        aria-label={`${latestMetric.name || "Alert metric"} trend across ${alertSeries.length} measurements`}
+                        aria-label={`${latestMetric.name || "Alert metric"}: ${alertSeries.length} recorded notification values`}
                         preserveAspectRatio="none"
                       >
                         <defs>
@@ -437,11 +495,24 @@ function IncidentDetailPage() {
                         </text>
                         <path d={chartAreaPath} fill="url(#alertTrendFill)" />
                         <path d={chartPath} fill="none" stroke="#60a5fa" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                        {Number.isFinite(chartThreshold) && chartThreshold >= chartLow && chartThreshold <= chartHigh && (
+                          <line
+                            x1="30"
+                            x2="970"
+                            y1={chartY(chartThreshold)}
+                            y2={chartY(chartThreshold)}
+                            stroke="#fbbf24"
+                            strokeDasharray="5 5"
+                          />
+                        )}
                         {alertSeries.map((point, index) => {
                           const resolved = ["resolved", "recovered"].includes(String(point.item.alert_state || "").toLowerCase());
                           const fill = resolved ? "#34d399" : "#f87171";
+                          const pointState = resolved ? "Recovered" : point.item.alert_state || "Firing";
                           const pointValue = formatMetricValue(point.value, point.item.metric_unit) || point.value;
-                          const pointTimestamp = point.timestamp ? formatLocalDateTime(point.timestamp) : "Timestamp unavailable";
+                          const pointTimestamp = point.timestamp
+                            ? `Notification received ${formatLocalDateTime(point.timestamp)}`
+                            : "Notification receipt time unavailable";
                           return (
                             <circle
                               key={point.item.id || `${point.index}-${index}`}
@@ -453,7 +524,7 @@ function IncidentDetailPage() {
                               strokeWidth="2"
                               tabIndex="0"
                               role="img"
-                              aria-label={`${point.item.alert_state || "Alert"}: ${pointValue} at ${pointTimestamp}`}
+                              aria-label={`${pointState}: ${pointValue}; ${pointTimestamp}`}
                               className="cursor-crosshair outline-none"
                               onMouseEnter={() => setHoveredAlertPoint(index)}
                               onMouseLeave={() => setHoveredAlertPoint(null)}
@@ -469,12 +540,15 @@ function IncidentDetailPage() {
                           const tooltipX = Math.max(8, Math.min(770, x - 110));
                           const tooltipY = y < 60 ? y + 12 : y - 52;
                           const pointValue = formatMetricValue(point.value, point.item.metric_unit) || point.value;
+                          const pointState = ["resolved", "recovered"].includes(String(point.item.alert_state || "").toLowerCase())
+                            ? "Recovered"
+                            : point.item.alert_state || "Firing";
                           const pointTimestamp = point.timestamp ? formatLocalDateTime(point.timestamp) : "Timestamp unavailable";
                           return (
                             <g pointerEvents="none">
                               <rect x={tooltipX} y={tooltipY} width="222" height="40" rx="6" fill="#171717" stroke="#525252" />
-                              <text x={tooltipX + 10} y={tooltipY + 15} fill="#f5f5f5" fontSize="11" fontWeight="600">
-                                {point.item.alert_state || "Alert"} · {pointValue}
+                              <text x={tooltipX + 10} y={tooltipY + 15} fill="#f5f5f5" fontSize="11" fontWeight="400">
+                                {pointState} · {pointValue}
                               </text>
                               <text x={tooltipX + 10} y={tooltipY + 31} fill="#a3a3a3" fontSize="10">
                                 {pointTimestamp}
@@ -486,12 +560,12 @@ function IncidentDetailPage() {
                     </div>
 
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-neutral-500">
-                      <span>{formatAlertChartTime(alertSeries[0].timestamp) || "Earliest"}</span>
+                      <span>{formatAlertChartTime(alertSeries[0].timestamp) || "First notification"}</span>
                       <div className="flex items-center gap-3 text-neutral-400">
                         <span className="inline-flex items-center gap-1.5"><i className="h-2 w-2 rounded-full bg-red-400" />Firing</span>
-                        <span className="inline-flex items-center gap-1.5"><i className="h-2 w-2 rounded-full bg-emerald-400" />Resolved</span>
+                        <span className="inline-flex items-center gap-1.5"><i className="h-2 w-2 rounded-full bg-emerald-400" />Recovered</span>
                       </div>
-                      <span>{formatAlertChartTime(alertSeries[alertSeries.length - 1].timestamp) || "Latest"}</span>
+                      <span>{formatAlertChartTime(alertSeries[alertSeries.length - 1].timestamp) || "Latest notification"}</span>
                     </div>
                   </div>
                 )}
@@ -517,10 +591,18 @@ function IncidentDetailPage() {
                           {item.summary || item.message || item.description || "Alert notification"}
                         </span>
                       </div>
-                      <time className="text-[11px] text-neutral-400 shrink-0">
-                        {formatLocalDateTime(item.received_at || item.triggered_at)}
-                      </time>
+                      <span className="text-[11px] text-neutral-400 shrink-0">
+                        {item.received_at
+                          ? `Received ${formatLocalDateTime(item.received_at)}`
+                          : "Receipt time unavailable"}
+                      </span>
                     </div>
+
+                    {item.ends_at && ["resolved", "recovered"].includes(String(item.alert_state || "").toLowerCase()) && (
+                      <p className="text-[11px] text-neutral-400">
+                        Grafana recovery time: {formatLocalDateTime(item.ends_at)}
+                      </p>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-neutral-400">
                       {item.observed_value !== null && item.observed_value !== undefined && (
@@ -654,7 +736,7 @@ function IncidentDetailPage() {
                         <td className="px-4 py-2.5 text-right whitespace-nowrap">
                           <Link
                             to={`/investigations/${inv.investigation_id}`}
-                            className="inline-flex items-center gap-1 font-medium text-white hover:underline"
+                            className="inline-flex items-center gap-1 font-normal text-white hover:underline"
                           >
                             <span>View investigation</span>
                             <ArrowRight size={12} />
@@ -675,7 +757,7 @@ function IncidentDetailPage() {
                   type="button"
                   onClick={() => changeStatus("resolved")}
                   disabled={Boolean(statusAction)}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-400 px-3.5 py-2 text-xs font-semibold text-neutral-950 shadow-sm transition-colors hover:bg-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-google-surface disabled:cursor-wait disabled:opacity-70"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-400 px-3.5 py-2 text-xs font-medium text-neutral-950 shadow-sm transition-colors hover:bg-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-google-surface disabled:cursor-wait disabled:opacity-70"
                 >
                   {statusAction === "resolved" && <Loader2 size={13} className="animate-spin" />}
                   {statusAction === "resolved" ? "Resolving…" : "Mark incident resolved"}

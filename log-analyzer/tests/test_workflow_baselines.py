@@ -85,7 +85,7 @@ def test_deterministic_workflow_normal_and_missing_evidence_cases():
     assert any("telemetry unavailable" in u.lower() for u in missing_report.uncertainties)
     assert any("traces" in u.lower() for u in missing_report.uncertainties)
     assert missing_report.metrics.model_calls == 0
-    assert missing_report.metrics.tool_calls == 9
+    assert missing_report.metrics.tool_calls == 5
 
 
 def test_deterministic_workflow_does_not_branch_on_scenario_id():

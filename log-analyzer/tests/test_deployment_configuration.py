@@ -75,10 +75,11 @@ def test_vercel_spa_rewrites_and_readme_sections_present():
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for heading in (
         "## Architecture",
-        "## Investigation approaches",
-        "## Evidence and security",
-        "## Local application and demo",
-        "## Tests and evaluation",
+        "## Investigation flow",
+        "## Security and reliability boundaries",
+        "## Evaluation and limitations",
+        "## Local demo",
+        "## Verification",
     ):
         assert heading in readme
     assert "diagnostic_scenarios.csv" in readme

@@ -34,7 +34,6 @@ from app.evaluation.dry_run_models import (
 from app.serving.agentic_investigator import (
     MAX_INVESTIGATION_SECONDS,
     MAX_MODEL_CALLS,
-    MAX_RETRIES_PER_FAILED_TOOL,
     MAX_TOOL_CALLS,
     MAX_TOTAL_TOKENS,
     run_agentic_investigation,
@@ -164,7 +163,6 @@ def _execute_one_case(
         max_model_calls=MAX_MODEL_CALLS,
         timeout_seconds=MAX_INVESTIGATION_SECONDS,
         max_total_tokens=max_total_tokens,
-        max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
         on_event=on_event,
     )
 

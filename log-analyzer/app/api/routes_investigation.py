@@ -90,7 +90,7 @@ def analyze_existing_incident(
 
 
 class LiveInvestigateRequest(BaseModel):
-    workflow: Literal["deterministic", "single_call_llm", "agentic"] = "deterministic"
+    workflow: Literal["deterministic", "single_call_llm", "agentic"] = "agentic"
 
 
 @router.post("/live/incidents/{incident_id}/investigate", status_code=202)

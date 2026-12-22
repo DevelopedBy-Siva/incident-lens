@@ -8,9 +8,16 @@ from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_current_project
+from app.api.routes_investigations import metrics_with_cost_estimate
 from app.control.maintenance import cleanup_project_data
 from app.control.models import Project, ProjectIntegration
-from app.data.alert_normalization import normalize_alert_metadata, parse_utc_timestamp, safe_grafana_link, utc_now
+from app.data.alert_normalization import (
+    canonical_telemetry_service,
+    normalize_alert_metadata,
+    parse_utc_timestamp,
+    safe_grafana_link,
+    utc_now,
+)
 from app.data.models import Incident, IncidentAlertEvent
 from app.serving.live_incident_runner import (
     DailyProjectInvestigationLimitError,
@@ -116,13 +123,14 @@ def _incident_to_dict(
     analysis: Optional[Analysis],
     *,
     latest_inv: Optional[ScenarioInvestigation] = None,
+    alert_event_count: Optional[int] = None,
 ) -> dict:
     """Shared serializer used by list and detail endpoints."""
     title = _alertname_from_tags(inc.auto_tags) or inc.title or inc.monitor_name or inc.signature
     result = {
         "id": inc.id,
         "display_id": f"INC-{inc.id[:8].upper()}",
-        "source": inc.source,
+        "source": canonical_telemetry_service(inc.source),
         "environment": inc.environment,
         "signature": inc.signature,
         "title": title,
@@ -133,6 +141,7 @@ def _incident_to_dict(
         "first_seen": _iso_utc(inc.first_seen),
         "last_seen": _iso_utc(inc.last_seen),
         "count": inc.count,
+        "alert_event_count": alert_event_count,
         "status": _incident_status_for_display(
             inc.status,
             latest_inv.status if latest_inv is not None else None,
@@ -269,6 +278,18 @@ def list_incidents(
     )
 
     result = []
+    incident_ids = [inc.id for inc in incidents]
+    event_counts = {}
+    if incident_ids:
+        event_counts = {
+            incident_id: count
+            for incident_id, count in (
+                db.query(IncidentAlertEvent.incident_id, func.count(IncidentAlertEvent.id))
+                .filter(IncidentAlertEvent.incident_id.in_(incident_ids))
+                .group_by(IncidentAlertEvent.incident_id)
+                .all()
+            )
+        }
     for inc in incidents:
         analysis = (
             db.query(Analysis)
@@ -282,7 +303,14 @@ def list_incidents(
             .order_by(ScenarioInvestigation.created_at.desc())
             .first()
         )
-        result.append(_incident_to_dict(inc, analysis, latest_inv=latest_inv))
+        result.append(
+            _incident_to_dict(
+                inc,
+                analysis,
+                latest_inv=latest_inv,
+                alert_event_count=event_counts.get(inc.id, 0),
+            )
+        )
 
     return {
         "items": result,
@@ -371,7 +399,10 @@ def get_incident(
             internal_url=internal_grafana_url,
             public_url=public_grafana_url,
         )
-        event_received_at = evt.received_at or parse_utc_timestamp(normalized.get("received_at")) or evt.triggered_at
+        event_received_at = evt.received_at or parse_utc_timestamp(normalized.get("received_at"))
+        event_ends_at = parse_utc_timestamp(normalized.get("ends_at"))
+        if event_ends_at and event_ends_at.year <= 1:
+            event_ends_at = None
         timeline.append(
             {
                 "id": evt.id,
@@ -380,7 +411,10 @@ def get_incident(
                 "monitor_id": evt.monitor_id,
                 "alert_name": normalized.get("alert_name") or evt.monitor_name,
                 "monitor_name": normalized.get("alert_name") or evt.monitor_name,
-                "service": normalized.get("service") or incident.source,
+                "service": normalized.get("telemetry_service") or canonical_telemetry_service(incident.source),
+                "telemetry_service": normalized.get("telemetry_service") or canonical_telemetry_service(incident.source),
+                "application_operation": normalized.get("application_operation"),
+                "alert_service_label": normalized.get("alert_service_label") or normalized.get("service"),
                 "folder": normalized.get("folder"),
                 "alert_state": _display_alert_state(normalized.get("state") or evt.alert_state),
                 "priority": evt.priority,
@@ -395,8 +429,11 @@ def get_incident(
                 "comparator": normalized.get("comparator"),
                 "threshold": normalized.get("threshold"),
                 "triggered_at": _iso_utc(evt.triggered_at),
-                "starts_at": _iso_utc(parse_utc_timestamp(normalized.get("starts_at")) or evt.triggered_at),
-                "ends_at": _iso_utc(parse_utc_timestamp(normalized.get("ends_at"))),
+                "starts_at": _iso_utc(
+                    parse_utc_timestamp(raw_alert.get("startsAt"))
+                    or parse_utc_timestamp(raw_payload.get("triggered_at"))
+                ),
+                "ends_at": _iso_utc(event_ends_at),
                 "received_at": _iso_utc(event_received_at),
                 "fingerprint": normalized.get("fingerprint"),
                 "generator_url": source_link,
@@ -408,7 +445,33 @@ def get_incident(
             }
         )
     result["alert_timeline"] = timeline
+    result["alert_event_count"] = len(timeline)
     latest_alert = timeline[0] if timeline else None
+    if latest_alert:
+        result["telemetry_service"] = latest_alert.get("telemetry_service")
+        result["application_operation"] = latest_alert.get("application_operation")
+        result["alert_service_label"] = latest_alert.get("alert_service_label")
+    latest_metric_event = next(
+        (item for item in timeline if item.get("observed_value") is not None),
+        latest_alert,
+    )
+    first_firing_alert = next(
+        (
+            item
+            for item in reversed(timeline)
+            if str(item.get("alert_state") or "").lower() in {"firing", "alert"}
+        ),
+        None,
+    )
+    if first_firing_alert:
+        result["firing_metric"] = {
+            "name": first_firing_alert.get("metric_name"),
+            "unit": first_firing_alert.get("metric_unit"),
+            "value": first_firing_alert.get("observed_value"),
+            "comparator": first_firing_alert.get("comparator"),
+            "threshold": first_firing_alert.get("threshold"),
+            "received_at": first_firing_alert.get("received_at"),
+        }
     if latest_alert:
         result["title"] = latest_alert.get("alert_name") or result["title"]
         result["monitor_name"] = latest_alert.get("alert_name") or result.get("monitor_name")
@@ -418,34 +481,38 @@ def get_incident(
         result["alert_summary"] = latest_alert.get("summary")
         result["description"] = latest_alert.get("description")
         result["detection_rule"] = result.get("detection_rule") or latest_alert.get("condition")
+    if latest_metric_event:
         result["latest_metric"] = {
-            "name": latest_alert.get("metric_name"),
-            "unit": latest_alert.get("metric_unit"),
-            "ref": latest_alert.get("metric_ref"),
-            "value": latest_alert.get("observed_value"),
-            "comparator": latest_alert.get("comparator"),
-            "threshold": latest_alert.get("threshold"),
+            "name": latest_metric_event.get("metric_name"),
+            "unit": latest_metric_event.get("metric_unit"),
+            "ref": latest_metric_event.get("metric_ref"),
+            "value": latest_metric_event.get("observed_value"),
+            "comparator": latest_metric_event.get("comparator"),
+            "threshold": latest_metric_event.get("threshold"),
+            "received_at": latest_metric_event.get("received_at"),
         }
-    result["investigations"] = [
-        {
-            "investigation_id": inv.id,
-            "display_id": inv.display_id or inv.id,
-            "workflow": inv.workflow,
-            "status": inv.status,
-            "diagnosis_status": inv.diagnosis_status,
-            "root_cause": (inv.report_json or {}).get("root_cause"),
-            "summary": (inv.report_json or {}).get("summary"),
-            "error_message": inv.error_message,
-            "linked_pr": inv.linked_pr_json,
-            "human_feedback": inv.human_feedback,
-            "latency_ms": (inv.metrics_json or {}).get("latency_ms"),
-            "total_tokens": (inv.metrics_json or {}).get("total_tokens"),
-            "estimated_cost_usd": (inv.metrics_json or {}).get("estimated_cost_usd"),
-            "created_at": _iso_utc(inv.created_at),
-            "finished_at": _iso_utc(inv.finished_at),
-        }
-        for inv in investigations
-    ]
+    result["investigations"] = []
+    for inv in investigations:
+        inv_metrics = metrics_with_cost_estimate(inv, db) or {}
+        result["investigations"].append(
+            {
+                "investigation_id": inv.id,
+                "display_id": inv.display_id or inv.id,
+                "workflow": inv.workflow,
+                "status": inv.status,
+                "diagnosis_status": inv.diagnosis_status,
+                "root_cause": (inv.report_json or {}).get("root_cause"),
+                "summary": (inv.report_json or {}).get("summary"),
+                "error_message": inv.error_message,
+                "linked_pr": inv.linked_pr_json,
+                "human_feedback": inv.human_feedback,
+                "latency_ms": inv_metrics.get("latency_ms"),
+                "total_tokens": inv_metrics.get("total_tokens"),
+                "estimated_cost_usd": inv_metrics.get("estimated_cost_usd"),
+                "created_at": _iso_utc(inv.created_at),
+                "finished_at": _iso_utc(inv.finished_at),
+            }
+        )
 
     linked_prs = list(incident.linked_prs_json or [])
     seen_pr_nums = {pr.get("pr_number") for pr in linked_prs if isinstance(pr, dict)}

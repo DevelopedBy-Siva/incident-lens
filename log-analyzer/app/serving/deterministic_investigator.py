@@ -11,6 +11,7 @@ from typing import Any
 from app.data.scenarios import ScenarioEnvironment
 from app.serving.evidence_retrieval import PredefinedEvidenceBundle, collect_predefined_evidence
 from app.serving.mcp_guardrails import ToolAuthorizationContext
+from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.triage import classify
 from app.shared.incident_policy import POLICY_VERSION
@@ -505,6 +506,8 @@ def run_deterministic_investigation(
     *,
     investigation_id: str | None = None,
     auth_context: ToolAuthorizationContext | None = None,
+    mcp_runtime: MCPSessionPool | None = None,
+    mcp_integrations: Sequence[Any] = (),
     extra_secrets: Sequence[str] = (),
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> "InvestigationReport":
@@ -550,6 +553,8 @@ def run_deterministic_investigation(
             model_name="deterministic",
             model_provider="rules",
             auth_context=auth_context,
+            mcp_runtime=mcp_runtime,
+            mcp_integrations=mcp_integrations,
             extra_secrets=extra_secrets,
         )
         _emit(

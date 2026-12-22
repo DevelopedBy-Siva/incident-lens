@@ -1,0 +1,69 @@
+{
+  "run_date_utc": "2026-12-21",
+  "environment": "local Compose incident-lens demo",
+  "preflight": {
+    "controller_database_host": "shop-db",
+    "controller_database_host_local": true,
+    "initial_fault": null,
+    "initial_traffic_state": "stopped",
+    "shop_easy_health": "ok; database and Redis connected",
+    "prometheus_loki_tempo_readiness": "ready",
+    "traffic": {"users": 4, "spawn_rate": 1, "ordinary_workload": "checkout, product detail, and product search", "started": "2026-12-21T02:13:18Z"},
+    "direct_database_diagnostics": "unavailable; configured Supabase target not verified as the local ShopEasy application database"
+  },
+  "runs": [
+    {
+      "payload_id": "live-20261221-021352-a",
+      "ground_truth_fault": "lock_contention (controller fault id lock_contention)",
+      "activation_utc": "2026-12-21T02:13:52.880442Z",
+      "recovery_utc": "2026-12-21T02:14:37Z",
+      "observed_consequences": ["Locust showed 10 checkout HTTP 503 failures during the active interval.", "Prometheus had 10 checkout dependency_error outcomes at 02:14:29Z.", "Checkout p95 was about 5.1 seconds in the workload status.", "Loki returned multiple inventory reservation OperationalError records with SQLSTATE 55P03 for SKU-COFFEE, with request/order/trace identifiers."],
+      "telemetry": {"prometheus": "fresh checkout result counters", "loki": "fresh reservation errors", "tempo": "service ready; no scenario-specific trace query retained", "grafana_mcp_integration": "not directly queried by this run; local Prometheus/Loki backends queried"},
+      "recovery": "Fault stopped; controller reported fault=null. Subsequent scenario began in a separate window."
+    },
+    {
+      "payload_id": "live-20261221-021444-b",
+      "ground_truth_fault": "slow_query (controller fault id slow_query)",
+      "activation_utc": "2026-12-21T02:14:44.680850Z",
+      "recovery_utc": "2026-12-21T02:15:33Z",
+      "observed_consequences": ["40 product searches recorded by Locust by 02:15:22Z, with no search failures.", "Search request p95 about 63 ms; max 196 ms in accumulated Locust route stats.", "Prometheus search_products operation count was 38 at 02:15:22Z.", "No meaningful latency degradation was verified in this workload window."],
+      "telemetry": {"prometheus": "fresh search operation counter", "loki": "not individually retained", "tempo": "backend ready; no scenario-specific trace query retained", "grafana_mcp_integration": "not directly queried by this run"},
+      "recovery": "Fault stopped; controller reported fault=null."
+    },
+    {
+      "payload_id": "live-20261221-021539-c",
+      "ground_truth_fault": "pool_exhaustion (controller fault id pool_exhaustion)",
+      "activation_utc": "2026-12-21T02:15:39.998955Z",
+      "recovery_utc": "2026-12-21T02:16:24Z",
+      "observed_consequences": ["At 02:16:19Z the pool gauge sampled 3 checked-out connections against configured pool size 5.", "No interval-specific pool acquisition timeout was confirmed.", "Locust stats shown by controller were cumulative; failures and maximum latencies included earlier lock activity and cannot be attributed to this window."],
+      "telemetry": {"prometheus": "fresh pool gauge", "loki": "no attributable pool timeout verified", "tempo": "backend ready; no scenario-specific trace query retained", "grafana_mcp_integration": "not directly queried by this run"},
+      "recovery": "Fault stopped; controller reported fault=null."
+    },
+    {
+      "payload_id": "live-20261221-021630-d",
+      "ground_truth_fault": "application_exception (controller fault id checkout_exception)",
+      "activation_utc": "2026-12-21T02:16:30.669859Z",
+      "recovery_utc": "2026-12-21T02:17:24Z",
+      "observed_consequences": ["Prometheus checkout result=error counter was 50 at 02:17:03Z.", "Loki returned checkout failed records with RuntimeError and timestamps, request IDs, order IDs, and trace IDs.", "The Locust checkout totals were cumulative and not used to quantify this interval's failure count."],
+      "telemetry": {"prometheus": "fresh checkout error counter", "loki": "fresh RuntimeError records verified", "tempo": "backend ready; trace IDs present in logs, specific Tempo retrieval not retained", "grafana_mcp_integration": "not directly queried by this run"},
+      "recovery": "Fault stopped; controller reported fault=null."
+    },
+    {
+      "payload_id": "live-20261221-021724-e",
+      "ground_truth_fault": "payment_latency (controller fault id payment_slow)",
+      "activation_utc": "2026-12-21T02:17:24.580826Z",
+      "recovery_utc": "2026-12-21T02:18:25Z",
+      "observed_consequences": ["Payment duration histogram had 339 observations at 02:18:03Z; one-minute p95 was about 2.39 seconds.", "Loki returned successful slow authorization records around 1.51 seconds with payment/order/request/trace identifiers.", "Tempo returned fresh ShopEasy trace search results; a payment-span-specific trace was not retained.", "Transactions completed successfully according to observed records."],
+      "telemetry": {"prometheus": "fresh payment histogram", "loki": "fresh successful slow authorization records", "tempo": "fresh ShopEasy traces returned", "grafana_mcp_integration": "not directly queried by this run; local telemetry backends queried directly"},
+      "recovery": "Fault stopped, Locust stopped, ShopEasy health remained OK, controller showed fault=null, database and Redis connected, user_count=0."
+    }
+  ],
+  "limitations": [
+    "The five windows were executed under one continuous Locust run, but fault activation intervals were non-overlapping with explicit stop calls between them.",
+    "Several Locust and Prometheus observations are cumulative. Only interval-specific observations are described as such; cumulative failure totals are not attributed to later faults.",
+    "The configured Grafana MCP integration itself was not invoked. Fresh telemetry was queried through local Prometheus and Loki APIs; Tempo was queried directly for the payment run. Manual IncidentLens investigation should verify its configured MCP retrieval separately.",
+    "The slow-query and pool-pressure scenarios did not produce verified intended degradation at four Locust users. Payloads preserve that uncertainty and may be poor candidates for diagnosis without a new run.",
+    "No database reset or direct database query was performed. The app's normal traffic created local business records; the user authorized ordinary requests and asked to avoid unrelated or remote database mutation."
+  ],
+  "payload_file": "incident_payloads.json"
+}

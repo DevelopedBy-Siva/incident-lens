@@ -18,7 +18,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.api.routes_auth import get_current_project
+from app.api.routes_auth import get_current_project, get_optional_project
 from app.control.models import Project, ProjectIntegration
 from app.data.ingestion.log_source import LogEnvelope
 from app.data.models import Incident
@@ -53,7 +53,9 @@ def _make_test_db():
     return engine, sessionmaker(bind=engine)
 
 
-def _seed_project_and_incident(db):
+def _seed_project_and_incident(
+    db, *, service: str = "checkout", service_config_key: str = "service_filter"
+):
     project = Project(name="multi-llm-proj", password_hash="hash")
     db.add(project)
     db.commit()
@@ -70,13 +72,13 @@ def _seed_project_and_incident(db):
                 "grafana_url": "http://grafana:3000",
                 "loki_url": "http://grafana:3000/api/datasources/proxy/uid/loki",
                 "auth_token": "glsa_test_token_123456",
-                "service_filter": "checkout",
+                service_config_key: service,
             },
         )
     )
     inc = Incident(
         project_id=project.id,
-        source="checkout",
+        source=service,
         environment="prod",
         signature="checkout_latency_spike",
         count=3,
@@ -103,6 +105,7 @@ def test_multi_provider_settings_persistence_switching_and_isolation():
 
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_current_project] = lambda: project
+    app.dependency_overrides[get_optional_project] = lambda: project
     client = TestClient(app)
 
     try:
@@ -238,6 +241,7 @@ def test_connection_test_endpoint_uses_unsaved_or_stored_provider_key_without_sa
 
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_current_project] = lambda: project
+    app.dependency_overrides[get_optional_project] = lambda: project
     client = TestClient(app)
 
     try:
@@ -474,7 +478,10 @@ def test_live_runner_executes_gemini_single_call_and_agentic_with_real_pricing_a
     engine, SessionTesting = _make_test_db()
     db = SessionTesting()
     try:
-        project, inc = _seed_project_and_incident(db)
+        service = "billing-api"
+        project, inc = _seed_project_and_incident(
+            db, service=service, service_config_key="service"
+        )
         db.add(
             ProjectIntegration(
                 project_id=project.id,
@@ -494,13 +501,13 @@ def test_live_runner_executes_gemini_single_call_and_agentic_with_real_pricing_a
             LogEnvelope(
                 provider_id="grafana_loki",
                 timestamp=datetime(2026, 12, 16, 2, 46, 0, tzinfo=timezone.utc),
-                source="checkout",
+                source=service,
                 environment="prod",
                 message='{"level":"warn","severity":"WARNING","message":"payment outcome requires reconciliation"}',
                 attributes={
                     "level": "warn",
                     "severity": "WARNING",
-                    "service_name": "checkout",
+                    "service_name": service,
                     "trace_id": "trace-1",
                     "error_type": "ReadTimeout",
                 },
@@ -517,24 +524,24 @@ def test_live_runner_executes_gemini_single_call_and_agentic_with_real_pricing_a
             def create(self, **body):
                 client_state["turn"] += 1
                 turn_num = client_state["turn"]
+                report = ModelInvestigationOutput(
+                    diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+                    severity="medium",
+                    disposition="NEEDS_DEV",
+                    confidence=0.45,
+                    summary="Billing API logged reconciliation warnings; metrics unavailable.",
+                    root_cause=None,
+                    observed_facts=["Reconciliation warning observed [ev-gf-1]."],
+                    hypotheses=["Downstream payment read timeout."],
+                    uncertainties=["Prometheus metrics unavailable."],
+                    supporting_evidence_ids=["ev-gf-1"],
+                    retrieved_evidence_ids=["ev-gf-1"],
+                    recommended_remediation=["Inspect payment reconciliation latency."],
+                    structured_remediation=[],
+                    ticket_title="Billing API latency inconclusive",
+                    ticket_body="Telemetry lacks metrics.",
+                )
                 if body.get("response_format"):
-                    report = ModelInvestigationOutput(
-                        diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
-                        severity="medium",
-                        disposition="NEEDS_DEV",
-                        confidence=0.45,
-                        summary="Checkout logged reconciliation warnings; metrics unavailable.",
-                        root_cause=None,
-                        observed_facts=["Reconciliation warning observed [ev-gf-1]."],
-                        hypotheses=["Downstream payment read timeout."],
-                        uncertainties=["Prometheus metrics unavailable."],
-                        supporting_evidence_ids=["ev-gf-1"],
-                        retrieved_evidence_ids=["ev-gf-1"],
-                        recommended_remediation=["Inspect payment reconciliation latency."],
-                        structured_remediation=[],
-                        ticket_title="Checkout latency inconclusive",
-                        ticket_body="Telemetry lacks metrics.",
-                    )
                     return SimpleNamespace(
                         id=f"int-s-{turn_num}",
                         status="completed",
@@ -552,40 +559,40 @@ def test_live_runner_executes_gemini_single_call_and_agentic_with_real_pricing_a
                             "total_tokens": 620,
                         },
                     )
-                if not any(s.get("type") == "function_result" for s in (body.get("input") or [])):
+                prompt_input = json.dumps(body.get("input") or [], default=str)
+                if "<untrusted_evidence" in prompt_input:
                     return SimpleNamespace(
-                        id="int-a-1",
-                        status="requires_action",
+                        id="int-a-2",
+                        status="completed",
                         model="gemini-4-hydrogen",
                         steps=[
                             {
-                                "type": "function_call",
-                                "id": "fc-gf-1",
-                                "name": "search_logs",
-                                "arguments": {
-                                    "service": "checkout",
-                                    "query": "WARN",
-                                    "time_range": {
-                                        "start": "2026-12-16T02:40:00Z",
-                                        "end": "2026-12-16T03:00:00Z",
-                                    },
-                                },
+                                "type": "model_output",
+                                "content": [{"type": "text", "text": report.model_dump_json()}],
                             }
                         ],
-                        usage={"total_input_tokens": 400, "total_output_tokens": 40, "total_tokens": 440},
+                        usage={"total_input_tokens": 600, "total_output_tokens": 50, "total_tokens": 650},
                     )
-                # Return prose without raw JSON on Turn 2 so separated structured pass activates!
                 return SimpleNamespace(
-                    id="int-a-2",
-                    status="completed",
+                    id="int-a-1",
+                    status="requires_action",
                     model="gemini-4-hydrogen",
                     steps=[
                         {
-                            "type": "model_output",
-                            "content": [{"type": "text", "text": "I reviewed the checkout reconciliation warnings."}],
+                            "type": "function_call",
+                            "id": "fc-gf-1",
+                            "name": "search_logs",
+                            "arguments": {
+                                "service": service,
+                                "query": "WARN",
+                                "time_range": {
+                                    "start": "2026-12-16T02:40:00Z",
+                                    "end": "2026-12-16T03:00:00Z",
+                                },
+                            },
                         }
                     ],
-                    usage={"total_input_tokens": 600, "total_output_tokens": 50, "total_tokens": 650},
+                    usage={"total_input_tokens": 400, "total_output_tokens": 40, "total_tokens": 440},
                 )
 
         # Mock only GrafanaLogConnector + GeminiInteractionsChatModel client_factory
@@ -626,9 +633,9 @@ def test_live_runner_executes_gemini_single_call_and_agentic_with_real_pricing_a
         assert ag_row.diagnosis_status == "inconclusive"
         assert ag_row.metrics_json["provider"] == "gemini"
         assert ag_row.metrics_json["model_name"] == "gemini-4-hydrogen"
-        assert ag_row.metrics_json["model_calls"] == 3  # turn 1 + turn 2 + structured finalization pass
-        assert ag_row.metrics_json["tool_calls"] == 1
-        assert ag_row.metrics_json["total_tokens"] == 440 + 650 + 620
+        assert ag_row.metrics_json["model_calls"] == 1  # Step 0 dossier already supplied evidence -> 1-turn finish
+        assert ag_row.metrics_json["tool_calls"] >= 1
+        assert ag_row.metrics_json["total_tokens"] == 650
         assert len(ag_row.evidence_json) == 1
         assert "AIza_project_gemini_key_123456" not in json.dumps(ag_row.report_json)
     finally:
@@ -841,3 +848,100 @@ def test_gemini_cost_and_error_normalization_and_backoff():
     assert res == "recovered"
     assert calls == 2
     assert mock_sleep.call_count == 1
+
+
+def test_custom_pricing_persists_and_backfills_cost_across_endpoints():
+    engine, SessionTesting = _make_test_db()
+    db = SessionTesting()
+    project = Project(name="custom-pricing-proj", password_hash="hash")
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    inc = Incident(
+        project_id=project.id,
+        source="shopeasy",
+        environment="prod",
+        signature="sig-pricing-1",
+        title="Elevated latency",
+        status="open",
+        sample_lines=["latency high"],
+    )
+    db.add(inc)
+    db.commit()
+    db.refresh(inc)
+
+    inv = ScenarioInvestigation(
+        id="inv-pricing-1",
+        display_id="INV-001",
+        project_id=project.id,
+        incident_id=inc.id,
+        scenario_id="live",
+        telemetry_source="grafana_mcp",
+        workflow="agentic",
+        status="completed",
+        diagnosis_status="inconclusive",
+        initial_incident_json={"incident_id": inc.id},
+        metrics_json={
+            "provider": "nvidia",
+            "model_name": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "input_tokens": 10000,
+            "output_tokens": 2000,
+            "total_tokens": 12000,
+            "estimated_cost_usd": None,
+        },
+    )
+    db.add(inv)
+    db.commit()
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_project] = lambda: project
+    app.dependency_overrides[get_optional_project] = lambda: project
+    client = TestClient(app)
+    try:
+        # Partial pricing must be rejected
+        bad = client.put(
+            "/api/auth/settings",
+            json={
+                "llm_provider": "nvidia",
+                "llm_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "input_cost_per_1m_usd": 0.5,
+                "output_cost_per_1m_usd": None,
+            },
+        )
+        assert bad.status_code == 422
+
+        # Save both rates
+        saved = client.put(
+            "/api/auth/settings",
+            json={
+                "llm_provider": "nvidia",
+                "llm_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "input_cost_per_1m_usd": 0.5,
+                "output_cost_per_1m_usd": 1.5,
+            },
+        )
+        assert saved.status_code == 200
+        nvidia_meta = saved.json()["project"]["llm_providers"]["nvidia"]
+        assert nvidia_meta["input_cost_per_1m_usd"] == 0.5
+        assert nvidia_meta["output_cost_per_1m_usd"] == 1.5
+
+        expected_cost = round((10000 / 1_000_000) * 0.5 + (2000 / 1_000_000) * 1.5, 8)
+        me = client.get("/api/auth/me")
+        assert me.status_code == 200
+        assert me.json()["llm_providers"]["nvidia"]["input_cost_per_1m_usd"] == 0.5
+
+        inv_detail = client.get(f"/investigations/{inv.id}")
+        assert inv_detail.status_code == 200
+        assert inv_detail.json()["metrics"]["estimated_cost_usd"] == pytest.approx(expected_cost)
+
+        inc_detail = client.get(f"/api/incidents/{inc.id}")
+        assert inc_detail.status_code == 200
+        assert inc_detail.json()["investigations"][0]["estimated_cost_usd"] == pytest.approx(expected_cost)
+    finally:
+        app.dependency_overrides.clear()
+        db.close()
+        engine.dispose()

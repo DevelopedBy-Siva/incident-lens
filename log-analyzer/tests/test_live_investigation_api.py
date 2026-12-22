@@ -10,7 +10,9 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -26,7 +28,12 @@ from app.serving.mcp_guardrails import ToolAuthorizationContext, authorize_tool_
 from app.serving.models import Analysis, ScenarioInvestigation
 from app.shared.database import Base, get_db
 from app.shared.migrations.runner import run_migrations
-from app.shared.schemas import DiagnosisStatus, ModelInvestigationOutput
+from app.shared.schemas import (
+    DiagnosisStatus,
+    ExecutionStatus,
+    InvestigationReport,
+    ModelInvestigationOutput,
+)
 
 
 def _make_test_db():
@@ -40,7 +47,14 @@ def _make_test_db():
     return engine, sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
-def _seed_project_and_incident(db, *, with_grafana: bool = True, with_llm: bool = True):
+def _seed_project_and_incident(
+    db,
+    *,
+    with_grafana: bool = True,
+    with_llm: bool = True,
+    service: str = "checkout",
+    service_config_key: str = "service_filter",
+):
     project = Project(
         name="shopeasy-live",
         password_hash="hashed",
@@ -63,7 +77,7 @@ def _seed_project_and_incident(db, *, with_grafana: bool = True, with_llm: bool 
                     "loki_url": "http://grafana:3000/api/datasources/proxy/uid/loki",
                     "auth_token": "glsa_super_secret_token_123456",
                     "webhook_secret": "whsec_super_secret_webhook_654321",
-                    "service_filter": "checkout",
+                    service_config_key: service,
                     "tools": [],
                     "server_tool_names": [],
                 },
@@ -87,7 +101,7 @@ def _seed_project_and_incident(db, *, with_grafana: bool = True, with_llm: bool 
     inc = Incident(
         id="inc-checkout-live-1",
         project_id=project.id,
-        source="checkout",
+        source=service,
         environment="prod",
         signature="alert:ShopEasy checkout latency elevated",
         title="ShopEasy checkout latency elevated",
@@ -104,6 +118,84 @@ def _seed_project_and_incident(db, *, with_grafana: bool = True, with_llm: bool 
     db.commit()
     db.refresh(inc)
     return project, inc
+
+
+@pytest.mark.parametrize("workflow", ["deterministic", "single_call_llm"])
+def test_live_runner_passes_mcp_runtime_to_predefined_workflows(workflow):
+    engine, SessionTesting = _make_test_db()
+    db = SessionTesting()
+    try:
+        project, inc = _seed_project_and_incident(db, with_grafana=True, with_llm=True)
+        grafana = (
+            db.query(ProjectIntegration)
+            .filter_by(project_id=project.id, integration_type="grafana_mcp")
+            .one()
+        )
+        grafana.config_json = {
+            **grafana.config_json,
+            "mcp_endpoint": "http://grafana-mcp:8000/mcp",
+            "server_tool_names": ["query_loki_logs"],
+            "authorized_mcp_tools": ["query_loki_logs"],
+        }
+        db.add(
+            ProjectIntegration(
+                project_id=project.id,
+                integration_type="supabase_mcp",
+                enabled=True,
+                config_json={
+                    "endpoint": "http://supabase-mcp:8000/mcp",
+                    "incident_evidence_enabled": False,
+                },
+            )
+        )
+        db.commit()
+
+        runtime_marker = object()
+        pool = MagicMock()
+        pool.__enter__.return_value = runtime_marker
+        pool.__exit__.return_value = False
+        captured = {}
+
+        def fake_investigator(_provider, **kwargs):
+            captured.update(kwargs)
+            return InvestigationReport(
+                investigation_id=kwargs["investigation_id"],
+                incident_id=inc.id,
+                execution_status=ExecutionStatus.COMPLETED,
+                diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+                severity="medium",
+                disposition="NEEDS_DEV",
+                confidence=0.3,
+                summary="Predefined retrieval MCP wiring test.",
+            )
+
+        investigator_name = (
+            "run_deterministic_investigation"
+            if workflow == "deterministic"
+            else "run_single_call_investigation"
+        )
+        with (
+            patch("app.serving.live_incident_runner.MCPSessionPool", return_value=pool) as pool_factory,
+            patch(
+                f"app.serving.live_incident_runner.{investigator_name}",
+                side_effect=fake_investigator,
+            ),
+        ):
+            row = run_incident_investigation_sync(
+                db, project=project, incident=inc, workflow=workflow
+            )
+
+        pool_factory.assert_called_once_with()
+        assert pool.__enter__.called
+        assert pool.__exit__.called
+        assert row.status == "completed"
+        assert captured["mcp_runtime"] is runtime_marker
+        assert [item.id for item in captured["mcp_integrations"]] == [grafana.id]
+        assert captured["auth_context"] is not None
+        assert callable(captured["on_event"])
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_direct_grafana_vs_strict_mcp_authorization():
@@ -240,13 +332,20 @@ def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm
     engine, SessionTesting = _make_test_db()
     db = SessionTesting()
     try:
-        project, inc = _seed_project_and_incident(db, with_grafana=True, with_llm=True)
+        service = "billing-api"
+        project, inc = _seed_project_and_incident(
+            db,
+            with_grafana=True,
+            with_llm=True,
+            service=service,
+            service_config_key="service",
+        )
         envelopes = [
             LogEnvelope(
                 provider_id="gf-warn-1",
                 timestamp=datetime(2026, 12, 16, 2, 48, 30, tzinfo=timezone.utc),
                 message='{"level":"warn","message":"payment outcome requires reconciliation"}',
-                source="checkout",
+                source=service,
                 environment="demo",
             )
         ]
@@ -341,7 +440,7 @@ def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm
                     "id": "call-loki-1",
                     "name": "search_logs",
                     "args": {
-                        "service": "checkout",
+                        "service": service,
                         "time_range": {
                             "start": "2026-12-16T02:40:00Z",
                             "end": "2026-12-16T02:55:00Z",
@@ -390,11 +489,14 @@ def test_live_runner_all_three_workflows_persist_events_evidence_and_project_llm
         assert ag_row.diagnosis_status == "inconclusive"
         assert ag_row.metrics_json["provider"] == "groq"
         assert ag_row.metrics_json["model_name"] == "openai/gpt-oss-120b"
-        assert ag_row.metrics_json["total_tokens"] == 1160
+        assert ag_row.metrics_json["total_tokens"] == 700
         assert ag_row.metrics_json["estimated_cost_usd"] is None
         assert ag_row.metrics_json["latency_ms"] > 0
-        assert len(ag_row.tool_events_json) == 1
-        assert ag_row.tool_events_json[0]["result"]["status"] == "ok"
+        assert len(ag_row.tool_events_json) == 9  # Step 0 baseline dossier (8) + 1 targeted search_logs follow-up
+        assert any(
+            ev["request"]["tool_name"] == "search_logs" and ev["result"]["status"] == "ok"
+            for ev in ag_row.tool_events_json
+        )
         assert len(ag_row.evidence_json) == 1
         assert ag_row.evidence_json[0]["evidence_id"] == "ev-gf-gf-warn-1"
         # Inconclusive diagnoses are capped at confidence 0.50, below the
@@ -568,7 +670,7 @@ def test_model_investigation_output_schema_sets_additional_properties_false_on_s
     assert step_def["additionalProperties"] is False
 
 
-def test_agentic_recovers_when_provider_rejects_harmony_json_tool_call():
+def test_agentic_uses_base_chat_model_prompt_json_without_tool_binding():
     engine, SessionTesting = _make_test_db()
     db = SessionTesting()
     try:
@@ -578,7 +680,7 @@ def test_agentic_recovers_when_provider_rejects_harmony_json_tool_call():
             severity="medium",
             disposition="NEEDS_DEV",
             confidence=0.6,
-            summary="Recovered via direct JSON completion after provider tool-call validation error.",
+            summary="Returned a valid report through direct prompt-based JSON.",
             root_cause=None,
             observed_facts=["[E001] WARN payment outcome requires reconciliation"],
             uncertainties=["Metrics and traces are unavailable."],
@@ -586,35 +688,46 @@ def test_agentic_recovers_when_provider_rejects_harmony_json_tool_call():
             recommended_remediation=["Inspect payment service latency."],
         ).model_dump_json()
 
-        class FakeBound:
-            def invoke(self, _messages, config=None):
-                raise RuntimeError(
-                    "Error code: 400 - Tool call validation failed: attempted to call tool 'json' which was not in request.tools"
-                )
+        class PromptJsonModel(BaseChatModel):
+            direct_calls: int = 0
+            prompts: list[str] = []
 
-        class FakeBaseModel:
-            def __init__(self):
-                self.direct_calls = 0
+            @property
+            def _llm_type(self) -> str:
+                return "prompt_json_test_model"
 
-            def bind_tools(self, _tools):
-                return FakeBound()
+            def bind_tools(self, _tools, **_kwargs):
+                raise AssertionError("BaseChatModel must use prompt-based JSON without bind_tools")
 
-            def invoke(self, _messages, config=None):
+            def _generate(self, messages, stop=None, run_manager=None, **_kwargs):
                 self.direct_calls += 1
-                return AIMessage(
-                    content=final_json,
-                    usage_metadata={"input_tokens": 100, "output_tokens": 50, "total_tokens": 150},
+                self.prompts.append("\n".join(str(message.content) for message in messages))
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(
+                            message=AIMessage(
+                                content=final_json,
+                                usage_metadata={
+                                    "input_tokens": 100,
+                                    "output_tokens": 50,
+                                    "total_tokens": 150,
+                                },
+                            )
+                        )
+                    ]
                 )
 
-        fake_model = FakeBaseModel()
+        fake_model = PromptJsonModel()
         with patch("app.serving.agentic_investigator.get_chat_model", return_value=fake_model):
             row = run_incident_investigation_sync(
                 db, project=project, incident=inc, workflow="agentic"
             )
-        assert fake_model.direct_calls == 3
         assert row.status == "completed"
         assert row.diagnosis_status == "inconclusive"
-        assert row.metrics_json["total_tokens"] == 450
+        assert fake_model.direct_calls >= 1
+        assert row.metrics_json["model_calls"] == fake_model.direct_calls
+        assert row.metrics_json["total_tokens"] == fake_model.direct_calls * 150
+        assert "Respond with ONE JSON object" in fake_model.prompts[0]
     finally:
         db.close()
         engine.dispose()

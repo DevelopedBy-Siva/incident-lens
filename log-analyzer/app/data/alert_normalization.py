@@ -38,6 +38,17 @@ def _text(value: Any) -> str | None:
     return value or None
 
 
+_SHOP_EASY_OPERATIONS = {"checkout", "checkout-service", "payment", "inventory"}
+
+
+def canonical_telemetry_service(service: Any) -> str:
+    """Resolve route labels to the service name actually emitted by telemetry."""
+    cleaned = str(service or "").strip()
+    if cleaned.lower() in {"shopeasy", *_SHOP_EASY_OPERATIONS}:
+        return "shopeasy"
+    return cleaned or "application"
+
+
 def _merged_maps(*values: Any) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     for value in values:
@@ -99,6 +110,10 @@ def normalize_alert_metadata(
         or _text(integration_service)
         or "application"
     )
+    alert_service_label = service
+    service_key = service.strip().lower()
+    application_operation = service_key if service_key in _SHOP_EASY_OPERATIONS else None
+    telemetry_service = canonical_telemetry_service(service)
     raw_state = (
         _text(alert.get("status"))
         or _text(notification.get("alert_transition"))
@@ -138,9 +153,11 @@ def normalize_alert_metadata(
     starts_at = (
         parse_utc_timestamp(alert.get("startsAt"))
         or parse_utc_timestamp(notification.get("triggered_at"))
-        or received_at
     )
     ends_at = parse_utc_timestamp(alert.get("endsAt"))
+    # Grafana can send its zero-time sentinel while an alert is still firing.
+    if ends_at and ends_at.year <= 1:
+        ends_at = None
     folder = (
         _text(labels.get("grafana_folder"))
         or _text(labels.get("folder"))
@@ -149,7 +166,16 @@ def normalize_alert_metadata(
     return {
         "provider": provider,
         "alert_name": alert_name,
-        "service": service,
+        "service": telemetry_service,
+        "alert_service_label": alert_service_label,
+        "application_operation": application_operation,
+        "telemetry_service": telemetry_service,
+        "delivery_id": (
+            _text(notification.get("delivery_id"))
+            or _text(notification.get("notification_id"))
+            or _text(alert.get("delivery_id"))
+            or _text(alert.get("notification_id"))
+        ),
         "severity": _text(labels.get("severity")) or _text(labels.get("priority")) or _text(notification.get("priority")),
         "state": state,
         "raw_state": raw_state,
@@ -166,7 +192,7 @@ def normalize_alert_metadata(
         "generator_url": _text(alert.get("generatorURL")) or _text(alert.get("generatorUrl")),
         "dashboard_url": _text(alert.get("dashboardURL")) or _text(alert.get("dashboardUrl")),
         "panel_url": _text(alert.get("panelURL")) or _text(alert.get("panelUrl")),
-        "starts_at": starts_at.isoformat(),
+        "starts_at": starts_at.isoformat() if starts_at else None,
         "ends_at": ends_at.isoformat() if ends_at else None,
         "fingerprint": _text(alert.get("fingerprint")),
         "received_at": as_utc(received_at).isoformat(),

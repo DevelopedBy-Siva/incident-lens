@@ -268,7 +268,7 @@ describe("Redesigned InvestigationPage Workbench", () => {
     // Compact horizontal metrics
     expect(screen.getByText("13.4s")).toBeInTheDocument();
     expect(screen.getByText("7.4K")).toBeInTheDocument();
-    expect(screen.getByText("1")).toBeInTheDocument();
+    expect(screen.getByText("Tool calls").nextElementSibling).toHaveTextContent("1");
     expect(screen.getByText("Unavailable")).toBeInTheDocument();
 
     // Recommendations tab, Evidence shows count
@@ -441,17 +441,14 @@ describe("Redesigned InvestigationPage Workbench", () => {
     render(<InvestigationPage />);
     await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
 
-    // Exactly five primary section headings in Overview
+    // Overview has two heading sections and three disclosure sections.
     const overviewHeadings = screen
       .getAllByRole("heading", { level: 2 })
       .map((h) => h.textContent);
-    expect(overviewHeadings).toEqual([
-      "Summary",
-      "Diagnosis",
-      "Key findings",
-      "Recommended next steps",
-      "Limitations",
-    ]);
+    expect(overviewHeadings).toEqual(["Summary", "Diagnosis"]);
+    for (const label of ["Key findings", "Recommended next steps", "Limitations"]) {
+      expect(screen.getByText(label).closest("summary")).toBeInTheDocument();
+    }
 
     // Removed standalone citation collection, alert context, repetitive hypotheses, low-value tag bullet, and technical metadata
     expect(screen.queryByText(/Cited evidence:/i)).not.toBeInTheDocument();
@@ -472,9 +469,13 @@ describe("Redesigned InvestigationPage Workbench", () => {
     fireEvent.click(expandMoreBtn);
     expect(screen.getByRole("button", { name: /Inspect evidence E5/i })).toBeInTheDocument();
 
-    // Single category recommendations suppress repeated per-bullet category badges
-    expect(screen.getByText("· Additional investigation")).toBeInTheDocument();
-    expect(screen.queryAllByText("Additional investigation")).toHaveLength(0);
+    // Single-category remediation shows actions without repeating the category badge.
+    const nextSteps = screen.getByText("Recommended next steps").closest("summary");
+    expect(nextSteps).toHaveTextContent("2");
+    fireEvent.click(nextSteps);
+    expect(screen.getByText("Collect latency metrics.")).toBeInTheDocument();
+    expect(screen.getByText("Verify downstream health checks.")).toBeInTheDocument();
+    expect(screen.queryByText("Additional investigation")).not.toBeInTheDocument();
 
     // Telemetry limitations grouped by capability with raw technical error hidden until expanded
     expect(screen.getByText("Metrics")).toBeInTheDocument();

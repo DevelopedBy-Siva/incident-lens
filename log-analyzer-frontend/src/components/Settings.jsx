@@ -94,7 +94,7 @@ function Settings() {
     password: "",
   });
   const [openSections, setOpenSections] = useState({
-    limits: true,
+    limits: false,
     notifications: false,
     llm: false,
     safety: false,
@@ -497,7 +497,7 @@ function Settings() {
                       name="input_cost_per_1m_usd"
                       min="0"
                       max="100000"
-                      step="0.000001"
+                      step="any"
                       value={form.input_cost_per_1m_usd}
                       onChange={handleChange}
                       disabled={settings.is_test}
@@ -518,7 +518,7 @@ function Settings() {
                       name="output_cost_per_1m_usd"
                       min="0"
                       max="100000"
-                      step="0.000001"
+                      step="any"
                       value={form.output_cost_per_1m_usd}
                       onChange={handleChange}
                       disabled={settings.is_test}
@@ -528,7 +528,7 @@ function Settings() {
                   </div>
                 </div>
                 <p className="-mt-2 text-[11px] text-google-muted">
-                  Used to estimate investigation cost. Enter both rates, or leave both blank to use the built-in model price when available.
+                  Used to estimate investigation cost. Enter both rates and click Save changes, or leave both blank to use the built-in model price when available.
                 </p>
                 <div>
                   <label
@@ -569,6 +569,24 @@ function Settings() {
                       : "Enter credentials for the selected provider. Deterministic investigations work without LLM credentials."}
                   </p>
                 </div>
+
+                {requestError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+                  >
+                    {requestError}
+                  </div>
+                )}
+
+                {saved && (
+                  <div
+                    role="status"
+                    className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300"
+                  >
+                    Settings saved.
+                  </div>
+                )}
 
                 {llmTestResult && (
                   <div

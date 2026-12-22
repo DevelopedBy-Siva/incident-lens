@@ -34,8 +34,8 @@ from app.serving.evidence_provider import (
 from app.serving.agentic_investigator import (
     MAX_INVESTIGATION_SECONDS,
     MAX_MODEL_CALLS,
-    MAX_RETRIES_PER_FAILED_TOOL,
     MAX_TOOL_CALLS,
+    MAX_TOTAL_TOKENS,
     run_agentic_investigation,
 )
 from app.serving.deterministic_investigator import run_deterministic_investigation
@@ -638,16 +638,27 @@ class ScenarioInvestigationManager:
                 extra_secrets = []
                 from app.serving.live_incident_runner import _collect_project_secrets
                 extra_secrets = _collect_project_secrets(integrations)
+                from app.serving.mcp_runtime import select_incident_evidence_mcp_integrations
+                mcp_rows = select_incident_evidence_mcp_integrations(integrations)
             else:
                 provider = load_telemetry_provider(row.scenario_id)
                 auth_context = None
                 extra_secrets = []
+                mcp_rows = []
             settings = configured_llm_settings()
+            project_max_total_tokens = MAX_TOTAL_TOKENS
             if live_project_id and row.workflow != "deterministic":
                 from app.serving.live_incident_runner import _resolve_project_llm_settings
                 project_settings = _resolve_project_llm_settings(db, project)[1]
                 if project_settings is not None:
                     settings = project_settings
+                from app.control.models import Project
+                proj_row = db.query(Project).filter(Project.id == live_project_id).first()
+                if proj_row is not None and getattr(proj_row, "max_total_tokens", None):
+                    try:
+                        project_max_total_tokens = max(1000, min(200_000, int(proj_row.max_total_tokens)))
+                    except (TypeError, ValueError):
+                        project_max_total_tokens = MAX_TOTAL_TOKENS
             # End the setup transaction before any provider or model call. Each
             # progress callback opens and commits only its short persistence unit.
             db.commit()
@@ -658,9 +669,23 @@ class ScenarioInvestigationManager:
             )
 
             report: InvestigationReport
+            from app.serving.mcp_runtime import MCPSessionPool
+
+            def _run_with_mcp(investigator: Any, *args: Any, **kwargs: Any) -> Any:
+                if not mcp_rows:
+                    return investigator(*args, **kwargs)
+                with MCPSessionPool() as mcp_runtime:
+                    return investigator(
+                        *args,
+                        mcp_runtime=mcp_runtime,
+                        mcp_integrations=mcp_rows,
+                        **kwargs,
+                    )
+
             try:
                 if row.workflow == "deterministic":
-                    report = run_deterministic_investigation(
+                    report = _run_with_mcp(
+                        run_deterministic_investigation,
                         provider,
                         investigation_id=row.id,
                         auth_context=auth_context,
@@ -668,58 +693,33 @@ class ScenarioInvestigationManager:
                         on_event=_on_event,
                     )
                 elif row.workflow == "single_call_llm":
-                    report = run_single_call_investigation(
+                    report = _run_with_mcp(
+                        run_single_call_investigation,
                         provider,
                         investigation_id=row.id,
                         settings=settings,
                         chat_model=chat_model,
+                        max_total_tokens=project_max_total_tokens,
                         auth_context=auth_context,
                         extra_secrets=extra_secrets,
                         on_event=_on_event,
                     )
                 else:
-                    mcp_rows = [
-                        integration for integration in integrations
-                        if integration.enabled
-                        and integration.integration_type in {"grafana_mcp", "supabase_mcp"}
-                        and str((integration.config_json or {}).get({
-                            "grafana_mcp": "mcp_endpoint",
-                            "supabase_mcp": "endpoint",
-                        }[integration.integration_type]) or "").strip()
-                    ]
-                    if mcp_rows:
-                        from app.serving.mcp_runtime import MCPSessionPool
-
-                        with MCPSessionPool() as mcp_runtime:
-                            report = run_agentic_investigation(
-                                provider,
-                                investigation_id=row.id,
-                                settings=settings,
-                                chat_model=chat_model,
-                                max_tool_calls=MAX_TOOL_CALLS,
-                                max_model_calls=MAX_MODEL_CALLS,
-                                timeout_seconds=MAX_INVESTIGATION_SECONDS,
-                                max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
-                                auth_context=auth_context,
-                                mcp_runtime=mcp_runtime,
-                                mcp_integrations=mcp_rows,
-                                extra_secrets=extra_secrets,
-                                on_event=_on_event,
-                            )
-                    else:
-                        report = run_agentic_investigation(
-                            provider,
-                            investigation_id=row.id,
-                            settings=settings,
-                            chat_model=chat_model,
-                            max_tool_calls=MAX_TOOL_CALLS,
-                            max_model_calls=MAX_MODEL_CALLS,
-                            timeout_seconds=MAX_INVESTIGATION_SECONDS,
-                            max_retries_per_failed_tool=MAX_RETRIES_PER_FAILED_TOOL,
-                            auth_context=auth_context,
-                            extra_secrets=extra_secrets,
-                            on_event=_on_event,
-                        )
+                    report = _run_with_mcp(
+                        run_agentic_investigation,
+                        provider,
+                        investigation_id=row.id,
+                        settings=settings,
+                        chat_model=chat_model,
+                        max_tool_calls=MAX_TOOL_CALLS,
+                        max_model_calls=MAX_MODEL_CALLS,
+                        max_total_tokens=project_max_total_tokens,
+                        timeout_seconds=MAX_INVESTIGATION_SECONDS,
+                        prefetch_baseline=True,
+                        auth_context=auth_context,
+                        extra_secrets=extra_secrets,
+                        on_event=_on_event,
+                    )
             finally:
                 if hasattr(provider, "close"):
                     provider.close()

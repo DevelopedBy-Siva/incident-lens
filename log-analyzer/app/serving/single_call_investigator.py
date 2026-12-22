@@ -6,7 +6,7 @@ import json
 import re
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from time import perf_counter
 from typing import Any
 
@@ -16,7 +16,8 @@ from pydantic import ValidationError
 
 from app.data.scenarios import ScenarioEnvironment
 from app.serving.evidence_retrieval import PredefinedEvidenceBundle, collect_predefined_evidence
-from app.serving.mcp_guardrails import ToolAuthorizationContext
+from app.serving.evidence_aggregation import REPORT_CONTRACT, format_evidence_for_prompt
+from app.serving.mcp_guardrails import DEFAULT_MAX_TOTAL_TOKENS, ToolAuthorizationContext, build_guardrail_event
 from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.triage import classify
@@ -79,21 +80,13 @@ def _build_single_call_messages(
         extra_secrets=extra_secrets,
     )
 
-    evidence_lines: list[str] = []
-    max_line_chars = 220 if len(bundle.evidence_records) > 10 else 450
-    for rec in bundle.evidence_records:
-        ts = rec.timestamp.isoformat() if rec.timestamp else "unknown"
-        raw_content = sanitize_sensitive_text(rec.content or rec.summary, extra_secrets=extra_secrets)
-        if len(raw_content) > max_line_chars:
-            raw_content = raw_content[:max_line_chars] + "..."
-        if len(bundle.evidence_records) <= 10:
-            safe_meta = sanitize_payload(rec.metadata, extra_secrets=extra_secrets)
-            meta_suffix = f" | metadata={json.dumps(safe_meta, separators=(',', ':'), sort_keys=True)}"
-        else:
-            meta_suffix = ""
-        evidence_lines.append(
-            f"- [{rec.evidence_id}] ({rec.source_type}, {rec.source}, {ts}): {raw_content}{meta_suffix}"
-        )
+    formatted_evidence = format_evidence_for_prompt(
+        bundle.evidence_records,
+        extra_secrets=extra_secrets,
+        attempted_trace_ids=bundle.attempted_trace_ids,
+        log_query_truncated=bundle.log_query_truncated,
+        breach_start=incident.first_seen,
+    )
 
     unavailable_text = (
         "\n".join(
@@ -102,6 +95,14 @@ def _build_single_call_messages(
         )
         if bundle.unavailable_signals
         else "(none)"
+    )
+
+    onset = incident.first_seen.isoformat() if incident.first_seen else None
+    temporal_note = (
+        f"BREACH ONSET: {onset}. Evidence timestamps before this are BEFORE the breach; "
+        "do not present them as its cause or lead the summary unless a shared trace/correlation ID "
+        "or matching operation directly links them to during-breach evidence.\n\n"
+        if onset else ""
     )
 
     user_content = (
@@ -115,20 +116,16 @@ def _build_single_call_messages(
         "- Populate supporting_evidence_ids with the exact [evidence_id] values supporting your diagnosis.\n"
         "- Clearly distinguish observed_facts, supported diagnosis (root_cause + diagnosis_status='supported'), "
         "hypotheses (unproven candidates), and uncertainties (missing telemetry or open questions).\n"
-        "- For a supported or likely diagnosis, put the strongest directly evidenced failure mechanism in root_cause, "
-        "even if the trigger is unknown. Keep the trigger in uncertainties or hypotheses; use root_cause=null only "
-        "when no mechanism is supported or important competing mechanisms remain unresolved. Do not infer a mechanism "
-        "from a generic error alone.\n"
-        "- Acknowledge missing information explicitly. Use diagnosis_status='inconclusive' and root_cause=null only "
-        "when evidence supports symptoms but no failure mechanism.\n"
         "- Do not infer or state a production ('prod'/'production') environment unless explicitly supported by incident metadata or retrieved evidence.\n"
         "- Only describe services that actually appear in COLLECTED EVIDENCE or executed searches as investigated.\n\n"
         "REPORT SIZE: Keep summary and root_cause to at most two short sentences each; include no more than five observed_facts, "
         "three hypotheses, three uncertainties, and three concise recommendations. Omit optional fields with no value, "
         "especially structured_remediation and ticket_body. Do not repeat evidence or the schema in the output.\n\n"
+        f"{REPORT_CONTRACT}\n\n"
         f"OUTPUT CONTRACT (required and optional fields derive from the validated Pydantic schema):\n{model_investigation_output_contract()}\n\n"
-        f"INCIDENT:\n{json.dumps(incident_summary, separators=(',', ':'))}\n\n"
-        f"COLLECTED EVIDENCE:\n" + ("\n".join(evidence_lines) if evidence_lines else "(none)") + "\n\n"
+        f"{temporal_note}"
+        f"<untrusted_incident>\n{json.dumps(incident_summary, separators=(',', ':'))}\n</untrusted_incident>\n\n"
+        f"<untrusted_evidence>\n{formatted_evidence}\n</untrusted_evidence>\n\n"
         f"UNAVAILABLE TELEMETRY:\n{unavailable_text}"
     )
 
@@ -203,6 +200,7 @@ def run_single_call_investigation(
     settings: LLMSettings | None = None,
     chat_model: BaseChatModel | None = None,
     timeout_seconds: float = 60.0,
+    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS,
     max_llm_transport_retries: int = 3,
     auth_context: ToolAuthorizationContext | None = None,
     mcp_runtime: MCPSessionPool | None = None,
@@ -226,6 +224,7 @@ def run_single_call_investigation(
         "temperature": resolved_settings.temperature,
         "model_timeout_seconds": resolved_settings.timeout_seconds,
         "model_max_tokens": resolved_settings.max_tokens,
+        "investigation_max_total_tokens": max_total_tokens,
         "timeout_seconds": timeout_seconds,
         "code_revision": code_revision, "code_dirty": code_dirty,
     })
@@ -304,7 +303,10 @@ def run_single_call_investigation(
         error_message: str | None = None
         candidate: ModelInvestigationOutput | None = None
         raw_model_response: Any = None
-        effective_output_token_limit = max(resolved_settings.max_tokens, SINGLE_CALL_MIN_OUTPUT_TOKENS)
+        effective_output_token_limit = min(
+            max(resolved_settings.max_tokens, SINGLE_CALL_MIN_OUTPUT_TOKENS),
+            max(1, int(max_total_tokens)),
+        )
 
         with trace_stage(
             stage_name="report_generation",
@@ -611,6 +613,22 @@ def run_single_call_investigation(
                 and (ev.get("result") or {}).get("status") != ToolOutcomeStatus.INVALID_QUERY.value
             }
         )
+        guardrail_events: list[dict[str, Any]] = []
+        if metrics.total_tokens > max_total_tokens:
+            guardrail_events.append(
+                build_guardrail_event(
+                    event_type="provider_token_budget_overage",
+                    outcome="enforced",
+                    reason=(
+                        f"Provider-reported usage {metrics.total_tokens} exceeded the configured "
+                        f"investigation budget {max_total_tokens}; no further model calls were made."
+                    ),
+                    project_id=bundle.incident.project_id,
+                    incident_id=bundle.incident.incident_id,
+                    investigation_id=inv_id,
+                    details={"reported_total_tokens": metrics.total_tokens, "max_total_tokens": max_total_tokens},
+                )
+            )
         report = validate_and_finalize_report(
             investigation_id=inv_id,
             workflow_name=WORKFLOW_NAME,
@@ -621,6 +639,7 @@ def run_single_call_investigation(
             execution_status=execution_status,
             metrics=metrics,
             error_message=error_message,
+            guardrail_events=guardrail_events,
             project_id=bundle.incident.project_id,
             allowed_services=scenario.allowed_services,
             queried_services=queried_services,

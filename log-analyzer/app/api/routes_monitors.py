@@ -22,7 +22,7 @@ from app.data.ingestion.log_source import (
     LogSourceAuthenticationError,
     LogSourceError,
 )
-from app.data.alert_normalization import as_utc, normalize_alert_metadata, parse_utc_timestamp, utc_now
+from app.data.alert_normalization import as_utc, canonical_telemetry_service, normalize_alert_metadata, parse_utc_timestamp, utc_now
 from app.data.models import AlertMonitor, Incident, IncidentAlertEvent
 from app.serving.live_incident_runner import ensure_default_safety_policies
 from app.shared.database import get_db
@@ -172,8 +172,8 @@ def _split_legacy_alert_episode(
     """Fork one episode from a legacy incident that already contains several starts.
 
     Existing incident and investigation history stays attached to its original row.
-    Matching alert events are copied into a new episode-scoped incident so the new
-    episode can be investigated on its own when the alert is next delivered.
+    Matching alert events move to the new episode so one notification belongs to
+    exactly one incident and retains its original identity and payload.
     """
     episode_events = (
         db.query(IncidentAlertEvent)
@@ -188,6 +188,16 @@ def _split_legacy_alert_episode(
     )
     if not episode_events:
         return incident
+    episode_event_ids = [event.id for event in episode_events]
+    retained_events = (
+        db.query(IncidentAlertEvent)
+        .filter(
+            IncidentAlertEvent.project_id == incident.project_id,
+            IncidentAlertEvent.incident_id == incident.id,
+            ~IncidentAlertEvent.id.in_(episode_event_ids),
+        )
+        .all()
+    )
     firing_events = [event for event in episode_events if event.alert_state != "Recovered"]
     last_seen = max(
         (as_utc(event.received_at, event.triggered_at) for event in episode_events),
@@ -214,20 +224,14 @@ def _split_legacy_alert_episode(
     db.add(fork)
     db.flush()
     for event in episode_events:
-        db.add(IncidentAlertEvent(
-            incident_id=fork.id,
-            project_id=event.project_id,
-            source_system=event.source_system,
-            monitor_id=event.monitor_id,
-            monitor_name=event.monitor_name,
-            alert_state=event.alert_state,
-            priority=event.priority,
-            message=event.message,
-            raw_payload_json=event.raw_payload_json,
-            normalized_json=event.normalized_json,
-            triggered_at=event.triggered_at,
-            received_at=event.received_at,
-        ))
+        event.incident_id = fork.id
+    if retained_events:
+        incident.first_seen = min(as_utc(event.triggered_at, event.received_at) for event in retained_events)
+        incident.last_seen = max(as_utc(event.received_at, event.triggered_at) for event in retained_events)
+        incident.count = sum(1 for event in retained_events if event.alert_state != "Recovered")
+        incident.sample_lines = list(dict.fromkeys(
+            event.message for event in reversed(retained_events) if event.message
+        ))[:5]
     db.flush()
     return fork
 
@@ -258,6 +262,36 @@ def _ingest_monitor_alert(
     signature = f"alert:{monitor_id}" if monitor_id else f"alert:{monitor_name[:60]}"
     identity_aliases = tuple(dict.fromkeys((monitor_id, *monitor_id_aliases)))
     signature_aliases = tuple(f"alert:{identity}" for identity in identity_aliases if identity)
+    delivery_id = str((normalized_metadata or {}).get("delivery_id") or "").strip()
+    if delivery_id:
+        # Only provider-issued delivery IDs identify a transport retry. Similar
+        # payloads can be legitimate repeat notifications and remain separate.
+        prior_events = (
+            db.query(IncidentAlertEvent)
+            .filter(
+                IncidentAlertEvent.project_id == project.id,
+                IncidentAlertEvent.source_system == source_system,
+            )
+            .all()
+        )
+        for event in prior_events:
+            stored = event.normalized_json if isinstance(event.normalized_json, dict) else {}
+            same_alert = (
+                event.monitor_id == monitor_id
+                or (
+                    (normalized_metadata or {}).get("fingerprint")
+                    and stored.get("fingerprint") == (normalized_metadata or {}).get("fingerprint")
+                )
+            )
+            if same_alert and str(stored.get("delivery_id") or "").strip() == delivery_id:
+                return {
+                    "incident_id": event.incident_id,
+                    "created": False,
+                    "alert_state": event.alert_state,
+                    "manual_action_required": True,
+                    "investigation_id": None,
+                    "duplicate_delivery": True,
+                }
     candidates = (
         db.query(Incident)
         .filter(
@@ -282,12 +316,17 @@ def _ingest_monitor_alert(
             .all()
         )
         expected_fingerprint = str((normalized_metadata or {}).get("fingerprint") or "").strip()
-        expected_service = str((normalized_metadata or {}).get("service") or service or "").strip().lower()
+        expected_service = canonical_telemetry_service(
+            (normalized_metadata or {}).get("telemetry_service")
+            or (normalized_metadata or {}).get("service") or service
+        ).strip().lower()
         exact_episode_events = []
         for event, candidate in possible_episode_events:
             stored = event.normalized_json if isinstance(event.normalized_json, dict) else {}
             stored_fingerprint = str(stored.get("fingerprint") or "").strip()
-            stored_service = str(stored.get("service") or candidate.source or "").strip().lower()
+            stored_service = canonical_telemetry_service(
+                stored.get("telemetry_service") or stored.get("service") or candidate.source
+            ).strip().lower()
             # Legacy identifiers were based on alert name/rule UID. Use those
             # aliases only when their stored fingerprint/service still identify
             # this exact Grafana alert instance.
@@ -324,13 +363,7 @@ def _ingest_monitor_alert(
         # active-episode dedupe behavior based on the most recent alert state.
         if episode_started_at is None and active_candidates:
             incident = active_candidates[0]
-        elif alert_state == "Recovered" and active_candidates:
-            # Late or incomplete resolution messages still attach to an active
-            # episode; the incident itself remains open for human resolution.
-            incident = active_candidates[0]
-        elif alert_state == "Recovered" and candidates:
-            # A delayed resolution can follow an operator status change.
-            incident = candidates[0]
+        # An unmatched recovery is ambiguous. Never append it to another episode.
 
     created = False
     if incident is None:
@@ -344,7 +377,7 @@ def _ingest_monitor_alert(
             }
         incident = Incident(
             project_id=project.id,
-            source=service or "application",
+            source=canonical_telemetry_service(service),
             environment=environment or "unknown",
             signature=signature,
             title=monitor_name,
@@ -370,7 +403,7 @@ def _ingest_monitor_alert(
             incident.title = monitor_name
             incident.monitor_name = monitor_name
         if service:
-            incident.source = service
+            incident.source = canonical_telemetry_service(service)
         if priority:
             incident.priority = priority
         if detection_rule:
@@ -616,7 +649,7 @@ def receive_alert_webhook(
         monitor_id = str(metadata.get("fingerprint") or rule_uid or alert_name or "manual-alert")
         alert_state = str(metadata["state"])
         priority = normalize_priority(metadata.get("severity"))
-        service = str(metadata.get("service") or "application")
+        service = str(metadata.get("telemetry_service") or metadata.get("service") or "application")
         tags = _parse_tags(payload.tags, labels)
         message = (
             metadata.get("summary")

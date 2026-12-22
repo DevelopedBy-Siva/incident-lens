@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import IncidentsPage from "./IncidentsPage";
 import IncidentDetailPage from "./IncidentDetailPage";
 import InvestigationPage from "./InvestigationPage";
@@ -62,19 +62,20 @@ describe("Simplified IncidentLens UI flow", () => {
   test("IncidentsPage shows incident IDs with essential fields and no dashboard stats cards", () => {
     render(<IncidentsPage />);
 
-    expect(
-      screen.getByRole("heading", { name: "ShopEasy checkout latency elevated" })
-    ).toBeInTheDocument();
+    expect(screen.getByText("ShopEasy checkout latency elevated")).toBeInTheDocument();
+    const incidentRow = screen.getByRole("link", {
+      name: "Open ShopEasy checkout latency elevated",
+    });
+    expect(incidentRow).toBeInTheDocument();
     expect(screen.getByText("checkout")).toBeInTheDocument();
-    expect(screen.getByText("High")).toBeInTheDocument();
+    expect(within(incidentRow).getByText("High")).toBeInTheDocument();
     expect(screen.getByText("open")).toBeInTheDocument();
 
     expect(screen.getByText("INC-11703211")).toBeInTheDocument();
-    expect(screen.queryByText("Critical")).not.toBeInTheDocument();
+    expect(within(incidentRow).queryByText("Critical")).not.toBeInTheDocument();
 
-    expect(
-      screen.getByRole("link", { name: /ShopEasy checkout latency elevated/i })
-    ).toHaveAttribute("href", "/incidents/inc-1");
+    fireEvent.click(incidentRow);
+    expect(mockNavigate).toHaveBeenCalledWith("/incidents/inc-1");
   });
 
   test("IncidentDetailPage caps recent investigations, formats workflow names, and runs prominent Investigate", async () => {

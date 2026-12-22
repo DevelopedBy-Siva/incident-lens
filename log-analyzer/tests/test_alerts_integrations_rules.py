@@ -101,8 +101,10 @@ def test_legacy_incident_with_multiple_grafana_starts_is_forked_without_rewritin
         assert fork.status == "open"
         original_events = session.query(IncidentAlertEvent).filter(IncidentAlertEvent.incident_id == merged.id).all()
         fork_events = session.query(IncidentAlertEvent).filter(IncidentAlertEvent.incident_id == fork_id).all()
-        assert len(original_events) == 2
+        assert len(original_events) == 1
         assert len(fork_events) == 2
+        assert merged.count == 1
+        assert merged.first_seen.replace(tzinfo=timezone.utc) == first_start
         assert {event.triggered_at.replace(tzinfo=timezone.utc) for event in fork_events} == {latest_start}
 
         repeated = _ingest_monitor_alert(
@@ -314,7 +316,10 @@ def test_grafana_monitors_sync_webhook_rules_lifecycle_and_feedback():
         )
         assert grafana_payload.status_code == 200
         grafana_incident = client.get(f"/api/incidents/{grafana_payload.json()['incident_id']}").json()
-        assert grafana_incident["source"] == "checkout"
+        assert grafana_incident["source"] == "shopeasy"
+        assert grafana_incident["telemetry_service"] == "shopeasy"
+        assert grafana_incident["application_operation"] == "checkout"
+        assert grafana_incident["alert_service_label"] == "checkout"
         assert grafana_incident["monitor_name"] == "ShopEasy checkout error rate elevated"
         assert "Checkout failure rate exceeds 5%" in grafana_incident["sample_lines"][0]
         assert grafana_incident["first_seen"].endswith("+00:00")
@@ -705,10 +710,69 @@ def test_webhook_episode_lifecycle_deduplication_recovery_replay_and_new_episode
         assert inc2_detail["count"] == 1
         assert inc2_detail["status"] == "open"
 
+        # An unmatched recovery for another episode must not attach to episode 2.
+        unmatched_recovery = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "resolved", "alerts": [{
+                **ep1_alert,
+                "status": "resolved",
+                "startsAt": "2026-12-17T06:30:00Z",
+                "endsAt": "2026-12-17T06:31:00Z",
+            }]},
+            headers={"X-Webhook-Secret": webhook_secret},
+        )
+        assert unmatched_recovery.status_code == 200
+        assert unmatched_recovery.json()["incident_id"] is None
+        assert client.get(f"/api/incidents/{inc2_id}").json()["alert_event_count"] == 1
+
         inc1_recheck = client.get(f"/api/incidents/{inc1_id}").json()
         assert inc1_recheck["first_seen"] == inc1_first_seen
         assert inc1_recheck["count"] == 3
         assert inc1_recheck["last_seen"] >= inc1_last_seen
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_webhook_delivery_id_dedupes_transport_retries_but_preserves_unidentified_repeats():
+    client, _, project, engine = _make_client()
+    try:
+        client.put(
+            "/api/integrations/grafana_mcp",
+            json={"enabled": True, "config": {"provider": "grafana", "grafana_url": "https://grafana.test", "auth_token": "token"}},
+        )
+        secret = client.get("/api/integrations/grafana_mcp/webhook-secret").json()["webhook_secret"]
+        alert = {
+            "status": "firing",
+            "fingerprint": "delivery-id-fingerprint",
+            "labels": {"alertname": "Checkout errors", "service": "checkout"},
+            "annotations": {"summary": "Checkout errors elevated"},
+            "startsAt": "2026-12-19T10:00:00Z",
+        }
+        first = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"notification_id": "delivery-1", "status": "firing", "alerts": [alert]},
+            headers={"X-Webhook-Secret": secret},
+        ).json()
+        retry = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"notification_id": "delivery-1", "status": "firing", "alerts": [alert]},
+            headers={"X-Webhook-Secret": secret},
+        ).json()
+        assert retry["incident_id"] == first["incident_id"]
+        assert retry["duplicate_delivery"] is True
+        detail = client.get(f"/api/incidents/{first['incident_id']}").json()
+        assert detail["alert_event_count"] == 1
+        assert detail["count"] == 1
+
+        # Without an explicit provider ID, payload similarity is not proof of a retry.
+        repeat = client.post(
+            f"/api/webhooks/grafana/{project.id}",
+            json={"status": "firing", "alerts": [alert]},
+            headers={"X-Webhook-Secret": secret},
+        ).json()
+        assert repeat["incident_id"] == first["incident_id"]
+        assert client.get(f"/api/incidents/{first['incident_id']}").json()["alert_event_count"] == 2
     finally:
         app.dependency_overrides.clear()
         engine.dispose()

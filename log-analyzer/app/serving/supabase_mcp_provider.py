@@ -32,7 +32,7 @@ SUPABASE_MCP_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "get_lock_waits": ("execute_sql", "get_lock_waits"),
     "get_slow_queries": ("execute_sql", "get_slow_queries"),
     "execute_readonly_sql": ("execute_sql", "execute_readonly_sql"),
-    "get_database_logs": ("get_logs", "query_logs"),
+    "get_database_logs": ("query_logs", "get_logs"),
     "get_database_advisors": ("get_advisors",),
 }
 
@@ -94,6 +94,30 @@ def select_supabase_remote_tool(
 
 def _find_property(properties: Mapping[str, Any], candidates: tuple[str, ...]) -> str | None:
     return next((name for name in candidates if name in properties), None)
+
+
+def _incident_log_window(request: Mapping[str, Any]) -> tuple[datetime, datetime]:
+    value = request.get("time_range")
+    if not isinstance(value, Mapping):
+        raise SupabaseMCPMappingError("Database logs require the incident time_range.")
+    try:
+        start = datetime.fromisoformat(str(value.get("start") or "").replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(value.get("end") or "").replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise SupabaseMCPMappingError("Database log time_range must contain valid ISO timestamps.") from exc
+    if start.tzinfo is None or end.tzinfo is None:
+        raise SupabaseMCPMappingError("Database log time_range timestamps must include a timezone.")
+    start = start.astimezone(timezone.utc)
+    end = end.astimezone(timezone.utc)
+    if start >= end:
+        raise SupabaseMCPMappingError("Database log time_range.start must be earlier than time_range.end.")
+    if end - start > timedelta(hours=24):
+        raise SupabaseMCPMappingError("Database log time_range must not exceed 24 hours.")
+    return start, end
+
+
+def _iso_utc(value: datetime) -> str:
+    return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _server_sql_connection_stats() -> str:
@@ -231,6 +255,8 @@ def build_supabase_remote_arguments(
         meta_ctx["uses_diagnostic_view"] = validation.uses_diagnostic_view
 
     elif capability == "get_database_logs":
+        start_utc, end_utc = _incident_log_window(request)
+        start_value, end_value = _iso_utc(start_utc), _iso_utc(end_utc)
         raw_log_source = request.get("log_source") if request.get("log_source") is not None else request.get("service")
         service = str(raw_log_source or "postgres").strip().lower()
         raw_allowed_sources = integration_config.get("allowed_log_sources")
@@ -249,26 +275,30 @@ def build_supabase_remote_arguments(
         meta_ctx["log_source"] = log_source
         if tool_name == "get_logs":
             svc_key = _find_property(props, ("service",)) or "service"
+            start_key = _find_property(props, ("iso_timestamp_start", "start", "start_time", "startTime", "from"))
+            end_key = _find_property(props, ("iso_timestamp_end", "end", "end_time", "endTime", "to"))
+            if not start_key or not end_key:
+                raise SupabaseMCPMappingError("Discovered Supabase log tool cannot enforce the incident time range.")
             args[svc_key] = service
+            args[start_key] = start_value
+            args[end_key] = end_value
             meta_ctx["sanitized_query"] = f"get_logs(service={service})"
         else:
-            lookback_min = max(1, min(int(request.get("lookback_minutes") or 60), 1440))
             sql_key = _find_property(props, ("sql", "query")) or "sql"
             args[sql_key] = (
                 f"SELECT timestamp, event_message, source FROM logs "
                 f"WHERE source = '{log_source}' "
+                f"AND timestamp >= '{start_value}' AND timestamp <= '{end_value}' "
                 f"ORDER BY timestamp DESC LIMIT {MAX_SQL_LIMIT}"
             )
-            now_utc = datetime.now(timezone.utc)
-            start_utc = now_utc - timedelta(minutes=lookback_min)
             start_key = _find_property(props, ("iso_timestamp_start", "start"))
             end_key = _find_property(props, ("iso_timestamp_end", "end"))
             if start_key:
-                args[start_key] = start_utc.isoformat().replace("+00:00", "Z")
+                args[start_key] = start_value
             if end_key:
-                args[end_key] = now_utc.isoformat().replace("+00:00", "Z")
+                args[end_key] = end_value
             meta_ctx["sanitized_query"] = args[sql_key]
-            meta_ctx["lookback_minutes"] = lookback_min
+            meta_ctx["time_range"] = {"start": start_value, "end": end_value}
 
     elif capability == "get_database_advisors":
         advisor_type = str(request.get("advisor_type") or "performance").strip().lower()

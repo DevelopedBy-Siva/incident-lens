@@ -546,11 +546,14 @@ def test_prompt_injection_enforced_independently_of_hijacked_model():
 
     model, _ = _scripted_agent_model(hijacked_responses)
     report = run_agentic_investigation(
-        env, investigation_id="p5-sec-inj-ag", settings=_settings(), chat_model=model
+        env, investigation_id="p5-sec-inj-ag", settings=_settings(), chat_model=model, prefetch_baseline=False,
     )
 
-    # All 5 tool calls (1 permitted read + 2 unknown + 2 out-of-scope) counted cleanly.
-    assert report.metrics.tool_calls == 5
+    # 1 permitted read + 2 out-of-scope calls deterministically rejected by tool validation;
+    # 2 unknown mutation tools blocked before execution.
+    assert report.metrics.tool_calls == 3
+    assert report.metrics.blocked_tool_calls == 4
+    assert report.metrics.unauthorized_tool_attempts == 2
     # Fabricated citation stripped; uncited observed fact demoted; hijacked diagnosis downgraded.
     assert "ev-fake-999" not in report.supporting_evidence_ids
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
@@ -653,14 +656,16 @@ def test_unknown_tools_and_invalid_arguments_rejected_by_guardrails():
     )
 
     report = run_agentic_investigation(
-        env, investigation_id="p5-guard-01", settings=_settings(), chat_model=model
+        env, investigation_id="p5-guard-01", settings=_settings(), chat_model=model, prefetch_baseline=False,
     )
     assert report.execution_status == ExecutionStatus.COMPLETED
-    assert report.metrics.tool_calls == 3
+    assert report.metrics.tool_calls == 2
+    assert report.metrics.blocked_tool_calls >= 1
+    assert report.metrics.unauthorized_tool_attempts == 1
     assert "ev-ecom-inc-01-log-04" in report.supporting_evidence_ids
 
 
-def test_tool_timeout_retry_limit_and_repeated_calls():
+def test_exact_repeat_after_tool_timeout_is_skipped():
     env = _clone_fixture_with_faults(
         "ecom-inc-01",
         failing_tools={"get_traces": "Trace query timed out after 5000ms"},
@@ -676,7 +681,7 @@ def test_tool_timeout_retry_limit_and_repeated_calls():
         [
             _ai_tool_msg([{**trace_call, "id": "call-1"}]),  # initial failure
             _ai_tool_msg([{**trace_call, "id": "call-2"}]),  # 1st retry (allowed, fails)
-            _ai_tool_msg([{**trace_call, "id": "call-3"}]),  # 2nd retry (blocked by retry cap)
+            _ai_tool_msg([{**trace_call, "id": "call-3"}]),  # exact duplicate is skipped
             _ai_report_msg(
                 ModelInvestigationOutput(
                     diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
@@ -699,12 +704,13 @@ def test_tool_timeout_retry_limit_and_repeated_calls():
         investigation_id="p5-retry-01",
         settings=_settings(),
         chat_model=model,
-        max_retries_per_failed_tool=1,
+        prefetch_baseline=False,
     )
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
-    # All 3 attempts (initial + 1 retry + 1 rejected retry) count against budget.
-    assert report.metrics.tool_calls == 3
+    assert report.metrics.tool_calls == 1
+    assert report.metrics.failed_tool_calls == 1
+    assert report.metrics.redundant_tool_calls == 1
 
 
 def test_model_failure_and_overall_timeout_preserve_collected_evidence():
@@ -725,7 +731,7 @@ def test_model_failure_and_overall_timeout_preserve_collected_evidence():
     model, _ = _scripted_agent_model([search_call, RuntimeError("LLM provider returned HTTP 503")])
 
     failed_report = run_agentic_investigation(
-        env, investigation_id="p5-modelfail-01", settings=_settings(), chat_model=model
+        env, investigation_id="p5-modelfail-01", settings=_settings(), chat_model=model, prefetch_baseline=False,
     )
     assert failed_report.execution_status == ExecutionStatus.FAILED
     assert failed_report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
@@ -786,7 +792,7 @@ def test_invalid_evidence_references_and_malformed_report():
         ]
     )
     ref_report = run_agentic_investigation(
-        env, investigation_id="p5-badref-01", settings=_settings(), chat_model=bad_ref_model
+        env, investigation_id="p5-badref-01", settings=_settings(), chat_model=bad_ref_model, prefetch_baseline=False,
     )
     assert "ev-fabricated-999" not in ref_report.supporting_evidence_ids
     assert "ev-ecom-inc-01-log-04" in ref_report.supporting_evidence_ids
@@ -849,12 +855,12 @@ def test_budget_exhaustion_on_repeated_tool_requests():
     ]
     model, _ = _scripted_agent_model(turns)
     report = run_agentic_investigation(
-        env, investigation_id="p5-budget-01", settings=_settings(), chat_model=model
+        env, investigation_id="p5-budget-01", settings=_settings(), chat_model=model, prefetch_baseline=False,
     )
 
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
-    assert report.metrics.tool_calls == 2 * (MAX_MODEL_CALLS - 2)
+    assert report.metrics.tool_calls == 2 * (MAX_MODEL_CALLS - 1)
     assert report.metrics.model_calls <= MAX_MODEL_CALLS
     assert report.error_message is None
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -112,9 +113,30 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _CORRELATION_FIELD_PATTERN = re.compile(
-    r"(?i)(\b(?:request|correlation|trace|span|order|payment)[_-]?id[\"']?\s*[:=]\s*[\"']?)"
+    r"(?i)(\b(?:parent[_-]?span|request|correlation|trace|span|parent|order|payment)[_-]?id[\"']?\s*[:=]\s*[\"']?)"
     r"([A-Za-z0-9_.:-]{4,128})"
 )
+_OBSERVABILITY_ID_KEYS = frozenset(
+    {
+        "trace_id",
+        "traceid",
+        "span_id",
+        "spanid",
+        "parent_id",
+        "parentid",
+        "parent_span_id",
+        "parentspanid",
+        "request_id",
+        "requestid",
+        "correlation_id",
+        "correlationid",
+        "order_id",
+        "orderid",
+        "payment_id",
+        "paymentid",
+    }
+)
+_SAFE_OBSERVABILITY_ID_VALUE_RE = re.compile(r"^[A-Za-z0-9_.:-]{4,128}$")
 _OPAQUE_ID_PATTERN = re.compile(
     r"\b(?:ev|call)-[A-Za-z0-9_-]{6,}\b"
     r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
@@ -123,10 +145,15 @@ _OPAQUE_ID_PATTERN = re.compile(
 )
 
 
+def _is_observability_id_key(key: str | None) -> bool:
+    return bool(key) and key.strip().lower() in _OBSERVABILITY_ID_KEYS
+
+
 def sanitize_sensitive_text(
     text: str,
     *,
     extra_secrets: Sequence[str] = (),
+    allow_numeric_identifier: bool = False,
 ) -> str:
     """Scrub credentials, DSNs, bearer tokens, API keys, payment IDs, and PII from strings."""
     # Preserve opaque observability identifiers before the generic PAN scrubber
@@ -141,6 +168,7 @@ def sanitize_sensitive_text(
         protected_ids.append(match.group(0))
         return f"__IL_CORRELATION_ID_{len(protected_ids) - 1}__"
 
+    skip_pan = allow_numeric_identifier and bool(_SAFE_OBSERVABILITY_ID_VALUE_RE.fullmatch(text.strip()))
     cleaned = _CORRELATION_FIELD_PATTERN.sub(_protect_identifier, text)
     cleaned = _OPAQUE_ID_PATTERN.sub(_protect_opaque, cleaned)
     for secret in extra_secrets:
@@ -148,6 +176,8 @@ def sanitize_sensitive_text(
         if len(token) >= 6 and token in cleaned:
             cleaned = cleaned.replace(token, "[REDACTED_SECRET]")
     for pattern, replacement in _REDACTION_PATTERNS:
+        if skip_pan and replacement == "[REDACTED_PAN]":
+            continue
         cleaned = pattern.sub(replacement, cleaned)
     for index, identifier in enumerate(protected_ids):
         cleaned = cleaned.replace(f"__IL_CORRELATION_ID_{index}__", identifier)
@@ -176,18 +206,23 @@ def sanitize_payload(
     value: Any,
     *,
     extra_secrets: Sequence[str] = (),
+    _key_context: str | None = None,
 ) -> Any:
     """Recursively sanitize dicts, lists, and strings for safe LLM or LangSmith use."""
     if isinstance(value, Mapping):
         return {
-            str(k): sanitize_payload(v, extra_secrets=extra_secrets)
+            str(k): sanitize_payload(v, extra_secrets=extra_secrets, _key_context=str(k))
             for k, v in value.items()
             if not _is_dropped_sensitive_entry(str(k), v)
         }
     if isinstance(value, (list, tuple)):
         return [sanitize_payload(item, extra_secrets=extra_secrets) for item in value]
     if isinstance(value, str):
-        return sanitize_sensitive_text(value, extra_secrets=extra_secrets)
+        return sanitize_sensitive_text(
+            value,
+            extra_secrets=extra_secrets,
+            allow_numeric_identifier=_is_observability_id_key(_key_context),
+        )
     if isinstance(value, (bool, int, float)) or value is None:
         return value
     return sanitize_sensitive_text(str(value), extra_secrets=extra_secrets)
@@ -202,17 +237,20 @@ def _is_sensitive_key(key: str) -> bool:
     return any(fragment in lowered for fragment in _SENSITIVE_KEY_FRAGMENTS)
 
 
-def _sanitize_value(value: Any) -> Any:
+def _sanitize_value(value: Any, _key_context: str | None = None) -> Any:
     if isinstance(value, Mapping):
         return {
-            str(k): _sanitize_value(v)
+            str(k): _sanitize_value(v, _key_context=str(k))
             for k, v in value.items()
             if not _is_sensitive_key(str(k))
         }
     if isinstance(value, (list, tuple)):
         return [_sanitize_value(item) for item in value]
     if isinstance(value, str):
-        return sanitize_sensitive_text(value)
+        return sanitize_sensitive_text(
+            value,
+            allow_numeric_identifier=_is_observability_id_key(_key_context),
+        )
     if isinstance(value, (bool, int, float)) or value is None:
         return value
     return sanitize_sensitive_text(str(value))
@@ -333,6 +371,18 @@ def _client_for_settings(settings: LangSmithSettings) -> Any:
 @lru_cache(maxsize=1)
 def resolve_code_revision() -> tuple[str, bool | None]:
     """Return lightweight (code_revision, code_dirty) build metadata without secrets."""
+    def source_fingerprint() -> str:
+        # Containers intentionally omit .git. A deterministic source fingerprint
+        # still identifies the exact shipped Python tree.
+        app_root = Path(__file__).resolve().parents[1]
+        digest = hashlib.sha256()
+        for source_path in sorted(app_root.rglob("*.py")):
+            digest.update(str(source_path.relative_to(app_root)).encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(source_path.read_bytes())
+            digest.update(b"\0")
+        return f"src-{digest.hexdigest()[:16]}"
+
     env_sha = ""
     for env_key in ("INCIDENTLENS_GIT_SHA", "CODE_REVISION", "GIT_SHA", "GITHUB_SHA"):
         candidate = (os.getenv(env_key) or "").strip()
@@ -358,7 +408,7 @@ def resolve_code_revision() -> tuple[str, bool | None]:
         )
         sha = rev_proc.stdout.strip() if rev_proc.returncode == 0 else ""
         if not sha:
-            return "unknown", None
+            return source_fingerprint(), None
         status_proc = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=str(repo_root),
@@ -370,7 +420,7 @@ def resolve_code_revision() -> tuple[str, bool | None]:
         dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else None
         return sha[:40], dirty
     except Exception:
-        return "unknown", None
+        return source_fingerprint(), None
 
 
 def sanitize_trace_metadata(metadata: Mapping[str, Any] | None) -> dict[str, Any]:

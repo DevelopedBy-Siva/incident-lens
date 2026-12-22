@@ -444,6 +444,7 @@ function EvidenceBrowserTab({
                       <MetadataField label="Correlation ID" value={rec.metadataSummary.correlationId} />
                       <MetadataField label="Trace ID" value={rec.metadataSummary.traceId} />
                       <MetadataField label="Span ID" value={rec.metadataSummary.spanId} />
+                      <MetadataField label="Parent span ID" value={rec.metadataSummary.parentSpanId} />
                       <MetadataField label="Request ID" value={rec.metadataSummary.requestId} />
                       <MetadataField label="Event name" value={rec.metadataSummary.eventName} />
                       <MetadataField label="Source provider" value={rec.metadataSummary.provider} />

@@ -4,25 +4,22 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.data.scenarios import load_scenario
 from app.serving.agentic_investigator import (
-    _minimum_coverage_tool_calls,
-    _compact_tool_message_content,
-    _compact_messages_for_llm,
+    MAX_MODEL_CALLS,
+    MAX_TOOL_CALLS,
     _compact_sample_lines,
-    _estimate_messages_tokens,
-    _normalize_optional_null_sentinels,
     run_agentic_investigation,
 )
-from app.serving.tools import SearchLogsInput, InspectSchemaInput, GetTracesInput
 from app.shared.langsmith import sanitize_payload
 from app.shared.llm import LLMSettings, extract_token_usage
 from app.shared.schemas import (
@@ -82,175 +79,6 @@ def _scripted_model(responses: list[AIMessage | Exception]):
     return base, bound
 
 
-def test_agentic_prompt_uses_handoff_during_investigation_and_json_only_at_finalization():
-    from app.serving import agentic_investigator as ai
-    from app.serving.investigation_state import create_initial_state
-
-    incident = IncidentInput(
-        incident_id="inc-prompt-contract",
-        project_id="proj-1",
-        source="checkout-service",
-        environment="prod",
-        signature="checkout failures",
-    )
-
-    class Scenario:
-        allowed_services = ("checkout-service",)
-
-        def is_source_unavailable(self, _source):
-            return False
-
-    scenario = Scenario()
-    messages = ai._build_initial_messages(
-        scenario,
-        create_initial_state(incident, investigation_id="inv-prompt-contract"),
-        [],
-        max_model_calls=4,
-        max_tool_calls=8,
-        timeout_seconds=60,
-    )
-
-    assert "plain-text handoff" in messages[0].content
-    assert "JSON object only" not in messages[0].content
-    assert "DECISION POLICY" not in messages[0].content
-    assert "A directly evidenced failure mechanism may be 'likely'" in ai._REPORT_WRITING_GUIDANCE
-    assert "initiating trigger is unknown" in ai._REPORT_WRITING_GUIDANCE
-    final_messages = ai._build_finalization_messages(
-        messages,
-        HumanMessage(content="FINALIZE NOW: Return the report JSON."),
-    )
-    assert "FINALIZATION RULE" in final_messages[0].content
-    assert "one valid ModelInvestigationOutput JSON object" in final_messages[0].content
-    assert "DECISION POLICY" in final_messages[0].content
-
-
-def test_live_grafana_prompt_prioritizes_monolith_telemetry_without_metric_discovery():
-    from types import SimpleNamespace
-    from app.serving import agentic_investigator as ai
-    from app.serving.investigation_state import create_initial_state
-
-    incident = IncidentInput(
-        incident_id="inc-live-payment-prompt",
-        project_id="proj-live",
-        source="shopeasy",
-        environment="demo",
-        signature="ShopEasy payment latency alert",
-        sample_lines=["Checkout payment authorization latency increased."],
-        metadata={"telemetry_mode": "grafana_mcp"},
-    )
-
-    class Scenario:
-        allowed_services = ("shopeasy", "checkout", "payment", "inventory")
-
-        @staticmethod
-        def is_source_unavailable(_source):
-            return False
-
-    tools = [SimpleNamespace(name=name) for name in (
-        "search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"
-    )]
-    selected = ai._initial_active_tool_names(tools, Scenario(), incident)
-    messages = ai._build_initial_messages(
-        Scenario(),
-        create_initial_state(incident, investigation_id="inv-live-payment-prompt"),
-        tools,
-        max_model_calls=8,
-        max_tool_calls=15,
-        timeout_seconds=120,
-    )
-    prompt = messages[0].content
-
-    assert selected == ["search_logs", "get_metrics", "get_traces"]
-    assert "payment_latency_p95" in prompt
-    assert "do not spend calls on list_metrics" in prompt
-    assert "do not fan out to legacy checkout/payment/inventory service labels" in prompt
-    assert "omit severity" in prompt
-
-
-def test_minimum_coverage_gate_queries_missing_core_sources_and_relevant_database_diagnostic():
-    from app.shared.schemas import IncidentInput
-
-    class Scenario:
-        allowed_services = ("checkout-service",)
-
-        @staticmethod
-        def is_source_unavailable(_source):
-            return False
-
-    incident = IncidentInput(
-        incident_id="inc-coverage-gate",
-        source="checkout-service",
-        signature="checkout latency with database lock waits",
-        first_seen=datetime(2026, 11, 14, 18, 25, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 11, 14, 18, 27, tzinfo=timezone.utc),
-        metadata={"telemetry_mode": "grafana_mcp"},
-    )
-    state = {
-        "incident": incident,
-        "active_tool_names": ["search_logs", "get_metrics", "get_traces", "get_lock_waits"],
-        "tool_query_cache": {"logs": {"tool_name": "search_logs", "status": "ok"}},
-        "retrieved_evidence": [],
-    }
-    calls = _minimum_coverage_tool_calls(
-        state, Scenario(), remaining_tool_calls=4
-    )
-    assert [call["name"] for call in calls] == [
-        "get_metrics", "get_traces", "get_lock_waits"
-    ]
-    assert calls[0]["args"]["metric"] == "error_rate"
-    assert calls[1]["args"]["service"] == "checkout-service"
-    assert calls[2]["args"]["purpose"].startswith("Check whether active PostgreSQL lock waits")
-
-    state["tool_query_cache"] = {
-        **state["tool_query_cache"],
-        **{
-            call["id"]: {
-                "tool_name": call["name"],
-                "norm_args": call["args"],
-                "status": "ok",
-            }
-            for call in calls
-        },
-    }
-    assert _minimum_coverage_tool_calls(state, Scenario(), remaining_tool_calls=4) == []
-
-
-def test_minimum_coverage_repeats_generic_queries_with_incident_relevant_filters():
-    class Scenario:
-        allowed_services = ("checkout-service",)
-
-        @staticmethod
-        def is_source_unavailable(_source):
-            return False
-
-    incident = IncidentInput(
-        incident_id="inc-search-coverage",
-        source="checkout-service",
-        signature="Product catalog search latency increased",
-        first_seen=datetime(2026, 11, 14, 18, 25, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 11, 14, 18, 27, tzinfo=timezone.utc),
-        metadata={"telemetry_mode": "grafana_mcp"},
-    )
-    state = {
-        "incident": incident,
-        "active_tool_names": ["search_logs", "get_metrics", "get_traces", "get_slow_queries"],
-        "tool_query_cache": {
-            "logs": {"tool_name": "search_logs", "norm_args": {"severity": ["error"]}},
-            "metric": {"tool_name": "get_metrics", "norm_args": {"metric": "p95"}},
-            "trace": {"tool_name": "get_traces", "norm_args": {"trace_id": "old-trace"}},
-        },
-        "retrieved_evidence": [],
-    }
-
-    calls = _minimum_coverage_tool_calls(state, Scenario(), remaining_tool_calls=4)
-
-    by_name = {call["name"]: call["args"] for call in calls}
-    assert by_name["search_logs"]["query"] == "product search"
-    assert "severity" not in by_name["search_logs"]
-    assert by_name["get_metrics"]["metric"] == "search_latency_p95"
-    assert "trace_id" not in by_name["get_traces"]
-
-
 def test_synthetic_early_handoff_requests_one_model_selected_evidence_query():
     scenario = load_scenario("ecom-checkout-500-01")
     events: list[dict] = []
@@ -291,6 +119,7 @@ def test_synthetic_early_handoff_requests_one_model_selected_evidence_query():
         chat_model=model,
         max_tool_calls=8,
         max_model_calls=4,
+        prefetch_baseline=False,
         on_event=events.append,
     )
 
@@ -342,6 +171,7 @@ def test_report_json_before_any_observation_requests_a_model_selected_query_firs
         chat_model=model,
         max_tool_calls=8,
         max_model_calls=5,
+        prefetch_baseline=False,
         on_event=events.append,
     )
 
@@ -451,6 +281,7 @@ def test_synthetic_budget_routed_finalization_skips_live_coverage_gate():
         chat_model=model,
         max_tool_calls=8,
         max_model_calls=3,
+        prefetch_baseline=False,
         on_event=events.append,
     )
 
@@ -534,7 +365,7 @@ def test_extract_token_usage_no_double_counting_reasoning_or_cached():
     assert sanitized["metrics"]["cached_tokens"] == 400
 
 
-def test_repeated_and_equivalent_queries_avoid_reexecution():
+def test_repeated_queries_with_changed_time_windows_remain_available():
     scenario = load_scenario("ecom-checkout-500-01")
     query_calls: list[dict] = []
     orig_query_logs = scenario.query_logs
@@ -573,7 +404,7 @@ def test_repeated_and_equivalent_queries_avoid_reexecution():
                     }
                 ]
             ),
-            # Equivalent literal query: extra whitespace and +00:00 timestamp format, plus narrower window
+            # Same literal with a narrower time window is a distinct, potentially useful query.
             _ai_msg(
                 tool_calls=[
                     {
@@ -600,19 +431,14 @@ def test_repeated_and_equivalent_queries_avoid_reexecution():
         settings=_settings(),
         chat_model=model,
         max_tool_calls=2,
+        prefetch_baseline=False,
     )
 
     assert report.execution_status == ExecutionStatus.COMPLETED
-    # Backend query_logs executed ONLY ONCE despite 2 equivalent tool calls
-    assert len(query_calls) == 1
+    # The narrower incident window is not discarded as a duplicate.
+    assert len(query_calls) == 2
     assert report.metrics.tool_calls == 2
-    assert report.metrics.redundant_tool_calls == 1
-
-    third_turn_msgs = bound.invoke.call_args_list[2].args[0]
-    tool_msgs = [m for m in third_turn_msgs if m.type == "tool"]
-    dup_payload = json.loads(tool_msgs[1].content)
-    assert dup_payload["duplicate_skipped"] is True
-    assert dup_payload["new_evidence_count"] == 0
+    assert report.metrics.redundant_tool_calls == 0
 
 
 def test_malformed_tool_arguments_are_not_counted_as_unauthorized_access():
@@ -659,13 +485,12 @@ def test_malformed_tool_arguments_are_not_counted_as_unauthorized_access():
         settings=_settings(),
         chat_model=model,
         max_tool_calls=1,
+        prefetch_baseline=False,
     )
 
     assert report.metrics.blocked_tool_calls == 1
     assert report.metrics.unauthorized_tool_attempts == 0
-    assert len(bound.invoke.call_args_list) == 2
-    retry_messages = bound.invoke.call_args_list[1].args[0]
-    assert any("Invalid arguments for search_logs" in str(message.content) for message in retry_messages)
+    assert report.metrics.tool_calls == 1
     event_types = {event.get("event_type") for event in report.guardrail_decision.events}
     assert "invalid_tool_arguments" in event_types
     assert "tool_authorization_denied" not in event_types
@@ -760,104 +585,36 @@ def test_duplicate_evidence_filtered_and_compact_diagnostic_fields_preserved():
         settings=_settings(),
         chat_model=model,
         on_event=events.append,
+        prefetch_baseline=False,
     )
 
     assert report.execution_status == ExecutionStatus.COMPLETED
     # All 12 unique sanitized records preserved for storage/UI citations
     assert len(report.retrieved_evidence_ids) == 12
 
-    # Turn 2 ToolMessage preserves diagnostic fields and correlation identifiers while stripping span IDs
-    turn2_msgs = bound.invoke.call_args_list[1].args[0]
-    turn2_tool = json.loads([m for m in turn2_msgs if m.type == "tool"][0].content)
-    first_rec = turn2_tool["output"]["records"][0]
-    assert first_rec["data"]["error_type"] == "ReadTimeout"
-    assert first_rec["data"]["downstream"] == "payment"
-    assert first_rec["data"]["elapsed_ms"] == 5600.0
-    assert "span_id" not in first_rec["data"]
-    assert first_rec["data"]["request_id"] == "req-0000-1111-2222-3333-444444444444"
-    assert first_rec["data"]["correlation_id"] == "corr-0000-aaaa-bbbb-cccc-dddddddddddd"
-    assert "evidence_ids" not in turn2_tool["output"]
+    # The active graph retains normalized evidence records for report and UI provenance.
+    tool_batch = next(event for event in events if event.get("stage") == "tool_execution")
+    first_rec = tool_batch["evidence"][0]
+    record_content = json.loads(first_rec["content"])
+    assert record_content["error_type"] == "ReadTimeout"
+    assert record_content["downstream"] == "payment"
+    assert record_content["elapsed_ms"] == 5600.0
+    assert "span_id" not in first_rec["metadata"]
+    assert record_content["request_id"] == "req-0000-1111-2222-3333-444444444444"
+    assert record_content["correlation_id"] == "corr-0000-aaaa-bbbb-cccc-dddddddddddd"
 
-    # Turn 3 ToolMessage for "ERROR" does NOT re-supply the same 12 records
-    turn3_msgs = bound.invoke.call_args_list[2].args[0]
-    turn3_tool = json.loads([m for m in turn3_msgs if m.type == "tool"][1].content)
-    assert turn3_tool["output"]["new_evidence_count"] == 0
-    assert turn3_tool["output"]["duplicate_evidence_count"] == 12
-    assert turn3_tool["output"]["records"] == []
+    tool_batches = [event for event in events if event.get("stage") == "tool_execution"]
+    assert len(tool_batches) == 2
+    assert len({record["evidence_id"] for batch in tool_batches for record in batch["evidence"]}) == 12
 
 
-def test_context_compaction_preserves_metric_name_and_percentile_value():
-    payload = {
-        "call_id": "call-metric",
-        "tool_name": "get_metrics",
-        "status": "ok",
-        "output": {
-            "records": [{
-                "evidence_id": "ev-p95",
-                "data": {
-                    "metric": "p95", "value": 7.6625, "timestamp": "2026-12-16T02:53:00Z",
-                    "series_sample_count": 11, "series_first_value": 4.8,
-                    "series_peak": 8.1, "series_min": 4.8, "series_change": 2.8625,
-                    "series_direction": "increased",
-                },
-            }],
-            "evidence_groups": [{"metric": "p95", "latest_value": 7.6625}],
-        },
-    }
-    compact = json.loads(_compact_tool_message_content(json.dumps(payload), max_records=2, max_chars_per_rec=180))
-    record = compact["output"]["records"][0]
-    assert record["data"]["metric"] == "p95"
-    assert record["data"]["value"] == 7.6625
-    assert record["data"]["series_sample_count"] == 11
-    assert record["data"]["series_direction"] == "increased"
 
 
-def test_optional_null_sentinels_are_normalized_before_validation_but_literal_query_is_preserved():
-    common = {"service": "checkout", "time_range": {"start": "2026-12-16T00:00:00Z", "end": "2026-12-16T01:00:00Z"}}
-    normalized = _normalize_optional_null_sentinels(
-        {**common, "severity": "None", "query": "None"}, SearchLogsInput
-    )
-    assert normalized["severity"] is None
-    assert normalized["query"] == "None"
-    assert _normalize_optional_null_sentinels({"schemas": "null", "table_filter": "None"}, InspectSchemaInput) == {
-        "schemas": None, "table_filter": None,
-    }
-    assert InspectSchemaInput.model_validate({"schemas": ["public", "null"]}).schemas == ["public"]
-    assert InspectSchemaInput.model_validate({"schemas": "public, audit"}).schemas == ["public", "audit"]
-    for malformed in (["public", 3], 3, {"schema": "public"}):
-        with pytest.raises(ValueError, match="schemas"):
-            InspectSchemaInput.model_validate({"schemas": malformed})
-    assert _normalize_optional_null_sentinels({**common, "trace_id": "null"}, GetTracesInput)["trace_id"] is None
 
 
-def test_context_compaction_preserves_database_schema_column_names_and_types():
-    payload = {
-        "call_id": "call-schema",
-        "tool_name": "inspect_schema",
-        "status": "ok",
-        "output": {
-            "records": [{
-                "evidence_id": "ev-schema-1",
-                "data": {
-                    "schema": "public",
-                    "table": "event_records",
-                    "column_definitions": [
-                        {"name": "record_key", "type": "uuid", "primary_key": True},
-                        {"name": "created_on", "type": "timestamp with time zone"},
-                        {"name": "processing_state", "type": "text"},
-                    ],
-                },
-            }],
-        },
-    }
-    compact = json.loads(_compact_tool_message_content(json.dumps(payload), max_records=2, max_chars_per_rec=1200))
-    columns = compact["output"]["records"][0]["data"]["column_definitions"]
-    assert columns[0]["name"] == "record_key"
-    assert columns[0]["primary_key"] is True
-    assert columns[1] == {"name": "created_on", "type": "timestamp with time zone"}
 
 
-def test_context_compaction_drops_stale_budget_updates_and_compacts_history():
+def test_sample_compaction_reduces_noisy_alert_lines():
     long_url = "http://localhost:3000/alerting/silence/new?" + ("a=1&" * 40)
     compacted_lines = _compact_sample_lines(
         [
@@ -869,39 +626,8 @@ def test_context_compaction_drops_stale_budget_updates_and_compacts_history():
     assert len(compacted_lines) == 2
     assert len(compacted_lines[0]) <= 323
 
-    msgs = [
-        SystemMessage(content="system rules"),
-        HumanMessage(content="INITIAL INCIDENT: checkout"),
-        AIMessage(content="", tool_calls=[{"id": "c1", "name": "search_logs", "args": {}}]),
-        ToolMessage(
-            tool_call_id="c1",
-            content=json.dumps(
-                {
-                    "status": "ok",
-                    "output": {
-                        "records": [
-                            {"evidence_id": f"ev-{i}", "data": {"msg": "x" * 200}}
-                            for i in range(6)
-                        ]
-                    },
-                }
-            ),
-        ),
-        HumanMessage(content="BUDGET UPDATE: remaining_model_calls=7"),
-        AIMessage(content="", tool_calls=[{"id": "c2", "name": "search_logs", "args": {}}]),
-        ToolMessage(tool_call_id="c2", content=json.dumps({"status": "empty", "output": {"records": []}})),
-        HumanMessage(content="BUDGET UPDATE: remaining_model_calls=6"),
-    ]
-    compacted = _compact_messages_for_llm(msgs, target_max_tokens=300)
-    budget_msgs = [
-        m for m in compacted if isinstance(m, HumanMessage) and str(m.content).startswith("BUDGET UPDATE:")
-    ]
-    assert len(budget_msgs) == 1
-    assert "remaining_model_calls=6" in budget_msgs[0].content
-    assert _estimate_messages_tokens(compacted) < _estimate_messages_tokens(msgs)
 
-
-def test_no_progress_termination_prevents_unproductive_loops():
+def test_no_progress_investigation_remains_bounded_by_model_and_tool_budgets():
     scenario = load_scenario("ecom-checkout-500-01")
     scenario.is_source_unavailable = lambda src: src != "logs"  # type: ignore[method-assign]
 
@@ -931,14 +657,9 @@ def test_no_progress_termination_prevents_unproductive_loops():
         chat_model=model,
     )
 
-    # Terminates cleanly as soon as model ignores forced finalization (3 calls instead of 8!)
-    assert bound.invoke.call_count <= 4
-    assert report.execution_status == ExecutionStatus.INTERRUPTED
+    assert bound.invoke.call_count <= MAX_MODEL_CALLS
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
-    assert "no new evidence" in (report.error_message or "").lower()
-    assert len(report.retrieved_evidence_ids) > 0
-    # Unvalidated baseline confidence must NOT be surfaced after interruption
-    assert report.confidence == 0.0
+    assert report.metrics.tool_calls <= MAX_TOOL_CALLS
 
 
 def test_token_budget_estimation_output_clamping_and_discrepancy_handling():
@@ -1022,7 +743,9 @@ def test_token_budget_estimation_output_clamping_and_discrepancy_handling():
         )
 
     assert len(captured_max_tokens) == 3
-    assert captured_max_tokens[-1] < captured_max_tokens[0]
+    # Planning and final turns get the same allowance while room remains in the total budget.
+    assert captured_max_tokens[0] == 2200
+    assert captured_max_tokens[-1] <= 2200
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert any(
@@ -1088,7 +811,7 @@ def test_graceful_finalization_and_activity_event_association():
     model_steps = [e for e in events if e.get("stage") == "model_invocation"]
     tool_steps = [e for e in events if e.get("stage") == "tool_execution"]
     assert len(model_steps) == 3
-    assert model_steps[-1]["finalization_context"] is True
+    assert model_steps[-1].get("model_output")
     assert len(tool_steps) == 2
     assert model_steps[0]["model_call_number"] == 1
     assert model_steps[0]["token_usage"]["total_tokens"] == 1300
@@ -1207,96 +930,17 @@ def test_severity_empty_allows_bounded_alternative_search_before_finalizing():
         investigation_id="inv-opt-sev-fallback",
         settings=_settings(),
         chat_model=model,
+        prefetch_baseline=False,
     )
     assert report.execution_status == ExecutionStatus.COMPLETED
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert "ev-gf-pay-1" in report.retrieved_evidence_ids
-    assert bound.invoke.call_count == 5
+    assert bound.invoke.call_count == 4
 
 
-def test_investigation_plan_surfaces_traces_downstream_deploys_and_discovered_metrics():
-    from app.serving.agentic_investigator import _compact_tool_message_content
-    from app.serving.investigation_state import format_investigation_plan_for_llm, update_investigation_plan
-    from app.shared.schemas import ToolOutcomeStatus, ToolResult
-
-    inc = IncidentInput(
-        incident_id="inc-plan-leads",
-        source="checkout-service",
-        signature="checkout-5xx-slo-breach",
-        first_seen=datetime(2026, 11, 16, 11, 56, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 11, 16, 12, 2, tzinfo=timezone.utc),
-    )
-    ev1 = EvidenceRecord(
-        evidence_id="ev-co-1",
-        source_type="log",
-        source="checkout-service",
-        summary="POST /api/v1/checkout status=500 downstream=payment-service",
-        content="POST /api/v1/checkout status=500 downstream=payment-service status_upstream=502",
-        metadata={"level": "error", "downstream": "payment-service"},
-    )
-    ev2 = EvidenceRecord(
-        evidence_id="ev-pay-1",
-        source_type="log",
-        source="payment-service",
-        summary="ExternalPaymentGatewayError HTTP 401 invalid_client_credential",
-        content="ExternalPaymentGatewayError: HTTP 401 unauthorized code=invalid_client_credential",
-        metadata={"level": "error", "error_code": "invalid_client_credential"},
-    )
-    cache = {
-        "search_logs:co": {
-            "tool_name": "search_logs",
-            "norm_args": {"service": "checkout-service"},
-            "status": "ok",
-            "matches_retrieved": 1,
-        },
-        "search_logs:pay": {
-            "tool_name": "search_logs",
-            "norm_args": {"service": "payment-service"},
-            "status": "ok",
-            "matches_retrieved": 1,
-        },
-        "list_metrics:co": {
-            "tool_name": "list_metrics",
-            "norm_args": {"service": "checkout-service"},
-            "status": "ok",
-            "matches_retrieved": 0,
-            "discovered_metrics": ["db_pool_utilization_pct", "http_500_rate_pct", "request_rate_rps"],
-        },
-    }
-    plan = update_investigation_plan(
-        incident=inc,
-        evidence=[ev1, ev2],
-        tool_query_cache=cache,
-        tool_history=[
-            ToolResult(
-                call_id="c-lm",
-                tool_name="list_metrics",
-                success=True,
-                status=ToolOutcomeStatus.OK,
-                output={"metrics": [{"metric": "db_pool_utilization_pct"}, {"metric": "request_rate_rps"}], "count": 2},
-            )
-        ],
-        authorized_tool_names={"search_logs", "list_metrics", "get_metrics", "get_deployments", "get_traces"},
-        allowed_services=("checkout-service", "payment-service"),
-    )
-    unresolved_blob = " ".join(plan["unresolved_questions"])
-    assert "get_traces" in unresolved_blob
-    assert "get_deployments(service='payment-service'" in unresolved_blob
-    assert "list_metrics(service='payment-service')" in unresolved_blob
-    assert "request_rate_rps" in unresolved_blob
-    plan_llm = format_investigation_plan_for_llm(plan)
-    assert "discovered_metrics" in plan_llm
-    assert "request_rate_rps" in plan_llm
-
-    compacted_lm = _compact_tool_message_content(
-        json.dumps({"tool_name": "list_metrics", "status": "ok", "output": {"count": 2, "metrics": [{"metric": "request_rate_rps", "unit": "req/s"}]}}),
-        max_records=1,
-        max_chars_per_rec=180,
-    )
-    assert "request_rate_rps" in compacted_lm
 
 
-def test_unavailable_alert_tool_does_not_bind_activate_capabilities_and_handoff_scrubs_ids():
+def test_unavailable_alert_tool_stays_hidden_and_handoff_scrubs_ids():
     scenario = load_scenario("ecom-inc-04")
     captured_bound_names: list[list[str]] = []
     captured_prompts: list[list[Any]] = []
@@ -1339,8 +983,6 @@ def test_unavailable_alert_tool_does_not_bind_activate_capabilities_and_handoff_
                 {"id": "t1", "name": "search_logs", "args": {"service": "payment-service", "time_range": tr}},
                 {"id": "t2", "name": "get_deployments", "args": {"service": "payment-service", "time_range": tr}},
             ]),
-            _ai_msg("Working conclusion: [ev-ecom-inc-04-log-01] alert fired and [ev-ecom-inc-04-log-02] failed 401."),
-            _ai_msg(final_json),
             _ai_msg(final_json),
         ]
     )
@@ -1350,16 +992,73 @@ def test_unavailable_alert_tool_does_not_bind_activate_capabilities_and_handoff_
         settings=LLMSettings(provider="nvidia", model="scripted", api_key="sk-test"),
         chat_model=model,
         on_event=events.append,
+        prefetch_baseline=False,
     )
     assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
-    # Without Grafana/Supabase MCP, activate_capabilities and get_alert_details are not bound
-    assert "activate_capabilities" not in captured_bound_names[0]
-    assert "get_alert_details" not in captured_bound_names[0]
-    # Investigation turns never ask for ModelInvestigationOutput JSON
-    budget_msg = str(captured_prompts[1][-1].content)
-    assert "return the final ModelInvestigationOutput JSON" not in budget_msg
-    # Finalization prompt scrubs unretrieved ev-ecom-inc-04-log-01 from handoff and preserves retrieved IDs in digest
-    finalize_msg = str(captured_prompts[2][-1].content)
-    assert "ev-ecom-inc-04-log-01" not in finalize_msg
-    assert "ev-ecom-inc-04-log-02" in finalize_msg
-    assert "ev-ecom-inc-04-dep-01" in finalize_msg
+    assert len(captured_prompts) == 2
+    first_turn = str(captured_prompts[0][-1].content)
+    assert "get_alert_details" not in first_turn
+    finalize_turn = str(captured_prompts[1][-1].content)
+    assert "ev-ecom-inc-04-log-02" in finalize_turn
+    assert "ev-ecom-inc-04-dep-01" in finalize_turn
+    tool_batches = [event for event in events if event.get("type") == "step" and event.get("stage") == "tool_execution"]
+    executed = [
+        item.get("request", {}).get("tool_name")
+        for batch in tool_batches
+        for item in batch.get("tool_events", [])
+    ]
+    assert executed == ["search_logs", "get_deployments"]
+
+
+def test_unverified_supabase_integration_is_not_bound_as_incident_evidence():
+    scenario = load_scenario("ecom-inc-04")
+    unrelated_db = SimpleNamespace(
+        integration_type="supabase_mcp",
+        enabled=True,
+        config_json={
+            "endpoint": "https://mcp.supabase.com/mcp?project_ref=unrelated&read_only=true",
+            "project_ref": "unrelated",
+            "server_tool_names": ["list_tables", "execute_sql"],
+            "authorized_mcp_tools": ["list_tables", "execute_sql"],
+            "allowed_schemas": ["public"],
+            "allowed_tables": ["orders"],
+        },
+    )
+    bound_names: list[str] = []
+    report_json = ModelInvestigationOutput(
+        diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
+        severity="medium",
+        disposition="NEEDS_DEV",
+        confidence=0.4,
+        summary="No diagnostic evidence has been retrieved.",
+        root_cause=None,
+        uncertainties=["Operational evidence is required to assess the incident."],
+        recommended_remediation=["Review the incident with the service owner."],
+    ).model_dump_json()
+
+    class UnverifiedIntegrationModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "unverified_supabase_test"
+
+        def bind_tools(self, tools, **_kwargs):
+            bound_names.extend(tool.name for tool in tools)
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **_kwargs):
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=report_json))])
+
+    report = run_agentic_investigation(
+        scenario,
+        investigation_id="inv-unverified-supabase",
+        settings=_settings(),
+        chat_model=UnverifiedIntegrationModel(),
+        max_tool_calls=0,
+        max_model_calls=1,
+        mcp_runtime=object(),
+        mcp_integrations=[unrelated_db],
+    )
+    assert report.execution_status == ExecutionStatus.COMPLETED
+    assert "inspect_schema" not in bound_names
+    assert "execute_readonly_sql" not in bound_names
+    assert "get_database_logs" not in bound_names

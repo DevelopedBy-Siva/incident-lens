@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import inspect
+import difflib
 import posixpath
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field, field_validator
@@ -31,7 +32,11 @@ from app.serving.mcp_runtime import MCPSessionPool, execute_authorized_integrati
 from app.serving.grafana_mcp_provider import (
     DATASOURCE_CONFIG_KEYS,
     GrafanaMCPMappingError,
+    PROMETHEUS_AGGREGATIONS,
+    PROMETHEUS_WINDOWS,
     build_remote_arguments,
+    classify_prometheus_metric_names,
+    extract_prometheus_metric_names,
     normalize_grafana_response,
     select_remote_tool,
 )
@@ -141,6 +146,13 @@ class SearchLogsInput(BaseModel):
         default=None,
         description="Optional literal trace ID to follow events across services.",
     )
+    direction: Literal["backward", "forward"] | None = Field(
+        default=None,
+        description=(
+            "Optional log retrieval order: 'backward' (default, newest first) or 'forward' (oldest first). "
+            "Use 'forward' or narrow time_range.end when newest-first limit may have hidden earlier failures."
+        ),
+    )
 
     @field_validator("severity", mode="before")
     @classmethod
@@ -160,8 +172,46 @@ class GetMetricsInput(BaseModel):
     """Arguments for get_metrics."""
 
     service: str = Field(description="In-scope service name.")
-    metric: str = Field(description="Metric name or percentile (p50, p90, p95, p99).")
+    metric: str = Field(
+        description=(
+            "Exact metric/family name from list_metrics, or latency percentile (p50, p90, p95, p99). "
+            "Never read raw *_sum/*_count/*_bucket/*_total as latency or rate—use aggregation."
+        )
+    )
     time_range: TimeRange = Field(description="Bounded query window.")
+    aggregation: Literal["raw", "rate", "increase", "avg", "p50", "p90", "p95", "p99", "ratio"] | None = Field(
+        default=None,
+        description=(
+            "Optional safe PromQL derivation: use p50/p90/p95/p99 or avg for histograms, "
+            "rate/increase for counters, ratio with denominator_metric, or raw (default) for gauges."
+        ),
+    )
+    window: Literal["1m", "2m", "5m", "10m", "15m"] | None = Field(
+        default=None,
+        description="Optional range window for rate/increase/avg/percentile aggregations (default '5m').",
+    )
+    denominator_metric: str | None = Field(
+        default=None,
+        description="Optional denominator Prometheus metric identifier when aggregation='ratio'.",
+    )
+    group_by: list[str] | None = Field(
+        default=None,
+        description="Optional Prometheus label names (max 3, e.g. ['result']) to break down rates/increases/ratios instead of collapsing all labels.",
+    )
+
+    @field_validator("denominator_metric", mode="before")
+    @classmethod
+    def _clean_denominator_metric(cls, value: Any) -> Any:
+        return _coerce_null_str(value)
+
+    @field_validator("group_by", mode="before")
+    @classmethod
+    def _clean_group_by(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and value.strip().lower() in {"", "none", "null"}):
+            return None
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()] or None
+        return value
 
 
 class ListMetricsInput(BaseModel):
@@ -183,6 +233,19 @@ class GetTracesInput(BaseModel):
     service: str = Field(description="In-scope service name.")
     time_range: TimeRange = Field(description="Bounded query window.")
     trace_id: str | None = Field(default=None, description="Optional source trace identifier to inspect directly.")
+    min_duration_ms: int | None = Field(
+        default=None,
+        ge=1,
+        le=3_600_000,
+        description="Optional minimum trace duration in ms (>= 1) to target slow traces. Omit or pass 0/null for default diagnostic filtering.",
+    )
+
+    @field_validator("min_duration_ms", mode="before")
+    @classmethod
+    def _normalize_zero_min_duration(cls, value: Any) -> Any:
+        if value is None or value == "" or value == 0 or value == "0":
+            return None
+        return value
 
     @field_validator("trace_id", mode="before")
     @classmethod
@@ -265,7 +328,7 @@ class GetDatabaseLogsInput(BaseModel):
     """Arguments for get_database_logs."""
 
     log_source: str = Field(default="postgres", description="Authorized log source ('postgres' or 'api').")
-    lookback_minutes: int = Field(default=60, ge=1, le=1440, description="Lookback minutes (1..1440).")
+    time_range: TimeRange = Field(description="Bounded incident evidence window in UTC.")
 
 
 class GetDatabaseAdvisorsInput(BaseModel):
@@ -302,7 +365,10 @@ def _effective_live_time_range(
         return requested
     anchor_start = _utc(first_seen) if first_seen is not None else _utc(last_seen) - timedelta(minutes=5)
     anchor_end = _utc(last_seen) if last_seen is not None else _utc(first_seen) + timedelta(minutes=5)
-    padding = timedelta(seconds=60)
+    # Preserve the full alert-rule lookback before onset (Grafana rules commonly
+    # evaluate rolling windows longer than one minute). The outer request scope
+    # and max-hours validator still bound the query.
+    padding = timedelta(minutes=5)
     allowed_start = anchor_start - padding
     allowed_end = min(anchor_end + padding, datetime.now(timezone.utc))
     if allowed_end <= allowed_start:
@@ -535,7 +601,10 @@ def _sanitize_record(
     if isinstance(data.get("summary"), str):
         data["summary"] = sanitize_sensitive_text(data["summary"], extra_secrets=extra_secrets)
     if isinstance(data.get("metadata"), dict):
-        data["metadata"] = sanitize_payload(data["metadata"], extra_secrets=extra_secrets)
+        sanitized_meta = sanitize_payload(data["metadata"], extra_secrets=extra_secrets)
+        # Drop null placeholders in tool payload JSON so records stay compact and
+        # avoid trimming 20 returned logs down to 12 under the tool output size cap.
+        data["metadata"] = {k: v for k, v in sanitized_meta.items() if v is not None}
     return data
 
 
@@ -584,6 +653,7 @@ def build_investigation_tools(
         ),
         None,
     )
+    metric_catalog_cache: dict[str, set[str]] = {}
 
     def _execute_remote_mcp(tool_name: str, arguments: dict[str, Any]) -> ToolResult | None:
         if mcp_runtime is None or grafana_mcp is None:
@@ -610,10 +680,26 @@ def build_investigation_tools(
                 arguments, config,
             )
         except GrafanaMCPMappingError as exc:
+            err_text = str(exc)
+            is_arg_error = any(
+                phrase in err_text.lower()
+                for phrase in (
+                    "metric must be",
+                    "min_duration_ms must be",
+                    "latency percentiles are not configured",
+                    "aggregation must be",
+                    "window must be",
+                    "denominator_metric must be",
+                    "group_by must",
+                    "direction must be",
+                )
+            )
             return ToolResult(
                 call_id="pending", tool_name=tool_name, success=False,
-                status=ToolOutcomeStatus.UNAVAILABLE, output=None, evidence_ids=[],
-                message=str(exc), error="Grafana MCP tool schema or datasource scope is incompatible",
+                status=ToolOutcomeStatus.INVALID_QUERY if is_arg_error else ToolOutcomeStatus.UNAVAILABLE,
+                output=None, evidence_ids=[],
+                message=err_text,
+                error=sanitize_sensitive_text(err_text, extra_secrets=extra_secrets)[:240],
             )
         datasource_key = DATASOURCE_CONFIG_KEYS.get(remote_name)
         datasource_uid = str(config.get(datasource_key) or "").strip() if datasource_key else None
@@ -636,6 +722,77 @@ def build_investigation_tools(
         activity = response["activity"]
         raw = response.get("result")
         status = activity.get("result_status")
+        if isinstance(raw, Mapping) and raw.get("is_error"):
+            error_detail = sanitize_sensitive_text(
+                str(raw.get("error") or raw.get("message") or "MCP tool returned is_error=true."),
+                extra_secrets=extra_secrets,
+            )[:240]
+            error_message = f"Grafana MCP returned an error response: {error_detail}"
+            activity["evidence_count"] = 0
+            error_output = _records_output([], 0, exact_total=False, extra_secrets=extra_secrets)
+            error_output["truncated"] = bool(raw.get("truncated"))
+            error_output["activity"] = activity
+            return ToolResult(
+                call_id="pending",
+                tool_name=tool_name,
+                success=False,
+                status=ToolOutcomeStatus.EXECUTION_FAILURE,
+                output=error_output,
+                evidence_ids=[],
+                message=error_message,
+                error=error_message,
+            )
+        if isinstance(raw, Mapping) and raw.get("truncated"):
+            recovered_records = normalize_grafana_response(
+                tool_name, remote_name, raw, datasource_uid=datasource_uid,
+                allowed_services={str(item) for item in getattr(scenario, "allowed_services", ())},
+                requested_service=str(arguments.get("service") or "") or None,
+                request_arguments=arguments,
+                max_records=MAX_RECORDS_PER_TOOL_CALL,
+                allow_truncated=True,
+            )
+            if recovered_records:
+                partial_message = (
+                    f"Grafana MCP response was truncated; preserved {len(recovered_records)} complete "
+                    "record(s). Narrow the time range or filters for complete results."
+                )
+                activity["evidence_count"] = len(recovered_records)
+                activity["result_status"] = "partial_truncated"
+                partial_output = _records_output(
+                    recovered_records, len(recovered_records), exact_total=False, extra_secrets=extra_secrets
+                )
+                partial_output["truncated"] = True
+                partial_output["partial"] = True
+                partial_output["activity"] = activity
+                return ToolResult(
+                    call_id="pending",
+                    tool_name=tool_name,
+                    success=True,
+                    status=ToolOutcomeStatus.OK,
+                    output=partial_output,
+                    evidence_ids=[record.evidence_id for record in recovered_records],
+                    message=partial_message,
+                    error=None,
+                )
+            truncation_message = (
+                "Grafana MCP response was truncated before normalization; "
+                "narrow the time range or filters and retry."
+            )
+            activity["evidence_count"] = 0
+            activity["result_status"] = "truncated_failure"
+            truncated_output = _records_output([], 0, exact_total=False, extra_secrets=extra_secrets)
+            truncated_output["truncated"] = True
+            truncated_output["activity"] = activity
+            return ToolResult(
+                call_id="pending",
+                tool_name=tool_name,
+                success=False,
+                status=ToolOutcomeStatus.EXECUTION_FAILURE,
+                output=truncated_output,
+                evidence_ids=[],
+                message=truncation_message,
+                error=truncation_message,
+            )
         if status == "empty_result":
             result_status = ToolOutcomeStatus.EMPTY
             successful = True
@@ -648,6 +805,24 @@ def build_investigation_tools(
         else:
             result_status = ToolOutcomeStatus.EXECUTION_FAILURE
             successful = False
+        if status in {"success", "empty_result"} and arguments.get("metric") == "__available_metrics__":
+            discovered_names = extract_prometheus_metric_names(raw or {})
+            families = classify_prometheus_metric_names(discovered_names)
+            activity["evidence_count"] = len(discovered_names)
+            return ToolResult(
+                call_id="pending",
+                tool_name=tool_name,
+                success=True,
+                status=ToolOutcomeStatus.OK if discovered_names else ToolOutcomeStatus.EMPTY,
+                output={
+                    "metrics": [{"metric": name} for name in discovered_names],
+                    "metric_families": families,
+                    "count": len(discovered_names),
+                    "activity": activity,
+                },
+                evidence_ids=[],
+                message=("No metrics were exposed for this service." if not discovered_names else None),
+            )
         records = normalize_grafana_response(
             tool_name, remote_name, raw or {}, datasource_uid=datasource_uid,
             allowed_services={str(item) for item in getattr(scenario, "allowed_services", ())},
@@ -655,8 +830,61 @@ def build_investigation_tools(
             request_arguments=arguments,
             max_records=MAX_RECORDS_PER_TOOL_CALL,
         ) if status in {"success", "empty_result"} else []
+        # If the default diagnostic Tempo query (errors / slow non-health spans) returned
+        # 0 traces, fall back once to an unfiltered non-health service query inside the
+        # same window before reporting empty.
+        if (
+            tool_name == "get_traces"
+            and remote_name == "search_tempo_traces"
+            and not records
+            and status in {"success", "empty_result"}
+            and arguments.get("min_duration_ms") is None
+            and not str(arguments.get("trace_id") or "").strip()
+            and not str(arguments.get("trace_filter") or "").strip()
+        ):
+            fallback_args_input = {**arguments, "trace_filter": "non_health"}
+            try:
+                fallback_remote_args = build_remote_arguments(
+                    tool_name, remote_name,
+                    tool_manifest.get("inputSchema") or tool_manifest.get("input_schema") or {},
+                    fallback_args_input, config,
+                )
+            except GrafanaMCPMappingError:
+                fallback_remote_args = None
+            if fallback_remote_args is not None:
+                fallback_resp = execute_authorized_integration_tool(
+                    mcp_runtime,
+                    integration=grafana_mcp,
+                    project_id=str(getattr(auth_context, "project_id", "") or ""),
+                    investigation_id=investigation_id,
+                    tool_name=remote_name,
+                    capability_name=tool_name,
+                    arguments=fallback_remote_args,
+                    authorization_arguments=auth_args,
+                    auth_context=auth_context,
+                    timeout=tool_timeout_seconds,
+                    extra_secrets=tuple(extra_secrets),
+                )
+                fb_activity = fallback_resp["activity"]
+                fb_raw = fallback_resp.get("result")
+                fb_status = fb_activity.get("result_status")
+                if isinstance(fb_raw, Mapping) and not fb_raw.get("is_error") and not fb_raw.get("truncated") and fb_status in {"success", "empty_result"}:
+                    records = normalize_grafana_response(
+                        tool_name, remote_name, fb_raw, datasource_uid=datasource_uid,
+                        allowed_services={str(item) for item in getattr(scenario, "allowed_services", ())},
+                        requested_service=str(arguments.get("service") or "") or None,
+                        request_arguments=fallback_args_input,
+                        max_records=MAX_RECORDS_PER_TOOL_CALL,
+                    )
+                    activity = fb_activity
+                    activity["fallback_from_diagnostic_filter"] = True
+                    status = fb_status
+                    raw = fb_raw
         evidence_output = _records_output(records, len(records), exact_total=False, extra_secrets=extra_secrets)
         activity["evidence_count"] = len(records)
+        if status == "success" and not records:
+            result_status = ToolOutcomeStatus.EMPTY
+            activity["result_status"] = "empty_result"
         return ToolResult(
             call_id="pending",
             tool_name=tool_name,
@@ -664,7 +892,7 @@ def build_investigation_tools(
             status=result_status,
             output={**evidence_output, "activity": activity} if raw is not None else None,
             evidence_ids=[record.evidence_id for record in records],
-            message=("MCP tool returned no normalized records." if not records and status in {"success", "empty_result"} else None),
+            message=("MCP query returned 0 matching records." if not records and status in {"success", "empty_result"} else None),
             error=activity.get("error") if not successful else None,
         )
 
@@ -700,9 +928,10 @@ def build_investigation_tools(
         severity: list[str] | None = None,
         correlation_id: str | None = None,
         trace_id: str | None = None,
+        direction: str | None = None,
     ) -> dict[str, Any]:
         effective_time_range = _effective_live_time_range(scenario, time_range)
-        args = {
+        args: dict[str, Any] = {
             "service": service,
             "time_range": effective_time_range.model_dump(mode="json"),
             "query": query,
@@ -710,6 +939,8 @@ def build_investigation_tools(
             "correlation_id": correlation_id,
             "trace_id": trace_id,
         }
+        if direction is not None:
+            args["direction"] = direction
 
         def _execute() -> ToolResult:
             scope_error = _validate_scope_and_window(
@@ -810,14 +1041,28 @@ def build_investigation_tools(
         )
 
     def get_metrics(
-        service: str, metric: str, time_range: TimeRange
+        service: str,
+        metric: str,
+        time_range: TimeRange,
+        aggregation: str | None = None,
+        window: str | None = None,
+        denominator_metric: str | None = None,
+        group_by: list[str] | None = None,
     ) -> dict[str, Any]:
         effective_time_range = _effective_live_time_range(scenario, time_range)
-        args = {
+        args: dict[str, Any] = {
             "service": service,
             "metric": metric,
             "time_range": effective_time_range.model_dump(mode="json"),
         }
+        if aggregation is not None:
+            args["aggregation"] = aggregation
+        if window is not None:
+            args["window"] = window
+        if denominator_metric is not None:
+            args["denominator_metric"] = denominator_metric
+        if group_by is not None:
+            args["group_by"] = group_by
 
         def _execute() -> ToolResult:
             scope_error = _validate_scope_and_window(
@@ -841,7 +1086,65 @@ def build_investigation_tools(
                     tool_name="get_metrics",
                     success=False,
                     status=ToolOutcomeStatus.INVALID_QUERY,
-                    error="metric must be a valid metric identifier",
+                    error=(
+                        "metric must be a valid metric identifier without spaces (or p50/p90/p95/p99); "
+                        "call list_metrics(service) to discover available metric names."
+                    ),
+                )
+            known_metrics = metric_catalog_cache.get(service.strip())
+            if known_metrics and cleaned_metric not in known_metrics and cleaned_metric.lower() not in {"p50", "p90", "p95", "p99", "latency_p50", "latency_p90", "latency_p95", "latency_p99"}:
+                histogram_bases = {
+                    name[:-7] for name in known_metrics if name.endswith("_bucket") and len(name) > 7
+                }
+                summary_bases = {
+                    name[:-4]
+                    for name in known_metrics
+                    if name.endswith("_sum") and f"{name[:-4]}_count" in known_metrics
+                } - histogram_bases
+                aggregation_name = str(aggregation or "").strip().lower()
+                if aggregation_name in {"p50", "p90", "p95", "p99"}:
+                    family_names = histogram_bases
+                elif aggregation_name == "avg":
+                    family_names = histogram_bases | summary_bases
+                else:
+                    family_names = set()
+                accepted_family = cleaned_metric in family_names
+                suggestions = set(known_metrics) | family_names
+                close = difflib.get_close_matches(cleaned_metric, sorted(suggestions), n=5, cutoff=0.35)
+                if close:
+                    suggested = close[0]
+                    if suggested in family_names:
+                        suffix = (
+                            f" Corrected arguments: use metric={suggested!r} with "
+                            f"aggregation={aggregation_name!r}."
+                        )
+                    else:
+                        suffix = f" Close matches: {', '.join(close)}. Corrected argument: metric={suggested!r}."
+                else:
+                    suffix = ""
+                if accepted_family:
+                    suffix = ""
+                else:
+                    return ToolResult(
+                        call_id="pending", tool_name="get_metrics", success=False,
+                        status=ToolOutcomeStatus.INVALID_QUERY, output=None, evidence_ids=[],
+                        error=f"Unknown metric {cleaned_metric!r}; use a discovered metric or compatible family name.{suffix}",
+                    )
+            if aggregation is not None and aggregation.strip().lower() not in PROMETHEUS_AGGREGATIONS:
+                return ToolResult(
+                    call_id="pending",
+                    tool_name="get_metrics",
+                    success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY,
+                    error=f"aggregation must be one of {', '.join(PROMETHEUS_AGGREGATIONS)}.",
+                )
+            if window is not None and window.strip().lower() not in PROMETHEUS_WINDOWS:
+                return ToolResult(
+                    call_id="pending",
+                    tool_name="get_metrics",
+                    success=False,
+                    status=ToolOutcomeStatus.INVALID_QUERY,
+                    error=f"window must be one of {', '.join(PROMETHEUS_WINDOWS)}.",
                 )
             mcp_result = _execute_remote_mcp("get_metrics", args)
             if mcp_result is not None:
@@ -912,7 +1215,7 @@ def build_investigation_tools(
                     status=ToolOutcomeStatus.UNAVAILABLE,
                     message="Metric telemetry is unavailable for this scenario.", error="metrics source unavailable",
                 )
-            if hasattr(scenario, "list_metrics"):
+            if grafana_mcp is None and hasattr(scenario, "list_metrics"):
                 try:
                     metric_rows = scenario.list_metrics(service=cleaned_service)
                 except Exception as exc:  # noqa: BLE001 - provider errors are returned as tool outcomes
@@ -920,6 +1223,8 @@ def build_investigation_tools(
                         call_id="pending", tool_name="list_metrics", success=False,
                         status=ToolOutcomeStatus.EXECUTION_FAILURE, error=str(exc),
                     )
+                names = {str(row.get("metric") or "").strip() for row in metric_rows if isinstance(row, Mapping) and str(row.get("metric") or "").strip()}
+                metric_catalog_cache[cleaned_service] = names
                 return ToolResult(
                     call_id="pending", tool_name="list_metrics", success=True,
                     status=ToolOutcomeStatus.OK if metric_rows else ToolOutcomeStatus.EMPTY,
@@ -935,6 +1240,21 @@ def build_investigation_tools(
                 "get_metrics",
                 {"service": cleaned_service, "metric": "__available_metrics__", "time_range": window.model_dump(mode="json")},
             )
+            if remote is None and hasattr(scenario, "list_metrics"):
+                try:
+                    metric_rows = scenario.list_metrics(service=cleaned_service)
+                except Exception as exc:  # noqa: BLE001 - provider errors are returned as tool outcomes
+                    return ToolResult(
+                        call_id="pending", tool_name="list_metrics", success=False,
+                        status=ToolOutcomeStatus.EXECUTION_FAILURE, error=str(exc),
+                    )
+                names = {str(row.get("metric") or "").strip() for row in metric_rows if isinstance(row, Mapping) and str(row.get("metric") or "").strip()}
+                metric_catalog_cache[cleaned_service] = names
+                return ToolResult(
+                    call_id="pending", tool_name="list_metrics", success=True,
+                    status=ToolOutcomeStatus.OK if metric_rows else ToolOutcomeStatus.EMPTY,
+                    output={"metrics": metric_rows, "count": len(metric_rows)}, evidence_ids=[],
+                )
             if remote is None:
                 return ToolResult(
                     call_id="pending", tool_name="list_metrics", success=False,
@@ -942,14 +1262,36 @@ def build_investigation_tools(
                     message="This telemetry provider does not expose metric catalog discovery.",
                     error="metric catalog unavailable",
                 )
-            rows = remote.output.get("records", []) if isinstance(remote.output, dict) else []
-            names = sorted({
-                str((row.get("data") or {}).get("metric_name") or "").strip()
-                for row in rows if isinstance(row, dict)
-                if str((row.get("data") or {}).get("metric_name") or "").strip()
-            })
             remote.tool_name = "list_metrics"
-            remote.output = {"metrics": [{"metric": name} for name in names], "count": len(names)}
+            if isinstance(remote.output, dict) and isinstance(remote.output.get("metrics"), list):
+                names = sorted({
+                    str(row.get("metric") or "").strip()
+                    for row in remote.output["metrics"]
+                    if isinstance(row, dict) and str(row.get("metric") or "").strip()
+                })
+            else:
+                rows = remote.output.get("records", []) if isinstance(remote.output, dict) else []
+                names = sorted({
+                    str((row.get("metadata") or row.get("data") or {}).get("metric_name") or "").strip()
+                    for row in rows if isinstance(row, dict)
+                    if str((row.get("metadata") or row.get("data") or {}).get("metric_name") or "").strip()
+                })
+            metric_catalog_cache[cleaned_service] = set(names)
+            activity = remote.output.get("activity") if isinstance(remote.output, dict) else None
+            families = (
+                remote.output.get("metric_families")
+                if isinstance(remote.output, dict) and isinstance(remote.output.get("metric_families"), list)
+                else classify_prometheus_metric_names(names)
+            )
+            remote.output = {
+                "metrics": [{"metric": name} for name in names],
+                "metric_families": families,
+                "count": len(names),
+            }
+            if activity is not None:
+                remote.output["activity"] = activity
+            if remote.status == ToolOutcomeStatus.OK and not names:
+                remote.status = ToolOutcomeStatus.EMPTY
             remote.evidence_ids = []
             return remote
 
@@ -1034,13 +1376,20 @@ def build_investigation_tools(
             max_output_chars=max_output_chars,
         )
 
-    def get_traces(service: str, time_range: TimeRange, trace_id: str | None = None) -> dict[str, Any]:
+    def get_traces(
+        service: str,
+        time_range: TimeRange,
+        trace_id: str | None = None,
+        min_duration_ms: int | None = None,
+    ) -> dict[str, Any]:
         effective_time_range = _effective_live_time_range(scenario, time_range)
-        args = {
+        args: dict[str, Any] = {
             "service": service,
             "time_range": effective_time_range.model_dump(mode="json"),
             "trace_id": trace_id,
         }
+        if min_duration_ms is not None:
+            args["min_duration_ms"] = min_duration_ms
 
         def _execute() -> ToolResult:
             scope_error = _validate_scope_and_window(
@@ -1122,15 +1471,20 @@ def build_investigation_tools(
             func=search_logs,
             name="search_logs",
             description=(
-                "Search logs for one in-scope service. Use severity=['warn','error'] for levels, "
-                "query only for literal text (never regex), or correlation_id/trace_id (omit severity) to trace across services."
+                "Search logs for one in-scope service (limit 20, default newest-first). Use severity=['error'] "
+                "or direction='forward' / narrowed time_range.end when warnings may hide earlier errors. "
+                "Use query only for literal text, or correlation_id/trace_id (omit severity) to trace across services."
             ),
             args_schema=SearchLogsInput,
         ),
         StructuredTool.from_function(
             func=get_metrics,
             name="get_metrics",
-            description="Query an available metric name or latency percentile (p50, p90, p95, p99) over a bounded window. Call list_metrics first to discover source names.",
+            description=(
+                "Query a metric or derived PromQL aggregation (aggregation='p50'|'p90'|'p95'|'p99'|'avg'|'rate'|'increase'|'ratio', "
+                "optional window='1m'..'15m', denominator_metric for ratio, group_by=['label'] to break down counters by label). "
+                "Call list_metrics first to inspect metric families."
+            ),
             args_schema=GetMetricsInput,
         ),
         StructuredTool.from_function(
@@ -1148,7 +1502,11 @@ def build_investigation_tools(
         StructuredTool.from_function(
             func=get_traces,
             name="get_traces",
-            description="Inspect distributed traces and span timings for an in-scope service (optionally by trace_id).",
+            description=(
+                "Inspect distributed traces and span timings for an in-scope service. "
+                "Prefer trace_id from observed logs/metrics to inspect affected requests, "
+                "or min_duration_ms to filter slow traces instead of retrieving arbitrary fast spans."
+            ),
             args_schema=GetTracesInput,
         ),
         StructuredTool.from_function(
@@ -1381,8 +1739,8 @@ def build_investigation_tools(
                 max_output_chars=max_output_chars,
             )
 
-        def get_database_logs(log_source: str = "postgres", lookback_minutes: int = 60) -> dict[str, Any]:
-            args = {"log_source": log_source, "lookback_minutes": lookback_minutes}
+        def get_database_logs(log_source: str, time_range: TimeRange) -> dict[str, Any]:
+            args = {"log_source": log_source, "time_range": time_range.model_dump(mode="json")}
             return _run_tool(
                 tool_name="get_database_logs",
                 validated_args=args,

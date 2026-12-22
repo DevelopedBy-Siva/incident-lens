@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -13,15 +14,159 @@ from app.serving.agentic_investigator import (
     _preserve_recovered_diagnosis,
     run_agentic_investigation,
 )
-from app.serving.single_call_investigator import _recover_truncated_report, run_single_call_investigation
+from app.serving.single_call_investigator import (
+    _build_single_call_messages,
+    _recover_truncated_report,
+    run_single_call_investigation,
+)
 from app.data.scenarios import load_scenario
-from app.serving.evidence_retrieval import collect_predefined_evidence
+from app.serving.evidence_retrieval import PredefinedEvidenceBundle, collect_predefined_evidence
 from app.serving.report_validator import _diagnostic_claim_supported
-from app.shared.schemas import DiagnosisStatus, EvidenceRecord, ModelInvestigationOutput, model_investigation_output_contract
+from app.shared.schemas import (
+    DiagnosisStatus,
+    EvidenceRecord,
+    ModelInvestigationOutput,
+    model_investigation_output_contract,
+)
 from app.shared.llm import LLMSettings, supports_structured_output
 from langchain_core.messages import AIMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.outputs import ChatGeneration, ChatResult
+
+
+@pytest.mark.parametrize(
+    ("incident_evidence_enabled", "expected_supabase_calls"),
+    [(False, 0), (True, 5)],
+)
+def test_predefined_evidence_respects_supabase_incident_evidence_opt_in(
+    incident_evidence_enabled, expected_supabase_calls
+):
+    scenario = load_scenario("ecom-checkout-500-01")
+    integration = SimpleNamespace(
+        id="int-supabase-opt-in",
+        project_id=scenario.get_initial_incident().project_id or "project-test",
+        integration_type="supabase_mcp",
+        enabled=True,
+        config_json={
+            "endpoint": "https://mcp.supabase.com/mcp?project_ref=project-test",
+            "project_ref": "project-test",
+            "incident_evidence_enabled": incident_evidence_enabled,
+            "allowed_schemas": ["public"],
+            "allowed_tables": ["orders"],
+            "allowed_log_sources": ["postgres"],
+            "server_tool_names": ["list_tables", "execute_sql", "query_logs"],
+            "authorized_mcp_tools": ["list_tables", "execute_sql", "query_logs"],
+            "tools": [
+                {
+                    "name": "list_tables",
+                    "inputSchema": {"type": "object", "properties": {"schemas": {"type": "array"}}},
+                },
+                {
+                    "name": "execute_sql",
+                    "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+                {
+                    "name": "query_logs",
+                    "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}}},
+                },
+            ],
+        },
+    )
+    called_capabilities = []
+
+    def fake_remote_call(*_args, **kwargs):
+        called_capabilities.append(kwargs["capability_name"])
+        return {
+            "result": {
+                "structured_content": [],
+                "text_content": [],
+                "resource_content": [],
+                "is_error": False,
+                "truncated": False,
+            },
+            "activity": {
+                "integration_id": integration.id,
+                "transport": "MCP",
+                "result_status": "empty_result",
+                "evidence_count": 0,
+            },
+        }
+
+    with patch(
+        "app.serving.tools.execute_authorized_integration_tool",
+        side_effect=fake_remote_call,
+    ):
+        collect_predefined_evidence(
+            scenario,
+            investigation_id="inv-supabase-opt-in",
+            workflow_name="single_call_llm_investigation",
+            mcp_runtime=object(),
+            mcp_integrations=[integration],
+        )
+
+    assert len(called_capabilities) == expected_supabase_calls
+    if incident_evidence_enabled:
+        assert set(called_capabilities) == {
+            "inspect_schema",
+            "get_connection_stats",
+            "get_lock_waits",
+            "get_slow_queries",
+            "get_database_logs",
+        }
+    else:
+        assert called_capabilities == []
+
+
+def test_single_call_compacts_nested_loki_error_in_large_evidence_bundle():
+    scenario = load_scenario("ecom-checkout-500-01")
+    incident = scenario.get_initial_incident()
+    nested_log = {
+        "timestamp": "2026-12-21T13:00:05.238568+00:00",
+        "labels": {
+            "container": "incident-lens-shopeasy-1",
+            "level": "error",
+            "service": "inventory",
+            "service_name": "inventory",
+            "version": "1.0.0",
+        },
+        "structuredMetadata": {"detected_level": "error"},
+        "parsed": {
+            "correlation_id": "869d4a1c-aebd-4778-adab-6c1a2f00f123",
+            "message": "inventory reservation database operation failed",
+            "error_type": "OperationalError",
+            "error": "psycopg.errors.LockNotAvailable: 55P03 could not obtain lock during inventory reservation",
+        },
+    }
+    records = [
+        EvidenceRecord(
+            evidence_id=f"ev-filler-{index}",
+            source_type="metric",
+            source="inventory",
+            summary=f"metric sample {index}",
+            content=json.dumps({"metric": f"metric_{index}", "value": index}),
+        )
+        for index in range(34)
+    ]
+    records.append(
+        EvidenceRecord(
+            evidence_id="ev-loki-lock-error",
+            source_type="log",
+            source="inventory",
+            summary="inventory reservation database operation failed",
+            content=json.dumps(nested_log),
+            metadata={"severity": "error"},
+        )
+    )
+    bundle = PredefinedEvidenceBundle(incident=incident, evidence_records=records)
+
+    messages = _build_single_call_messages(bundle)
+    prompt = messages[1].content
+    log_line = next(line for line in prompt.splitlines() if "[ev-loki-lock-error]" in line)
+
+    assert "OperationalError" in log_line
+    assert "55P03" in log_line
+    assert "inventory reservation" in log_line
+    assert len(log_line.split(": ", 1)[1]) <= 443
 
 
 def _valid_report(**changes):
@@ -318,14 +463,14 @@ def test_ordinary_completion_converges_on_report_stage_and_preserves_handoff():
         event for event in events
         if event.get("type") == "step" and event.get("stage") == "model_invocation"
     ]
-    assert len(invocations) == 2
+    action_repair = next(event for event in events if event.get("type") == "action_repair")
+    assert len(invocations) == 1
     assert invocations[0]["finalization_context"] is False
-    assert invocations[1]["finalization_context"] is True
-    ordinary_context = "\n".join(m["content"] for m in invocations[0]["model_messages"])
-    report_context = "\n".join(m["content"] for m in invocations[1]["model_messages"])
-    assert "OUTPUT CONTRACT" not in ordinary_context
-    assert model_investigation_output_contract() in report_context
-    assert "Working diagnosis: evidence is insufficient" in report_context
+    assert invocations[0]["model_call_number"] == 2
+    assert action_repair["model_call_number"] == 1
+    assert action_repair["raw_model_output"].startswith("Working diagnosis: evidence is insufficient")
+    assert action_repair["finish_reason"] == "stop"
+    assert action_repair["effective_output_token_limit"] == 2200
     assert report.metrics.model_calls == 2
     assert report.execution_status.value == "completed"
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE

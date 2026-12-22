@@ -26,7 +26,10 @@ def test_grafana_alert_normalizes_labels_annotations_metric_and_times_without_lo
         notification, alert, provider="grafana", integration_service=None, received_at=received
     )
     assert result["alert_name"] == "ShopEasy checkout latency elevated"
-    assert result["service"] == "checkout"
+    assert result["service"] == "shopeasy"
+    assert result["alert_service_label"] == "checkout"
+    assert result["application_operation"] == "checkout"
+    assert result["telemetry_service"] == "shopeasy"
     assert result["state"] == "Alert"
     assert result["folder"] == "ShopEasy"
     assert result["condition"] == "Checkout p95 exceeds 5.5 seconds"

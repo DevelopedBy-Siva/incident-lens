@@ -48,7 +48,7 @@ test("renders normalized alert details, browser-local timestamps, links, and exp
   await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
   expect(screen.getByText(/Service:/)).toHaveTextContent("Service: checkout");
   expect(screen.getAllByText("Checkout p95 exceeds 5.5 seconds")).toHaveLength(2);
-  expect(screen.getAllByText("8.08s")).toHaveLength(2);
+  expect(screen.getAllByText("8.08s")).toHaveLength(5);
   expect(screen.getAllByText(/> 5\.50s/)).toHaveLength(2);
   expect(screen.getAllByText(/2026|Dec 15|Dec 16/).length).toBeGreaterThan(0);
   const sourceLink = screen.getByRole("link", { name: /Source/i });
@@ -66,6 +66,53 @@ test("shows safe fallbacks when older incidents lack normalized alert metadata",
   render(<IncidentDetailPage />);
   await screen.findByRole("heading", { name: "Legacy alert" });
   expect(screen.getByText("Not provided by the alert source")).toBeInTheDocument();
-  expect(screen.getByText("—")).toBeInTheDocument();
+  expect(screen.getAllByText("—")).toHaveLength(1);
   expect(screen.getByText("No alert timeline recorded.")).toBeInTheDocument();
+});
+
+test("shows alert recovery separately from incident status and preserves the firing value", async () => {
+  incidentsAPI.get.mockResolvedValue({ data: {
+    ...incident,
+    status: "open",
+    alert_state: "Resolved",
+    firing_metric: {
+      name: "Checkout p95", unit: "seconds", value: 8.08, comparator: ">", threshold: 5.5,
+      received_at: "2026-12-16T02:50:00+00:00",
+    },
+    latest_metric: {
+      name: "Checkout p95", unit: "seconds", value: 0.22, comparator: ">", threshold: 5.5,
+      received_at: "2026-12-16T02:54:00+00:00",
+    },
+    alert_timeline: [
+      {
+        id: "evt-2", alert_state: "Resolved", received_at: "2026-12-16T02:54:00+00:00",
+        ends_at: "2026-12-16T02:53:50+00:00", observed_value: 0.22,
+        metric_unit: "seconds", threshold: "5.5", comparator: ">",
+      },
+      {
+        id: "evt-1", alert_state: "Firing", received_at: "2026-12-16T02:50:00+00:00",
+        starts_at: "2026-12-16T02:48:10+00:00", observed_value: 8.08,
+        metric_unit: "seconds", threshold: "5.5", comparator: ">",
+      },
+    ],
+  } });
+  render(<IncidentDetailPage />);
+
+  await screen.findByRole("heading", { name: "ShopEasy checkout latency elevated" });
+  expect(screen.getByText("Alert recovered")).toBeInTheDocument();
+  expect(screen.getByText("Incident: open")).toBeInTheDocument();
+  expect(screen.getByText("First firing value").parentElement).toHaveTextContent("8.08s");
+  expect(screen.getByText("Latest recorded value").parentElement).toHaveTextContent("0.22s");
+  expect(screen.getByText("Recovery notification").parentElement).toHaveTextContent("Dec");
+  ["Detection time", "Recovery notification", "First firing value", "Latest recorded value", "Peak recorded alert value", "Alert condition"].forEach((label) => {
+    expect(screen.getByText(label)).not.toHaveClass("font-medium");
+    expect(screen.getByText(label)).not.toHaveClass("font-semibold");
+    expect(screen.getByText(label).nextElementSibling).not.toHaveClass("font-semibold");
+  });
+  expect(screen.getByText("2 recorded notification values")).toBeInTheDocument();
+  expect(screen.queryByText(/visual guide|event order only/i)).not.toBeInTheDocument();
+  const alertChart = screen.getByRole("img", { name: /recorded notification values/ });
+  expect(alertChart.querySelector("path")).toBeInTheDocument();
+  expect(alertChart.querySelector('line[stroke-dasharray="5 5"]')).toBeInTheDocument();
+  expect(screen.queryByText(/dashed line.*threshold/i)).not.toBeInTheDocument();
 });

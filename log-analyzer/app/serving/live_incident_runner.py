@@ -17,7 +17,7 @@ from app.control.models import (
     Project,
     ProjectIntegration,
 )
-from app.data.alert_normalization import as_utc, parse_utc_timestamp
+from app.data.alert_normalization import as_utc, canonical_telemetry_service, parse_utc_timestamp
 from app.data.models import Incident, IncidentAlertEvent
 from app.serving.agentic_investigator import run_agentic_investigation
 from app.serving.deterministic_investigator import run_deterministic_investigation
@@ -27,7 +27,7 @@ from app.serving.mcp_guardrails import (
     DEFAULT_MAX_TOTAL_TOKENS,
     ToolAuthorizationContext,
 )
-from app.serving.mcp_runtime import MCPSessionPool
+from app.serving.mcp_runtime import MCPSessionPool, integration_allows_incident_evidence
 from app.serving.models import Analysis, ScenarioInvestigation
 from app.serving.single_call_investigator import run_single_call_investigation
 from app.shared.langsmith import (
@@ -362,6 +362,44 @@ def _resolve_episode_investigation_window(
     return scoped_start, scoped_end
 
 
+def _alert_history_context(alert_events: Sequence[IncidentAlertEvent]) -> list[dict[str, Any]]:
+    """Keep compact, observed alert transitions and values available to the investigator."""
+    ordered = sorted(
+        alert_events,
+        key=lambda event: as_utc(event.received_at or event.triggered_at)
+        if event.received_at or event.triggered_at else datetime.min.replace(tzinfo=timezone.utc),
+    )[-12:]
+    history: list[dict[str, Any]] = []
+    for event in ordered:
+        normalized = event.normalized_json if isinstance(event.normalized_json, dict) else {}
+        labels = normalized.get("labels") if isinstance(normalized.get("labels"), dict) else {}
+        ends_at = parse_utc_timestamp(normalized.get("ends_at"))
+        if ends_at is not None and ends_at.year <= 1:
+            ends_at = None
+        history.append({
+            "state": str(event.alert_state or normalized.get("state") or "unknown"),
+            "triggered_at": _iso_utc(event.triggered_at) if event.triggered_at else None,
+            "received_at": _iso_utc(event.received_at) if event.received_at else None,
+            "starts_at": normalized.get("starts_at"),
+            "ends_at": _iso_utc(ends_at) if ends_at else None,
+            "observed_value": normalized.get("observed_value"),
+            "threshold": normalized.get("threshold"),
+            "metric_name": normalized.get("metric_name"),
+            "metric_unit": normalized.get("metric_unit"),
+            "summary": normalized.get("summary"),
+            "condition": normalized.get("condition"),
+            "service": normalized.get("telemetry_service") or canonical_telemetry_service(
+                normalized.get("service") or labels.get("service") or ""
+            ),
+            "alert_service_label": normalized.get("alert_service_label") or normalized.get("service") or labels.get("service"),
+            "application_operation": normalized.get("application_operation"),
+            "telemetry_service": normalized.get("telemetry_service") or canonical_telemetry_service(
+                normalized.get("service") or labels.get("service") or ""
+            ),
+        })
+    return history
+
+
 class AlertSnapshotProvider:
     """Grounded TelemetryProvider built strictly from an incident's alert timeline and sample lines."""
 
@@ -376,7 +414,7 @@ class AlertSnapshotProvider:
         self.scenario_id = incident.monitor_id or f"inc-{incident.id[:8]}"
         self.title = incident.title or incident.monitor_name or incident.signature
         self.description = incident.detection_rule or f"Alert from {incident.source}"
-        self.allowed_services = (incident.source or "application",)
+        self.allowed_services = (canonical_telemetry_service(incident.source),)
         default_first, default_last = _resolve_episode_investigation_window(
             incident, alert_events
         )
@@ -385,7 +423,7 @@ class AlertSnapshotProvider:
         self._incident = IncidentInput(
             incident_id=incident.id,
             project_id=incident.project_id,
-            source=incident.source,
+            source=canonical_telemetry_service(incident.source),
             environment=_resolve_incident_environment(incident, alert_events),
             signature=incident.signature,
             count=max(1, int(incident.count or 1)),
@@ -396,7 +434,9 @@ class AlertSnapshotProvider:
                 "telemetry_mode": "alert_snapshot",
                 "monitor_id": incident.monitor_id,
                 "monitor_name": incident.monitor_name,
+                "telemetry_service": canonical_telemetry_service(incident.source),
                 "priority": incident.priority,
+                "alert_history": _alert_history_context(alert_events),
             },
         )
         self._records: list[EvidenceRecord] = []
@@ -405,7 +445,7 @@ class AlertSnapshotProvider:
                 EvidenceRecord(
                     evidence_id=f"E{idx:03d}",
                     source_type="grafana_mcp",
-                    source=incident.source or "grafana",
+                    source=canonical_telemetry_service(incident.source) or "grafana",
                     timestamp=incident.last_seen or datetime.now(timezone.utc),
                     summary=str(line)[:180],
                     content=str(line),
@@ -418,11 +458,15 @@ class AlertSnapshotProvider:
                 EvidenceRecord(
                     evidence_id=f"E{offset + j:03d}",
                     source_type="grafana_mcp",
-                    source=evt.monitor_name or incident.source or "grafana",
+                    source=canonical_telemetry_service(incident.source) or "grafana",
                     timestamp=evt.triggered_at,
                     summary=f"[{evt.alert_state}] {evt.monitor_name or 'Alert'}: {(evt.message or '')[:140]}",
                     content=evt.message or f"Alert {evt.monitor_name} entered {evt.alert_state}",
-                    metadata={"integration": "Grafana MCP", "priority": evt.priority},
+                    metadata={
+                        "integration": "Grafana MCP",
+                        "priority": evt.priority,
+                        "alert_name": evt.monitor_name,
+                    },
                 )
             )
 
@@ -658,6 +702,11 @@ class _LiveInvestigationEventAdapter:
                 "execution_status",
                 "model_calls",
                 "tool_calls",
+                "baseline_tool_calls",
+                "baseline_evidence_count",
+                "followup_tool_calls",
+                "max_followup_tool_calls",
+                "max_followup_model_calls",
                 "total_tokens",
                 "activated_capabilities",
                 "failed_tool_retries",
@@ -674,6 +723,8 @@ class _LiveInvestigationEventAdapter:
                 "tool_timeout_seconds",
                 "code_revision",
                 "code_dirty",
+                "diagnostic_state",
+                "diagnostic_history",
             ):
                 if extra.get(key) is not None:
                     step_entry[key] = sanitize_payload(extra[key], extra_secrets=self._extra_secrets)
@@ -828,27 +879,37 @@ class _LiveInvestigationEventAdapter:
                     detail=err_msg or "",
                     now=now,
                 )
-            elif ev_type in {"candidate_report", "validation_result", "termination", "report_parse_failure", "report_repair"}:
+            elif ev_type in {"candidate_report", "validation_result", "termination", "report_parse_failure", "report_repair", "action_repair"}:
                 title = {
                     "candidate_report": "Pre-validation candidate report",
                     "validation_result": "Report validation result",
                     "termination": "Investigation termination",
                     "report_parse_failure": "Report parsing failed",
                     "report_repair": "Report repair",
+                    "action_repair": str(event.get("title") or "Action repair"),
                 }[ev_type]
-                detail = (
-                    str(event.get("reason") or "")
-                    if ev_type == "termination"
-                    else ("Candidate and validation decision captured" if ev_type == "validation_result" else "Candidate captured before validation")
-                )
+                if ev_type == "termination":
+                    detail = str(event.get("reason") or "")
+                elif ev_type == "validation_result":
+                    detail = "Candidate and validation decision captured"
+                elif ev_type == "action_repair":
+                    detail = str(event.get("detail") or "Requested one format correction before synthesis.")
+                elif ev_type == "report_parse_failure":
+                    detail = str(event.get("detail") or event.get("parse_exception") or "Report parsing failed")
+                elif ev_type == "report_repair":
+                    detail = str(event.get("detail") or "Report repair attempted")
+                else:
+                    detail = "Candidate captured before validation"
                 self._append_step(
                     stage=ev_type,
-                    status="completed",
+                    status=str(event.get("status") or "completed"),
                     title=title,
                     detail=detail,
                     now=now,
                     extra=event,
                 )
+                if ev_type == "action_repair":
+                    self._apply_metrics(event)
             elif ev_type == "configuration":
                 self._append_step(
                     stage="configuration",
@@ -909,8 +970,12 @@ def run_incident_investigation_sync(
         ]
     allowed_services = tuple(
         dict.fromkeys(
-            [incident.source]
-            + [str(service).strip() for service in raw_allowed_services if str(service).strip()]
+            [canonical_telemetry_service(incident.source)]
+            + [
+                canonical_telemetry_service(str(service).strip())
+                for service in raw_allowed_services
+                if str(service).strip()
+            ]
         )
     )
     extra_secrets = _collect_project_secrets(integrations)
@@ -958,12 +1023,12 @@ def run_incident_investigation_sync(
     )
 
     grafana_config = resolve_project_grafana_config(
-        db, project, service_fallback=incident.source
+        db, project, service_fallback=canonical_telemetry_service(incident.source)
     )
     inc_input = IncidentInput(
         incident_id=incident.id,
         project_id=incident.project_id,
-        source=incident.source,
+        source=canonical_telemetry_service(incident.source),
         environment=_resolve_incident_environment(incident, alert_events),
         signature=incident.signature,
         count=max(1, int(incident.count or 1)),
@@ -974,7 +1039,9 @@ def run_incident_investigation_sync(
             "telemetry_mode": "grafana_mcp" if grafana_config else "alert_snapshot",
             "trigger_source": trigger_source,
             "monitor_name": incident.monitor_name,
+            "telemetry_service": canonical_telemetry_service(incident.source),
             "priority": incident.priority,
+            "alert_history": _alert_history_context(alert_events),
         },
     )
 
@@ -1121,10 +1188,25 @@ def run_incident_investigation_sync(
     )
 
     project_langsmith = resolve_project_langsmith_settings(integrations)
+    from app.serving.mcp_runtime import select_incident_evidence_mcp_integrations
+    mcp_rows = select_incident_evidence_mcp_integrations(integrations)
+
+    def _run_with_mcp(investigator: Any, *args: Any, **kwargs: Any) -> Any:
+        if not mcp_rows:
+            return investigator(*args, **kwargs)
+        with MCPSessionPool() as mcp_runtime:
+            return investigator(
+                *args,
+                mcp_runtime=mcp_runtime,
+                mcp_integrations=mcp_rows,
+                **kwargs,
+            )
+
     try:
         with langsmith_tracing_scope(project_langsmith):
             if resolved_workflow == "deterministic":
-                report = run_deterministic_investigation(
+                report = _run_with_mcp(
+                    run_deterministic_investigation,
                     provider,
                     investigation_id=row.id,
                     auth_context=auth_context,
@@ -1132,47 +1214,28 @@ def run_incident_investigation_sync(
                     on_event=adapter,
                 )
             elif resolved_workflow == "single_call_llm":
-                report = run_single_call_investigation(
+                report = _run_with_mcp(
+                    run_single_call_investigation,
                     provider,
                     investigation_id=row.id,
                     settings=llm_settings,
+                    max_total_tokens=max_total_tokens,
                     auth_context=auth_context,
                     extra_secrets=extra_secrets,
                     on_event=adapter,
                 )
             else:
-                mcp_rows = [
-                    integration for integration in integrations
-                    if integration.enabled
-                    and integration.integration_type in {"grafana_mcp", "supabase_mcp"}
-                    and str((integration.config_json or {}).get({
-                        "grafana_mcp": "mcp_endpoint",
-                        "supabase_mcp": "endpoint",
-                    }[integration.integration_type]) or "").strip()
-                ]
-                if mcp_rows:
-                    with MCPSessionPool() as mcp_runtime:
-                        report = run_agentic_investigation(
-                            provider,
-                            investigation_id=row.id,
-                            settings=llm_settings,
-                            max_total_tokens=max_total_tokens,
-                            auth_context=auth_context,
-                            mcp_runtime=mcp_runtime,
-                            mcp_integrations=mcp_rows,
-                            extra_secrets=extra_secrets,
-                            on_event=adapter,
-                        )
-                else:
-                    report = run_agentic_investigation(
-                        provider,
-                        investigation_id=row.id,
-                        settings=llm_settings,
-                        max_total_tokens=max_total_tokens,
-                        auth_context=auth_context,
-                        extra_secrets=extra_secrets,
-                        on_event=adapter,
-                    )
+                report = _run_with_mcp(
+                    run_agentic_investigation,
+                    provider,
+                    investigation_id=row.id,
+                    settings=llm_settings,
+                    max_total_tokens=max_total_tokens,
+                    prefetch_baseline=True,
+                    auth_context=auth_context,
+                    extra_secrets=extra_secrets,
+                    on_event=adapter,
+                )
     except Exception as exc:
         finished_at = datetime.utcnow()
         safe_error = (

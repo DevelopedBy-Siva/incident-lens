@@ -101,7 +101,7 @@ class ProjectSettings(BaseModel):
             raise ValueError("token cost must be between 0 and 100000 USD per 1M tokens")
         return v
 
-    @root_validator
+    @root_validator(skip_on_failure=True)
     def validate_pricing_pair(cls, values):
         input_cost = values.get("input_cost_per_1m_usd")
         output_cost = values.get("output_cost_per_1m_usd")
@@ -341,6 +341,7 @@ def update_settings(
     if settings.max_daily_investigations is not None:
         project.max_daily_investigations = int(settings.max_daily_investigations)
 
+    fields_set = settings.model_fields_set
     if any(
         val is not None
         for val in (
@@ -351,7 +352,7 @@ def update_settings(
             settings.input_cost_per_1m_usd,
             settings.output_cost_per_1m_usd,
         )
-    ) or "input_cost_per_1m_usd" in settings.__fields_set__ or "output_cost_per_1m_usd" in settings.__fields_set__:
+    ) or "input_cost_per_1m_usd" in fields_set or "output_cost_per_1m_usd" in fields_set:
         llm_row = (
             db.query(ProjectIntegration)
             .filter(
@@ -380,8 +381,8 @@ def update_settings(
             else:
                 entry.pop("api_key", None)
 
-        if "input_cost_per_1m_usd" in settings.__fields_set__:
-            if settings.input_cost_per_1m_usd is None:
+        if "input_cost_per_1m_usd" in fields_set or "output_cost_per_1m_usd" in fields_set:
+            if settings.input_cost_per_1m_usd is None or settings.output_cost_per_1m_usd is None:
                 entry.pop("input_cost_per_1m_usd", None)
                 entry.pop("output_cost_per_1m_usd", None)
             else:

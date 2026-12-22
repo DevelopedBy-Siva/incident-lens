@@ -1,10 +1,23 @@
 import {
+  buildActivityTimeline,
   evaluateSafetyAndConfidence,
   extractCitationsFromText,
+  formatEmbeddedTimestamps,
   normalizeToolExecution,
   normalizeEvidenceRecord,
+  groupUncertainties,
   resolveDiagnosisPresentation,
 } from "./investigationPresentation";
+
+test("unknown unavailable telemetry does not repeat the generic label", () => {
+  const grouped = groupUncertainties([
+    "Telemetry unavailable: custom signal (tool error: custom provider failed).",
+  ]);
+
+  expect(grouped.capabilityGroups).toHaveLength(1);
+  expect(grouped.capabilityGroups[0].label).toBe("Telemetry");
+  expect(grouped.capabilityGroups[0].summary).toBe("Telemetry unavailable.");
+});
 
 test("invalid tool arguments are not presented as an authorization denial", () => {
   const normalized = normalizeToolExecution(
@@ -307,4 +320,115 @@ test("treats missing SQL LIMIT (invalid_sql_query) as invalid query rather than 
   );
   expect(normalized.outcomeLabel).toBe("Invalid query");
   expect(normalized.authorizationOutcome).toBe("Not an authorization decision");
+});
+
+test("unfamiliar validation tags do not trigger security violation banners", () => {
+  const safety = evaluateSafetyAndConfidence({
+    status: "completed",
+    metrics: { blocked_tool_calls: 0, unauthorized_tool_attempts: 0 },
+    guardrail_decision: {
+      allowed: true,
+      tags: [
+        "alert_context_fact_omitted_without_evidence_id",
+        "some_future_report_validation_tag",
+        "grounded_mechanism_preserved_in_root_cause",
+      ],
+      events: [
+        {
+          event_type: "invalid_evidence_citation_removed",
+          outcome: "enforced",
+          reason: "Removed unverified evidence citation(s): alert:3289d0372a27b0ef",
+        },
+        {
+          event_type: "execution_budget_exceeded",
+          outcome: "stopped",
+          reason: "Token budget exhausted",
+        },
+      ],
+    },
+  });
+  expect(safety.hasSecurityViolation).toBe(false);
+  expect(safety.toolSafetyState).toBe("ok");
+  expect(safety.toolSafetySummary).toBe("No unauthorized operations observed");
+  expect(safety.unknownGuardrailTags).toContain("some_future_report_validation_tag");
+});
+
+test("Tempo trace payloads preserve traceId, spanId, parentSpanId, duration, and operation", () => {
+  const normalized = normalizeEvidenceRecord(
+    {
+      evidence_id: "ev-trace-1",
+      source_type: "trace",
+      source: "orders-api",
+      summary: "POST /orders",
+      content: JSON.stringify({
+        id: "d5c4950c9f63bfeb",
+        parentId: "0000000000000000",
+        traceId: "fbb3772eb6a85cd66434870cb1016eda",
+        name: "POST /orders",
+        durationMs: 1537.54,
+        attributes: { "resource.deployment.environment": "demo" },
+      }),
+      metadata: {
+        provider: "grafana-mcp",
+        trace_id: "fbb3772eb6a85cd66434870cb1016eda",
+        span_id: "d5c4950c9f63bfeb",
+        parent_span_id: "0000000000000000",
+        operation_name: "POST /orders",
+        duration_ms: 1537.54,
+      },
+    },
+    "E1",
+    true,
+  );
+  expect(normalized.metadataSummary.traceId).toBe("fbb3772eb6a85cd66434870cb1016eda");
+  expect(normalized.metadataSummary.spanId).toBe("d5c4950c9f63bfeb");
+  expect(normalized.metadataSummary.parentSpanId).toBe("0000000000000000");
+  expect(normalized.metadataSummary.environment).toBe("demo");
+  expect(normalized.previewItems).toContain("Duration: 1537.5ms");
+  expect(normalized.structuredFields.parentId).toBeUndefined();
+  expect(normalized.structuredFields.id).toBeUndefined();
+});
+
+test("formatEmbeddedTimestamps formats ISO ranges consistently without dangling MST:20Z", () => {
+  const dashRange = formatEmbeddedTimestamps("spiked during 2026-12-21T13:00:50-13:04:20Z.");
+  expect(dashRange).not.toMatch(/MST:\d{2}Z/);
+  expect(dashRange).not.toContain("13:04:20Z");
+  expect(dashRange).not.toContain("2026-12-21T13:00:50");
+
+  const toRange = formatEmbeddedTimestamps("window 2026-12-21T21:49:50Z to 21:55:20Z.");
+  expect(toRange).not.toMatch(/MST:\d{2}Z/);
+  expect(toRange).not.toContain("21:55:20Z");
+  expect(toRange).not.toContain("2026-12-21T21:49:50Z");
+
+  const standalone = formatEmbeddedTimestamps("recovered at 2026-12-21T19:04:20Z");
+  expect(standalone).not.toMatch(/MST:\d{2}Z/);
+  expect(standalone).not.toContain("2026-12-21T19:04:20Z");
+});
+
+test("groupUncertainties does not categorize Log span truncation under Traces", () => {
+  const grouped = groupUncertainties([
+    "Telemetry unavailable: Log span was truncated at query limit (tool error: truncated).",
+  ]);
+  expect(grouped.capabilityGroups).toHaveLength(1);
+  expect(grouped.capabilityGroups[0].label).toBe("Logs");
+});
+
+test("buildActivityTimeline does not attach Step 0 tool under skipped Step 2 tool_execution", () => {
+  const { timeline } = buildActivityTimeline(
+    {
+      steps: [
+        { step_index: 1, stage: "model_invocation", model_call_number: 2, title: "Planned 1 tool call(s)", detail: "Requested 1 tool call(s): get_traces" },
+        { step_index: 2, stage: "tool_execution", model_call_number: 2, title: "Executed 0 tool call(s)", detail: "Tool budget used: 10/15; retrieved 0 new evidence record(s) in 0.0ms (1 duplicate skipped)." },
+      ],
+      tool_events: [
+        {
+          request: { call_id: "c0", tool_name: "get_alert_details", arguments: { service: "shopeasy" } },
+          result: { call_id: "c0", tool_name: "get_alert_details", status: "ok", duration_ms: 71.7, evidence_ids: ["e1"] },
+        },
+      ],
+    },
+    { refsByRawId: {} },
+  );
+  const toolsUnderStep2 = timeline.filter((item) => item.kind === "tool" && item.modelCallNumber === 2);
+  expect(toolsUnderStep2).toHaveLength(0);
 });

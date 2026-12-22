@@ -29,7 +29,33 @@ _NUMERIC_DIAGNOSTIC_KEYS = (
     "wait_seconds",
     "elapsed_seconds",
 )
-_NOISY_COMPACT_KEYS = frozenset({"span_id", "service_version"})
+_NOISY_COMPACT_KEYS = frozenset({"service_version", "startTimeMs", "startTimeUnixNano"})
+_NOISY_SPAN_ATTR_PREFIXES = ("resource.telemetry.sdk.",)
+_NOISY_SPAN_ATTR_KEYS = frozenset({
+    "resource.service.instance.id",
+    "resource.service.version",
+    "scope.name",
+    "scope.version",
+    "http.flavor",
+    "http.user_agent",
+    "net.host.port",
+    "net.peer.port",
+})
+
+
+def _compact_span_attributes(attrs: Mapping[str, Any], source: Any = None) -> dict[str, Any]:
+    """Strip low-signal OTel SDK/transport attributes only for LLM prompt compaction."""
+    cleaned: dict[str, Any] = {}
+    for k, v in attrs.items():
+        if v is None or v == "":
+            continue
+        key = str(k)
+        if key in _NOISY_SPAN_ATTR_KEYS or key.startswith(_NOISY_SPAN_ATTR_PREFIXES):
+            continue
+        if key == "resource.service.name" and source and str(v) == str(source):
+            continue
+        cleaned[key] = v[:197] + "..." if isinstance(v, str) and len(v) > 200 else v
+    return cleaned
 _UUID_OR_HEX_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{12,}\b",
     re.IGNORECASE,
@@ -138,9 +164,20 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
                 continue
             if k in _NOISY_COMPACT_KEYS:
                 continue
+            if k == "line" and isinstance(v, str) and v.strip().startswith("{") and ("message" in source_map or "event_name" in source_map):
+                continue
+            if k == "structuredMetadata" and ("level" in source_map or "severity" in source_map):
+                continue
             if k == "timestamp" and outer_ts:
                 continue
+            if k == "attributes" and isinstance(v, Mapping) and source_type in {"trace", "traces"}:
+                compact_attrs = _compact_span_attributes(v, source=source)
+                if compact_attrs:
+                    filtered[k] = compact_attrs
+                continue
             if k == "service_name" and v == source:
+                continue
+            if k == "serviceName" and v == source:
                 continue
             if k == "environment" and str(v).strip().lower() == "unknown":
                 continue
@@ -182,6 +219,13 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
                 compact.setdefault("data", {})["metric"] = metric_name
             elif isinstance(compact.get("data"), dict) and isinstance(compact["data"].get("metric"), dict):
                 compact["data"].pop("metric", None)
+            if (
+                isinstance(compact.get("data"), dict)
+                and meta.get("series_sample_count")
+                and meta.get("series_peak") is not None
+            ):
+                # Summary stats replace the verbose raw [[ts, val], ...] array in LLM prompts.
+                compact["data"].pop("values", None)
             if metric_value not in (None, ""):
                 try:
                     compact.setdefault("data", {})["value"] = round(float(metric_value), 4)
@@ -193,9 +237,16 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
                 compact.setdefault("data", {})["series_peak"] = meta["series_peak"]
             if meta.get("series_min") is not None:
                 compact.setdefault("data", {})["series_min"] = meta["series_min"]
-            for key in ("series_sample_count", "series_first_value", "series_change", "series_direction"):
+            for key in (
+                "series_sample_count", "series_first_value", "series_first_at",
+                "series_peak_at", "series_last_at", "series_nonzero_first_at",
+                "series_nonzero_last_at", "series_timeline",
+                "series_change", "series_direction", "metric_kind", "interpretation_note",
+            ):
                 if meta.get(key) is not None:
                     compact.setdefault("data", {})[key] = meta[key]
+            if isinstance(meta.get("labels"), Mapping) and meta["labels"]:
+                compact.setdefault("data", {})["labels"] = dict(meta["labels"])
         useful_meta = {
             k: v
             for k, v in meta.items()
@@ -206,6 +257,166 @@ def compact_evidence_record_for_llm(rec: EvidenceRecord | Mapping[str, Any]) -> 
         if useful_meta:
             compact["metadata"] = useful_meta
     return compact
+
+
+def extract_record_trace_id(rec: EvidenceRecord | Mapping[str, Any]) -> str:
+    """Return a record's trace ID from metadata or parsed content."""
+    rec_dict = _as_dict(rec)
+    meta = rec_dict.get("metadata") if isinstance(rec_dict.get("metadata"), Mapping) else {}
+    tid = str(meta.get("trace_id") or meta.get("traceId") or meta.get("traceID") or "").strip()
+    if tid:
+        return tid
+    parsed = _parse_json_content(rec_dict) or {}
+    return str(parsed.get("trace_id") or parsed.get("traceId") or parsed.get("traceID") or "").strip()
+
+
+def _span_duration_ms(rec_dict: Mapping[str, Any], parsed: Mapping[str, Any], meta: Mapping[str, Any]) -> float | None:
+    def _clean(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        if num < 0.0 or num > 86_400_000.0:
+            return None
+        return num
+
+    for candidate in (
+        meta.get("span_duration_ms"),
+        meta.get("duration_ms"),
+        parsed.get("duration_ms"),
+        parsed.get("durationMs"),
+        parsed.get("duration"),
+    ):
+        cleaned = _clean(candidate)
+        if cleaned is not None:
+            return cleaned
+    dur_nanos = parsed.get("durationNanos") or parsed.get("duration_nanos")
+    if dur_nanos is not None:
+        try:
+            return _clean(float(dur_nanos) / 1_000_000.0)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def summarize_traces_for_llm(
+    records: Sequence[EvidenceRecord | Mapping[str, Any]],
+    *,
+    max_traces_detailed: int = 8,
+    max_child_spans: int = 3,
+) -> tuple[list[str], set[str]]:
+    """Build compact per-trace summaries across ALL retrieved trace spans without dropping traces."""
+    by_trace: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    uncorrelated: list[dict[str, Any]] = []
+    for rec in records:
+        rec_dict = _as_dict(rec)
+        if str(rec_dict.get("source_type") or "").lower() not in {"trace", "traces"}:
+            continue
+        tid = extract_record_trace_id(rec_dict)
+        if tid:
+            by_trace[tid].append(rec_dict)
+        else:
+            uncorrelated.append(rec_dict)
+
+    if not by_trace and not uncorrelated:
+        return [], set()
+
+    def _trace_summary(tid: str, items: list[dict[str, Any]]) -> tuple[str, str, list[str]]:
+        parsed_rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], float | None, bool, bool]] = []
+        for item in items:
+            meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+            parsed = _parse_json_content(item) or {}
+            dur = _span_duration_ms(item, parsed, meta)
+            parent = str(meta.get("parent_span_id") or parsed.get("parentId") or parsed.get("parent_span_id") or "").strip()
+            is_root = (not parent) or parent in {"0000000000000000", "[REDACTED_PAN]"}
+            status_val = str(parsed.get("status") or meta.get("severity") or "").strip().lower()
+            attrs = parsed.get("attributes") if isinstance(parsed.get("attributes"), Mapping) else {}
+            http_status = attrs.get("http.status_code") or attrs.get("http.response.status_code") or meta.get("result")
+            try:
+                http_err = http_status is not None and int(http_status) >= 400
+            except (TypeError, ValueError):
+                http_err = False
+            events = parsed.get("events") if isinstance(parsed.get("events"), list) else []
+            has_err = (
+                status_val in {"error", "status_code_error"}
+                or http_err
+                or any(isinstance(ev, Mapping) and any(t in str(ev.get("name") or "").lower() for t in ("exception", "error", "timeout")) for ev in events)
+            )
+            parsed_rows.append((item, parsed, dict(meta), dur, is_root, has_err))
+
+        roots = [r for r in parsed_rows if r[4]]
+        root_row = max(roots, key=lambda r: r[3] or 0.0) if roots else max(parsed_rows, key=lambda r: r[3] or 0.0)
+        r_item, r_parsed, r_meta, r_dur, _, _ = root_row
+        r_name = str(r_meta.get("operation_name") or r_parsed.get("name") or r_parsed.get("rootTraceName") or r_item.get("summary") or "span")
+        r_dur_txt = f"{r_dur:.1f}ms" if r_dur is not None else "n/a"
+        ts_list = sorted(ts for item in items if (ts := _parse_ts(item.get("timestamp"))))
+        ts_tag = f" @{ts_list[0][11:19]}Z" if ts_list and len(ts_list[0]) >= 19 else ""
+        r_attrs = r_parsed.get("attributes") if isinstance(r_parsed.get("attributes"), Mapping) else {}
+        r_status = r_attrs.get("http.status_code") or r_attrs.get("http.response.status_code") or r_meta.get("result")
+        r_status_txt = f" (status={r_status})" if r_status not in (None, "", "unset") else ""
+
+        children = [r for r in parsed_rows if r is not root_row]
+        children.sort(key=lambda r: (int(r[5]), r[3] or 0.0), reverse=True)
+        highlighted = children[:max_child_spans]
+        # Prefer showing spans that are errors or >= 5ms (or at least the top 1 child if all are fast).
+        shown_children = [
+            c for idx, c in enumerate(highlighted)
+            if idx == 0 or c[5] or (c[3] or 0.0) >= 5.0
+        ]
+        omitted_count = max(0, len(children) - len(shown_children))
+
+        child_bits: list[str] = []
+        sig_parts = [r_name]
+        for c_item, c_parsed, c_meta, c_dur, _, c_err in shown_children:
+            c_name = str(c_meta.get("operation_name") or c_parsed.get("name") or c_item.get("summary") or "span")
+            c_dur_txt = f"{c_dur:.1f}ms" if c_dur is not None else "n/a"
+            attrs = _compact_span_attributes(c_parsed.get("attributes") or {}, source=c_item.get("source")) if isinstance(c_parsed.get("attributes"), Mapping) else {}
+            key_attrs = [
+                f"{k}={attrs[k]}"
+                for k in sorted(attrs)
+                if k in {"payment.mode", "http.status_code", "http.route", "db.system", "db.operation", "error.type", "exception.type"}
+            ]
+            if c_err:
+                key_attrs.append("ERROR")
+            attr_txt = f" ({', '.join(key_attrs[:3])})" if key_attrs else ""
+            child_bits.append(f"{c_name}={c_dur_txt}[{c_item.get('evidence_id')}]{attr_txt}")
+            sig_parts.append(c_name)
+
+        line = f"trace {tid}{ts_tag} ({len(items)} spans): root {r_name}={r_dur_txt}{r_status_txt}[{r_item.get('evidence_id')}]"
+        if child_bits:
+            line += "; key spans: " + ", ".join(child_bits)
+        if omitted_count:
+            fast_omitted = sum(1 for c in children[len(shown_children):] if not c[5] and (c[3] or 0.0) < 10.0)
+            if fast_omitted == omitted_count:
+                line += f" (+{omitted_count} fast <10ms non-error spans)"
+            else:
+                line += f" (+{omitted_count} other spans)"
+        pattern_sig = "|".join(sig_parts)
+        return line, pattern_sig, [str(r_item.get("evidence_id") or "")]
+
+    summaries_with_sig = [_trace_summary(tid, items) for tid, items in sorted(by_trace.items())]
+    lines: list[str] = []
+    sig_counts: dict[str, int] = defaultdict(int)
+    for _, sig, _ in summaries_with_sig:
+        sig_counts[sig] += 1
+
+    if len(summaries_with_sig) > 1 and len(sig_counts) == 1:
+        only_sig = next(iter(sig_counts))
+        lines.append(
+            f"TRACE SUMMARY ({len(summaries_with_sig)} retrieved traces — all share the same operation/bottleneck pattern '{only_sig.replace('|', ' -> ')}'; additional traces corroborate the same mechanism):"
+        )
+    else:
+        lines.append(f"TRACE SUMMARY ({len(summaries_with_sig)} retrieved trace(s)):")
+    for line, _, _ in summaries_with_sig[:max_traces_detailed]:
+        lines.append(f"  * {line}")
+    if len(summaries_with_sig) > max_traces_detailed:
+        extra_ids = [tid for tid in sorted(by_trace.keys())[max_traces_detailed:]]
+        lines.append(f"  * (+{len(extra_ids)} additional retrieved trace(s) sharing recorded patterns: {', '.join(extra_ids[:6])})")
+    if uncorrelated:
+        lines.append(f"  * ({len(uncorrelated)} trace span(s) without trace_id)")
+    return lines, set(by_trace.keys())
 
 
 def record_pattern_key(rec: EvidenceRecord | Mapping[str, Any]) -> str:
@@ -723,3 +934,253 @@ def build_evidence_digest_for_llm(
             digest["groups"].pop()
             break
     return digest
+
+
+REPORT_CONTRACT = (
+    "REPORT JSON SCHEMA (one object only; omit unused optional fields):\n"
+    "{\n"
+    '  "diagnosis_status": "supported" | "likely" | "inconclusive",\n'
+    '  "severity": "low" | "medium" | "high" | "critical",\n'
+    '  "disposition": "NO_ACTION" | "OBSERVE" | "NEEDS_DEV" | "NEEDS_ONCALL" | "ESCALATE",\n'
+    '  "confidence": 0.0-1.0,\n'
+    '  "summary": "1-2 concise sentences covering observed symptom, mechanism/dependency, and timing",\n'
+    '  "root_cause": "Best evidence-supported mechanism when supported or likely; null when inconclusive",\n'
+    '  "observed_facts": ["[ev-...] concise observation preserving values, IDs, and timestamps (max 5)"],\n'
+    '  "hypotheses": ["unresolved, competing, or rejected explanations worth recording (max 4)"],\n'
+    '  "uncertainties": ["remaining open gaps, timing caveats, or missing telemetry (max 4)"],\n'
+    '  "supporting_evidence_ids": ["exact retrieved ev-* IDs only"],\n'
+    '  "recommended_remediation": ["concise non-destructive next step targeting real gaps (max 3)"]\n'
+    "}\n"
+    "Severity: low=benign/no impact; medium=localized degradation; high=repeated failures/SLO breach; critical=widespread/data/security.\n"
+    "Disposition: NO_ACTION=benign; OBSERVE=monitor; NEEDS_DEV=contained engineering fix; NEEDS_ONCALL=active ops action; ESCALATE=urgent coordinated response.\n"
+    "Use 'supported' ONLY when retrieved evidence establishes the causal mechanism explaining the alert "
+    "(not merely restating that the alert metric spiked) and matches both the reported symptom outcome and timeframe. "
+    "Use 'likely' when the error/latency mechanism is evidenced while its underlying triggering cause or timing link remains unconfirmed. "
+    "Use 'inconclusive' when telemetry only confirms the symptom, fails to distinguish explanations, or lacks enough signal to isolate a mechanism. "
+    "Never cite [untrusted_incident], prompt tags, or placeholder IDs as ev-* evidence citations; cite ONLY exact [ev-*] IDs from RETRIEVED EVIDENCE. "
+    "BEFORE_BREACH and DURING_BREACH are internal prompt temporal markers — write natural phrases ('before breach onset' / 'during the breach window') instead of echoing raw uppercase tags."
+)
+
+
+def log_pattern_label(rec: EvidenceRecord) -> str:
+    """Short human-readable grouping label for a log record's event/error pattern."""
+    meta = rec.metadata if isinstance(rec.metadata, Mapping) else {}
+    ev_name = str(meta.get("event_name") or "").strip()
+    err_type = str(meta.get("error_type") or "").strip()
+    severity = str(meta.get("severity") or "").strip().lower()
+    result = str(meta.get("result") or "").strip().lower()
+    base = ev_name or str(meta.get("message") or rec.summary or "log").strip()[:48]
+    if err_type:
+        return f"{base} ({err_type})"
+    if severity or result:
+        return f"{base} ({'/'.join(p for p in (severity, result) if p)})"
+    return base
+
+
+def format_evidence_for_prompt(
+    records: Sequence[EvidenceRecord],
+    *,
+    extra_secrets: Sequence[str] = (),
+    attempted_trace_ids: Mapping[str, str] | None = None,
+    log_query_truncated: bool = False,
+    max_records: int = 30,
+    breach_start: datetime | None = None,
+) -> str:
+    """Shared deterministic prompt evidence formatter used by single-call and hybrid workflows."""
+    from app.shared.langsmith import sanitize_sensitive_text
+
+    if not records:
+        return "(none)"
+
+    ordered = sorted(
+        records,
+        key=lambda rec: (
+            rec.timestamp is None,
+            rec.timestamp or datetime.max.replace(tzinfo=timezone.utc),
+            rec.evidence_id,
+        ),
+    )
+    shared_corr, shared_trace = find_cross_service_correlation_ids(ordered)
+    lines: list[str] = []
+    if shared_corr or shared_trace:
+        corr_text = ", ".join(sorted(shared_corr)[:8]) or "none"
+        trace_text = ", ".join(sorted(shared_trace)[:8]) or "none"
+        lines.append(f"Shared cross-service IDs: correlation=[{corr_text}], trace=[{trace_text}].")
+
+    trace_summary_lines, fetched_trace_ids = summarize_traces_for_llm(ordered)
+    attempted_map = dict(attempted_trace_ids or {})
+    for tid in fetched_trace_ids:
+        attempted_map[tid] = "retrieved"
+    all_fetched = fetched_trace_ids | {tid for tid, st in attempted_map.items() if st == "retrieved"}
+
+    non_trace_records: list[EvidenceRecord] = []
+    log_timestamps: list[datetime] = []
+    log_trace_patterns: list[tuple[str, str]] = []
+    inspected_patterns: set[str] = set()
+    observed_durations_ms: list[float] = []
+    metric_notes: list[str] = []
+
+    for rec in ordered:
+        st = str(rec.source_type or "").lower()
+        if st in {"trace", "traces"}:
+            continue
+        non_trace_records.append(rec)
+        meta = rec.metadata if isinstance(rec.metadata, Mapping) else {}
+        if st in {"log", "logs"}:
+            if rec.timestamp is not None:
+                dt = rec.timestamp if rec.timestamp.tzinfo else rec.timestamp.replace(tzinfo=timezone.utc)
+                log_timestamps.append(dt.astimezone(timezone.utc))
+            tid = extract_record_trace_id(rec)
+            if tid:
+                pat = log_pattern_label(rec)
+                if tid in all_fetched:
+                    inspected_patterns.add(pat)
+                log_trace_patterns.append((tid, pat))
+            dur = meta.get("duration_ms")
+            if isinstance(dur, (int, float)) and not isinstance(dur, bool) and 0 < dur <= 86_400_000:
+                observed_durations_ms.append(float(dur))
+        if st in {"metric", "metrics", "get_metrics"} and meta.get("interpretation_note"):
+            m_name = str(meta.get("metric_name") or meta.get("query") or rec.evidence_id)
+            note = f"{m_name}: {meta['interpretation_note']}"
+            if note not in metric_notes:
+                metric_notes.append(note)
+
+    if log_timestamps:
+        span_note = " (truncated at query limit)" if log_query_truncated else ""
+        lines.append(
+            f"Retrieved log span: {min(log_timestamps).strftime('%Y-%m-%dT%H:%M:%SZ')} .. "
+            f"{max(log_timestamps).strftime('%Y-%m-%dT%H:%M:%SZ')}{span_note}."
+        )
+    if all_fetched:
+        preview = ", ".join(sorted(all_fetched)[:8])
+        more = f" (+{len(all_fetched) - 8} more)" if len(all_fetched) > 8 else ""
+        lines.append(f"Retrieved trace_id(s): {preview}{more}.")
+    attempted_non_ok = sorted(f"{tid} ({st})" for tid, st in attempted_map.items() if st != "retrieved")
+    if attempted_non_ok:
+        lines.append(f"Attempted trace_id(s) without spans: {', '.join(attempted_non_ok[:6])}.")
+
+    seen_leads: set[str] = set()
+    uninspected_leads: list[str] = []
+    same_pattern_counts: dict[str, int] = {}
+    for tid, pat in log_trace_patterns:
+        if tid in all_fetched or tid in attempted_map or tid in seen_leads:
+            continue
+        seen_leads.add(tid)
+        if pat in inspected_patterns:
+            same_pattern_counts[pat] = same_pattern_counts.get(pat, 0) + 1
+        else:
+            uninspected_leads.append(f"{tid} [{pat}]")
+    if uninspected_leads:
+        lines.append(f"Unfetched trace_id(s) observed in logs: {', '.join(uninspected_leads[:6])}.")
+    if same_pattern_counts:
+        summary = ", ".join(f"{p} ({n})" for p, n in sorted(same_pattern_counts.items()))
+        lines.append(f"Additional unfetched trace_id(s) matching already-inspected patterns: {summary}.")
+
+    if metric_notes:
+        lines.append("Metric semantics: " + " | ".join(metric_notes[:3]))
+    if observed_durations_ms:
+        avg_ms = sum(observed_durations_ms) / len(observed_durations_ms)
+        lines.append(
+            f"Log duration_ms sample (n={len(observed_durations_ms)}, not a percentile): "
+            f"min={min(observed_durations_ms):.1f}ms, max={max(observed_durations_ms):.1f}ms, avg={avg_ms:.1f}ms."
+        )
+
+    def _priority(rec: EvidenceRecord) -> int:
+        st = str(rec.source_type or "").lower()
+        if st in {"metric", "metrics", "get_metrics"}:
+            return 0
+        if st in {"alert", "alerts", "deployment", "deploy", "code", "change"}:
+            return 1
+        if st.startswith("db_"):
+            return 2
+        if st in {"log", "logs"}:
+            lvl = str((rec.metadata or {}).get("severity") or "").lower()
+            return 3 if lvl in {"error", "critical", "fatal"} else 4 if lvl in {"warn", "warning"} else 5
+        return 6
+
+    inline_pool = non_trace_records if trace_summary_lines else ordered
+    if len(inline_pool) <= max_records:
+        selected = inline_pool
+    else:
+        ranked = sorted(
+            inline_pool,
+            key=lambda rec: (
+                _priority(rec),
+                rec.timestamp is None,
+                rec.timestamp or datetime.max.replace(tzinfo=timezone.utc),
+                rec.evidence_id,
+            ),
+        )
+        # Ensure high-signal diversity: reserve up to 2 records per priority bucket
+        # (e.g., error logs, alerts/deploys/code, DB diagnostics, warn logs, metrics)
+        # so a flood of filler records from one source never starves other signals.
+        reserved: list[EvidenceRecord] = []
+        reserved_ids: set[str] = set()
+        bucket_counts: dict[int, int] = {}
+        for rec in ranked:
+            if len(reserved) >= max_records:
+                break
+            bucket = _priority(rec)
+            if bucket_counts.get(bucket, 0) < 2:
+                reserved.append(rec)
+                reserved_ids.add(rec.evidence_id)
+                bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
+        for rec in ranked:
+            if len(reserved) >= max_records:
+                break
+            if rec.evidence_id not in reserved_ids:
+                reserved.append(rec)
+                reserved_ids.add(rec.evidence_id)
+        selected = sorted(
+            reserved,
+            key=lambda rec: (
+                rec.timestamp is None,
+                rec.timestamp or datetime.max.replace(tzinfo=timezone.utc),
+                rec.evidence_id,
+            ),
+        )
+
+    max_chars = 600 if len(selected) <= 20 else 440
+    for rec in selected:
+        ts = rec.timestamp.isoformat() if rec.timestamp else "unknown"
+        compact = compact_evidence_record_for_llm(rec)
+        if rec.source_type == "db_schema":
+            body = json.dumps(compact.get("data") or {}, separators=(",", ":"), default=str)
+            limit = 1800
+        else:
+            payload = compact.get("data")
+            if isinstance(payload, Mapping) and payload:
+                cleaned_data = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in {"labels", "structuredMetadata", "line"} and v not in (None, "", [], {})
+                }
+                body = sanitize_sensitive_text(
+                    json.dumps(cleaned_data, separators=(",", ":"), ensure_ascii=False, default=str),
+                    extra_secrets=extra_secrets,
+                )
+            else:
+                body = sanitize_sensitive_text(rec.content or rec.summary, extra_secrets=extra_secrets)
+            limit = max_chars
+        if len(body) > limit:
+            body = body[:limit] + "..."
+        obs_kind = (rec.metadata or {}).get("observation_kind")
+        is_query_time_snapshot = obs_kind in {
+            "current_rule_state",
+            "current_database_state",
+            "current_performance_diagnostics",
+        }
+        kind_tag = f", {obs_kind}" if is_query_time_snapshot else ""
+        temporal_tag = ""
+        if not is_query_time_snapshot and breach_start is not None and rec.timestamp is not None:
+            onset = breach_start.replace(tzinfo=timezone.utc) if breach_start.tzinfo is None else breach_start.astimezone(timezone.utc)
+            observed = rec.timestamp.replace(tzinfo=timezone.utc) if rec.timestamp.tzinfo is None else rec.timestamp.astimezone(timezone.utc)
+            temporal_tag = ", BEFORE_BREACH" if observed < onset else ", DURING_BREACH"
+        lines.append(f"- [{rec.evidence_id}] ({rec.source_type}, {rec.source}, {ts}{kind_tag}{temporal_tag}): {body}")
+
+    omitted = len(inline_pool) - len(selected)
+    if omitted > 0:
+        lines.append(f"- (... {omitted} additional lower-priority record(s) omitted from inline view; full set retained for audit)")
+    if trace_summary_lines:
+        lines.extend(trace_summary_lines)
+    return "\n".join(lines)

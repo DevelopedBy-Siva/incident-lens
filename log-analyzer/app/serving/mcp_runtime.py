@@ -43,6 +43,33 @@ _ALLOWED_ENDPOINT_FIELDS = {
 }
 
 
+def integration_allows_incident_evidence(integration: Any) -> bool:
+    """Return whether an integration may supply incident evidence."""
+    return (
+        getattr(integration, "integration_type", None) != "supabase_mcp"
+        or bool(
+            (getattr(integration, "config_json", None) or {}).get("incident_evidence_enabled")
+        )
+    )
+
+
+def select_incident_evidence_mcp_integrations(integrations: Any) -> list[Any]:
+    """Return enabled MCP integrations authorized to supply incident evidence."""
+    return [
+        integration
+        for integration in (integrations or ())
+        if getattr(integration, "enabled", False)
+        and getattr(integration, "integration_type", None) in _ALLOWED_ENDPOINT_FIELDS
+        and integration_allows_incident_evidence(integration)
+        and str(
+            (getattr(integration, "config_json", None) or {}).get(
+                _ALLOWED_ENDPOINT_FIELDS[getattr(integration, "integration_type", None)]
+            )
+            or ""
+        ).strip()
+    ]
+
+
 class MCPRuntimeError(RuntimeError):
     """Sanitized MCP runtime failure."""
 
@@ -258,8 +285,6 @@ def normalize_mcp_result(
                 unsupported.append("binary_resource")
         else:
             unsupported.append(str(getattr(block, "type", type(block).__name__))[:40])
-    if structured is None and texts:
-        structured = "\n".join(texts)
     normalized: dict[str, Any] = {
         "structured_content": structured,
         "text_content": texts,
@@ -279,12 +304,26 @@ def normalize_mcp_result(
         normalized["truncation_reason"] = "response_exceeds_limit"
         rendered = json.dumps(normalized, ensure_ascii=False, default=str)
     if len(rendered) > max(1, int(max_chars)):
-        if prioritize_trace_spans and structured is not None:
-            normalized["original_span_count"] = _trace_span_count(structured)
-            normalized["structured_content"] = _limit_trace_spans(structured, max(1, int(max_chars) - 1000))
-            normalized["retained_span_count"] = _trace_span_count(normalized["structured_content"])
-            normalized["partial"] = True
-            rendered = json.dumps(normalized, ensure_ascii=False, default=str)
+        if prioritize_trace_spans:
+            if structured is not None:
+                normalized["original_span_count"] = _trace_span_count(structured)
+                normalized["structured_content"] = _limit_trace_spans(structured, max(1, int(max_chars) - 1000))
+                normalized["retained_span_count"] = _trace_span_count(normalized["structured_content"])
+                normalized["partial"] = True
+                rendered = json.dumps(normalized, ensure_ascii=False, default=str)
+            elif texts:
+                raw_joined = "\n".join(texts)
+                try:
+                    parsed_trace = json.loads(raw_joined)
+                except (TypeError, ValueError):
+                    parsed_trace = None
+                if parsed_trace is not None:
+                    normalized["original_span_count"] = _trace_span_count(parsed_trace)
+                    pruned_trace = _limit_trace_spans(parsed_trace, max(1, int(max_chars) - 1000))
+                    normalized["retained_span_count"] = _trace_span_count(pruned_trace)
+                    normalized["text_content"] = [json.dumps(pruned_trace, ensure_ascii=False, default=str)]
+                    normalized["partial"] = True
+                    rendered = json.dumps(normalized, ensure_ascii=False, default=str)
     if len(rendered) > max(1, int(max_chars)):
         if resources:
             normalized["structured_content"] = None
@@ -293,8 +332,13 @@ def normalize_mcp_result(
             normalized["truncation_reason"] = "response_exceeds_limit"
             rendered = json.dumps(normalized, ensure_ascii=False, default=str)
         else:
+            raw_prefix_limit = max(1, int(max_chars) - 512)
+            if structured is not None and not texts:
+                raw_payload = json.dumps(structured, ensure_ascii=False, default=str)
+            else:
+                raw_payload = "\n".join(texts) if texts else rendered
             normalized["structured_content"] = None
-            normalized["text_content"] = [rendered[: max(1, int(max_chars))]]
+            normalized["text_content"] = [raw_payload[:raw_prefix_limit]]
             normalized["truncated"] = True
     sanitized = sanitize_payload(normalized, extra_secrets=extra_secrets)
     return sanitized

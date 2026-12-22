@@ -36,6 +36,7 @@ from app.serving.mcp_guardrails import (
 from app.serving.mcp_runtime import MCPSessionPool, execute_authorized_integration_tool
 from app.serving.report_validator import validate_and_finalize_report
 from app.serving.supabase_mcp_provider import (
+    SupabaseMCPMappingError,
     build_supabase_remote_arguments,
     normalize_supabase_response,
     select_supabase_remote_tool,
@@ -320,6 +321,36 @@ def test_remote_capability_mapping_and_prohibited_tools():
     assert {"apply_migration", "mutate_schema", "create_branch", "delete_project", "deploy_edge_function"}.issubset(
         PROHIBITED_TOOLS
     )
+
+
+def test_supabase_database_log_retrieval_requires_and_applies_incident_window():
+    schema = {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string"},
+            "iso_timestamp_start": {"type": "string"},
+            "iso_timestamp_end": {"type": "string"},
+        },
+        "required": ["service", "iso_timestamp_start", "iso_timestamp_end"],
+    }
+    request = {
+        "log_source": "postgres",
+        "time_range": {"start": "2026-12-16T10:00:00Z", "end": "2026-12-16T10:05:00Z"},
+    }
+    args, _ = build_supabase_remote_arguments(
+        "get_database_logs", "get_logs", schema, request,
+        {"allowed_log_sources": ["postgres"]},
+    )
+    assert args["service"] == "postgres"
+    assert args["iso_timestamp_start"] == "2026-12-16T10:00:00.000000Z"
+    assert args["iso_timestamp_end"] == "2026-12-16T10:05:00.000000Z"
+
+    unbounded_schema = {"type": "object", "properties": {"service": {"type": "string"}}}
+    with pytest.raises(SupabaseMCPMappingError, match="cannot enforce the incident time range"):
+        build_supabase_remote_arguments(
+            "get_database_logs", "get_logs", unbounded_schema, request,
+            {"allowed_log_sources": ["postgres"]},
+        )
     sanitized = sanitize_mcp_tools_for_storage(
         "supabase_mcp",
         [
@@ -654,6 +685,7 @@ def test_end_to_end_real_streamable_http_supabase_mcp_and_multisource_agent(monk
                     "project_ref": "shopeasy-app",
                     "endpoint": endpoint,
                     "auth_token": "sbp_test_token_123456",
+                    "incident_evidence_enabled": True,
                     "allowed_schemas": ["public"],
                     "allowed_tables": ["orders", "payments"],
                     "tools": sanitize_mcp_tools_for_storage(
@@ -983,10 +1015,12 @@ def test_live_hosted_discovered_tools_require_explicit_approval_and_propagate_to
             assert list_args == {"schemas": ["public"], "verbose": True}
 
             logs_schema = next(t["inputSchema"] for t in live_discovered if t["name"] == "query_logs")
-            logs_args, _ = build_supabase_remote_arguments("get_database_logs", "query_logs", logs_schema, {"log_source": "postgres", "lookback_minutes": 30}, cfg_dict)
+            logs_args, _ = build_supabase_remote_arguments("get_database_logs", "query_logs", logs_schema, {"log_source": "postgres", "time_range": {"start": "2026-12-16T10:00:00Z", "end": "2026-12-16T10:30:00Z"}}, cfg_dict)
             assert "FROM logs WHERE source = 'postgres_logs'" in logs_args["sql"]
-            assert logs_args["iso_timestamp_start"].endswith("Z")
-            assert logs_args["iso_timestamp_end"].endswith("Z")
+            assert "timestamp >= '2026-12-16T10:00:00.000000Z'" in logs_args["sql"]
+            assert "timestamp <= '2026-12-16T10:30:00.000000Z'" in logs_args["sql"]
+            assert logs_args["iso_timestamp_start"] == "2026-12-16T10:00:00.000000Z"
+            assert logs_args["iso_timestamp_end"] == "2026-12-16T10:30:00.000000Z"
 
             adv_schema = next(t["inputSchema"] for t in live_discovered if t["name"] == "get_advisors")
             adv_args, _ = build_supabase_remote_arguments("get_database_advisors", "get_advisors", adv_schema, {"advisor_type": "performance"}, cfg_dict)

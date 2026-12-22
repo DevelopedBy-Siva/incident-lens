@@ -250,9 +250,28 @@ describe("Incidents, IncidentDetail, Integrations, and Settings with AppDataCont
     expect(screen.queryByText("Checkout failures")).not.toBeInTheDocument();
   });
 
+  test("incident volume tooltip shows the severity mix for a hovered week", () => {
+    mockAppData.incidents = [{
+      id: "critical-week-1",
+      display_id: "INC-CRITICAL-1",
+      title: "Critical incident",
+      source: "checkout",
+      priority: "P1",
+      status: "open",
+      first_seen: new Date().toISOString(),
+    }];
+    render(<IncidentsPage />);
+
+    const currentWeek = screen.getByLabelText(/This week: 1 incident; Critical 1, High 0, Medium 0, Low 0/);
+    fireEvent.focus(currentWeek);
+    expect(currentWeek.querySelector('[role="tooltip"]')).toHaveTextContent("Critical1");
+    expect(currentWeek.querySelector('[role="tooltip"]')).toHaveTextContent("Medium0");
+  });
+
   test("Settings renders notification email, LLM provider config, enforced safety policies, and billing summary", () => {
     render(<Settings />);
 
+    expect(screen.queryByLabelText("Maximum daily investigations")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Notifications/i }));
     expect(screen.getByText("ShopEasy")).toBeInTheDocument();
     expect(screen.getByDisplayValue("oncall@shopeasy.io")).toBeInTheDocument();

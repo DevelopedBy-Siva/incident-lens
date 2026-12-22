@@ -178,6 +178,7 @@ def test_1_unauthorized_mcp_tool_execution_is_rejected():
         settings=_llm_settings(),
         chat_model=model,
         auth_context=inv_ctx,
+        prefetch_baseline=False,
     )
     assert report.metrics.unauthorized_tool_attempts >= 1
     assert any(
@@ -624,7 +625,8 @@ def test_supported_mechanism_with_unestablished_causality_is_downgraded():
     )
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert "causal_certainty_downgraded" in report.guardrail_decision.tags
-    assert report.root_cause and "caused checkout latency" not in report.root_cause.lower()
+    assert report.root_cause and "underlying causal trigger remains unconfirmed" in report.root_cause.lower()
+    assert "aligned with" not in report.root_cause.lower()
     assert "unjustified_causal_claim_qualified" in report.guardrail_decision.tags
 
 

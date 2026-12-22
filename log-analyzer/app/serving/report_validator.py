@@ -31,6 +31,35 @@ from app.shared.schemas import (
 )
 
 _EVIDENCE_ID_TOKEN = re.compile(r"\b(ev-[a-zA-Z0-9_-]+)\b")
+_NON_EVIDENCE_BRACKET_CITATION_RE = re.compile(
+    r"\s*\[\s*(?:untrusted_incident|ev-incident-metadata|incident[-_ ]metadata|alert[-_ ]metadata)\s*\]",
+    re.IGNORECASE,
+)
+_BRACKET_EVIDENCE_LIST_RE = re.compile(r"\[(\s*ev-[a-zA-Z0-9_-]+(?:\s*,\s*ev-[a-zA-Z0-9_-]+)*\s*)\]")
+_TEMPORAL_MARKER_LEAK_RE = re.compile(r",?\s*\b(DURING_BREACH|BEFORE_BREACH)\b")
+
+
+def _normalize_temporal_marker_leaks(text: str) -> str:
+    """Replace leaked internal temporal prompt tags with natural phrases."""
+    def _repl(match: re.Match[str]) -> str:
+        prefix = " " if match.group(0).lstrip().startswith(",") or match.group(0).startswith(" ") else ""
+        phrase = "during the breach window" if match.group(1) == "DURING_BREACH" else "before breach onset"
+        return f"{prefix}{phrase}"
+
+    cleaned = _TEMPORAL_MARKER_LEAK_RE.sub(_repl, str(text or ""))
+    return " ".join(cleaned.split()).replace(" .", ".").replace(" ,", ",").strip()
+
+
+def _strip_invalid_citations(text: str, valid_ids: set[str]) -> str:
+    """Remove non-evidence placeholder brackets and unverified ev-* citations."""
+    cleaned = _NON_EVIDENCE_BRACKET_CITATION_RE.sub("", str(text or ""))
+
+    def _filter_bracket(match: re.Match[str]) -> str:
+        kept = [tok.strip() for tok in match.group(1).split(",") if tok.strip() in valid_ids]
+        return f"[{', '.join(kept)}]" if kept else ""
+
+    cleaned = _BRACKET_EVIDENCE_LIST_RE.sub(_filter_bracket, cleaned)
+    return " ".join(cleaned.split()).replace(" .", ".").replace(" ,", ",").strip()
 _CODE_LEVEL_CLAIM = re.compile(
     r"\b(?:source code|implementation|code path)\b"
     r"|\bfunction\s+(?!when\b|is\b|are\b|was\b|were\b|in\b|of\b|to\b|for\b|with\b|from\b|that\b|which\b|and\b|or\b|as\b|at\b|on\b|by\b|not\b|has\b|have\b|had\b|can\b|may\b|call\b|calls\b|error\b|errors\b|timeout\b|timeouts\b|logic\b|handler\b|boundary\b|path\b)[A-Za-z_][\w]*"
@@ -240,69 +269,6 @@ _DIAGNOSTIC_TERMS = (
     "deadlock", "readtimeout", "connecttimeout", "operationalerror", "connection refused",
     "cpu", "memory", "payment", "inventory", "checkout", "reconciliation", "locked",
 )
-# Specific runtime mechanisms that can be diagnosed from telemetry without
-# claiming the deeper implementation or initiating trigger. Keep this list
-# narrower than _DIAGNOSTIC_TERMS, which also contains generic vocabulary used
-# to reject unsupported claims.
-_EVIDENCED_MECHANISM_TERMS = (
-    "deadlock", "deadlocks", "lock wait", "lock waits", "lock contention", "lock timeout",
-    "row lock", "idle in transaction", "blocked transaction", "connection pool", "pool saturation", "pool utilization",
-    "connection slot", "remaining connection slots", "server connection capacity", "max connections",
-    "connection acquisition", "connection timeout", "connection refused",
-    "slow query", "bounded catalog scan", "catalog scan", "sequential scan", "full table scan", "n+1", "n + 1",
-    "deep offset", "large offset", "missing index", "unindexed query",
-    "serialization failure", "serialization error", "sqlstate 40001", "sqlstate 40p01",
-    "response serialization", "export compression", "compression span", "numeric overflow",
-    "numeric column precision", "transaction abort", "aborted transaction", "check constraint violation",
-    "worker queue", "worker pool", "worker saturation", "active workers", "file descriptor limit",
-    "open file descriptors", "too many open files", "emfile", "malformed json", "json parse error",
-    "replication lag", "stale reads", "read replica", "unique constraint", "foreign key violation",
-    "serialization conflict", "could not serialize", "oomkilled", "oom termination", "out of memory",
-    "memory pressure", "memory exhaustion", "memory near limit", "container memory limit",
-    "timestamp offset", "timezone mismatch", "time zone mismatch", "time normalization",
-    "local comparison time", "coupon expired", "coupon expiry", "expiry comparison",
-    "http 500", "http 413", "runtimeerror", "readtimeout", "connecttimeout",
-    "operationalerror", "event loop lag", "event-loop lag", "cpu saturation",
-    "circuit breaker", "rate limit", "throttling",
-)
-_EVIDENCED_MECHANISM_EQUIVALENTS = (
-    # Telemetry often describes a mechanism with a concrete state/error while
-    # the report names the same mechanism in normalized diagnostic language.
-    (("memory pressure", "memory exhaustion", "oom termination", "out of memory"),
-     ("oomkilled", "oom killed", "memory near limit", "memory near the limit", "out of memory", "container memory limit")),
-    (("connection slot", "server connection capacity", "connection exhaustion"),
-     ("remaining connection slots", "connection slot", "connection slots", "max connections", "server connection capacity")),
-    (("timezone mismatch", "time zone mismatch", "timestamp offset", "time normalization", "coupon expiry"),
-     ("coupon expiry", "coupon expired", "expiry stored", "local comparison time", "without offset", "timestamp offset")),
-    (("n+1", "n + 1", "per-item queries", "repeated selects"),
-     ("n+1", "n + 1", "101 queries for 100 items", "repeated selects", "per-item queries")),
-    (("export compression", "compression span", "export compression span"),
-     ("export compression", "compression span", "compress export", "compression work")),
-    (("worker queue", "worker pool", "worker saturation", "worker capacity"),
-     ("worker queue", "worker pool", "active workers", "worker slots", "worker capacity")),
-    (("response serialization", "large result serialization", "oversized response", "large page size"),
-     ("response serialization", "serialization duration", "large result set", "page size", "payload size")),
-    (("numeric overflow", "numeric column precision", "numeric field range", "order total range"),
-     ("numeric overflow", "numeric column", "column precision", "sqlstate 22003", "order total")),
-    (("transaction abort", "aborted transaction", "check constraint violation"),
-     ("transaction abort", "aborted transaction", "check constraint", "sqlstate 25p02", "sqlstate 23514")),
-    (("event loop lag", "event loop blocking", "blocking cpu work", "report compute span"),
-     ("event loop lag", "event loop", "blocking cpu", "report compute", "stalled request span")),
-    (("file descriptor limit", "file descriptor exhaustion", "open file descriptors", "emfile"),
-     ("file descriptor limit", "file descriptors", "too many open files", "emfile", "1024")),
-    (("connection pool", "pool exhaustion", "app pool full", "pool slots"),
-     ("connection pool", "pool exhaustion", "pool full", "pool slots", "checked out")),
-    (("malformed json", "json parse failure", "request parsing failure"),
-     ("malformed json", "json decode error", "json parse error", "request parsing")),
-    (("local timeout", "timeout retry loop", "provider timeout"),
-     ("local timeout", "provider latency", "retry loop", "readtimeout", "connecttimeout")),
-    (("replication lag", "replica lag", "stale replica reads"),
-     ("replication lag", "replica lag", "stale reads", "read replica")),
-    (("duplicate callback", "duplicate key constraint", "unique constraint"),
-     ("duplicate callback", "duplicate key", "unique constraint", "provider_ref")),
-    (("foreign key violation", "missing customer reference"),
-     ("foreign key violation", "customer_id references", "customer absent", "sqlstate 23503")),
-)
 _ERROR_CLASS_RE = re.compile(
     r"\b[a-z][A-Za-z0-9]*(?:Error|Exception|Timeout|Failure)\b",
     re.IGNORECASE,
@@ -319,24 +285,16 @@ _NO_METRIC_SERIES_CLAIM_RE = re.compile(
     r"[^.!?\n]{0,90}\b(?:unavailable|missing|not retrieved|could not be determined)\b",
     re.IGNORECASE,
 )
-_CAUSAL_ASSERTION_RE = re.compile(r"\b(?:caused by|caused|causing|due to|because of|resulted in|led to|leading to)\b", re.IGNORECASE)
-_CAUSAL_HEDGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b(?:were|was|is|are)\s+caused\s+by\b", re.IGNORECASE), "coincided with"),
-    (re.compile(r"\bcaused\s+by\b", re.IGNORECASE), "associated with"),
-    (re.compile(r"\bcausing\b", re.IGNORECASE), "coinciding with"),
-    (re.compile(r"\bcaused\b", re.IGNORECASE), "aligned with"),
-    (re.compile(r"\b(?:due\s+to|because\s+of)\b", re.IGNORECASE), "alongside"),
-    (re.compile(r"\b(?:resulted\s+in|led\s+to)\b", re.IGNORECASE), "coincided with"),
-    (re.compile(r"\bleading\s+to\b", re.IGNORECASE), "coinciding with"),
+_CAUSAL_ASSERTION_RE = re.compile(
+    r"\b(?:caused by|caused|causing|due to|because of|because|resulted in|led to|leading to)\b",
+    re.IGNORECASE,
 )
+_CAUSAL_HEDGE_RULES: tuple[tuple[re.Pattern[str], str], ...] = ()
 
 
 def _hedge_causal_language(text: str) -> str:
-    """Replace unestablished causal connectives with observational hedging."""
-    hedged = str(text or "").strip()
-    for pattern, repl in _CAUSAL_HEDGE_RULES:
-        hedged = pattern.sub(repl, hedged)
-    return " ".join(hedged.split())
+    """Normalize whitespace without blind inline verb swaps that break grammar."""
+    return " ".join(str(text or "").strip().split())
 
 
 def _qualify_grounded_statement(
@@ -346,20 +304,24 @@ def _qualify_grounded_statement(
     ctx_suffix: str,
     qualification: str = "underlying causal trigger remains unconfirmed.",
 ) -> str:
-    """Hedge causal phrasing while preserving grounded mechanism and error details."""
-    hedged = _hedge_causal_language(text).rstrip(". ")
+    """Apply clean sentence-level causal qualification while preserving grounded details."""
+    qualified_body = _hedge_causal_language(text).rstrip(". ")
     err_head = error_label.split(" (", 1)[0].strip().lower()
-    if err_head and err_head not in hedged.lower():
-        hedged = f"Observed {error_label}{ctx_suffix}; {hedged}" if hedged else f"Observed {error_label}{ctx_suffix}"
+    if err_head and err_head not in qualified_body.lower():
+        qualified_body = (
+            f"Observed {error_label}{ctx_suffix}; {qualified_body}"
+            if qualified_body
+            else f"Observed {error_label}{ctx_suffix}"
+        )
     elif "(" in error_label:
         code_part = error_label.split("(", 1)[1].rstrip(")").strip()
-        if code_part and code_part.lower() not in hedged.lower():
-            hedged = f"{hedged} ({code_part})"
-    if "unconfirmed" not in hedged.lower():
-        hedged = f"{hedged}; {qualification}"
-    elif not hedged.endswith("."):
-        hedged = f"{hedged}."
-    return hedged
+        if code_part and code_part.lower() not in qualified_body.lower():
+            qualified_body = f"{qualified_body} ({code_part})"
+    if "unconfirmed" not in qualified_body.lower():
+        qualified_body = f"{qualified_body}; {qualification}"
+    elif not qualified_body.endswith("."):
+        qualified_body = f"{qualified_body}."
+    return qualified_body
 
 
 def _evidence_text(retrieved_evidence: list[EvidenceRecord]) -> str:
@@ -511,37 +473,16 @@ def _has_substantive_cited_overlap(
     cited_blob = " ".join(cited_text_parts)
     if not cited_blob.strip():
         return False
-    cited_tokens = set(_diagnostic_tokens(cited_blob))
-    claim_sqlstates = set(_SQLSTATE_RE.findall(claim))
-    evidence_sqlstates = set(_SQLSTATE_RE.findall(cited_blob))
+    def _stem(tok: str) -> str:
+        return tok[:-1] if len(tok) >= 4 and tok.endswith("s") and not tok.endswith("ss") else tok
+
+    cited_tokens = {_stem(tok) for tok in _diagnostic_tokens(cited_blob)}
+    claim_sqlstates = set(_extract_sqlstates(claim))
+    evidence_sqlstates = set(_extract_sqlstates(cited_blob))
     if claim_sqlstates & evidence_sqlstates:
         return True
-    shared = claim_tokens & cited_tokens
+    shared = {_stem(tok) for tok in claim_tokens} & cited_tokens
     return len(shared) >= 2
-
-
-def _find_evidence_supported_mechanism(text: str, evidence_text: str) -> str | None:
-    """Return the specific failure mechanism named in both texts, if any."""
-    claim_tokens = _diagnostic_tokens(text)
-    evidence_tokens = _diagnostic_tokens(evidence_text)
-    for term in _EVIDENCED_MECHANISM_TERMS:
-        if _contains_diagnostic_phrase(claim_tokens, term) and _contains_diagnostic_phrase(evidence_tokens, term):
-            return term
-    for claim_phrases, evidence_phrases in _EVIDENCED_MECHANISM_EQUIVALENTS:
-        claim_phrase = next(
-            (phrase for phrase in claim_phrases if _contains_diagnostic_phrase(claim_tokens, phrase)),
-            None,
-        )
-        if claim_phrase and any(
-            _contains_diagnostic_phrase(evidence_tokens, phrase) for phrase in evidence_phrases
-        ):
-            return claim_phrase
-    return None
-
-
-def _has_evidence_supported_mechanism(text: str, evidence_text: str) -> bool:
-    """Return whether a specific failure mechanism is named in both texts."""
-    return _find_evidence_supported_mechanism(text, evidence_text) is not None
 
 
 def _correct_false_negative_log_claim(
@@ -649,13 +590,28 @@ _UNVERIFIED_PROD_RE = re.compile(
 )
 
 
+_ALERT_CONTEXT_CITATION_RE = re.compile(r"^\s*\[alert:[^\]]+\]", re.IGNORECASE)
+_PROD_CONTRAST_RE = re.compile(
+    r"\b(?:whether\b[^.!?\n]{0,60}\b(?:production|prod)\s+(?:or|vs\.?)\s+(?:mock|demo|test|staging|synthetic|non-?prod)|"
+    r"(?:production|prod)\s+(?:or|vs\.?)\s+(?:mock|demo|test|staging|synthetic|non-?prod))\b",
+    re.IGNORECASE,
+)
+
+
 def _replace_unverified_prod_phrases(text: str, observed_env: str | None) -> tuple[str, bool]:
     if not text or not _UNVERIFIED_PROD_RE.search(text):
         return text, False
+    contrast_spans = [m.span() for m in _PROD_CONTRAST_RE.finditer(text)]
+    changed = False
 
     def _repl(match: re.Match[str]) -> str:
+        nonlocal changed
+        start, end = match.span()
+        if any(cs <= start and end <= ce for cs, ce in contrast_spans):
+            return match.group(0)
         raw = match.group(0).lower()
         target = observed_env or "an unspecified environment"
+        changed = True
         if raw.startswith("in "):
             return f"in {target}"
         if raw.endswith(" environment"):
@@ -666,7 +622,8 @@ def _replace_unverified_prod_phrases(text: str, observed_env: str | None) -> tup
             return f"observed{(' ' + suffix) if suffix != 'environment' else ''}"
         return target
 
-    return _UNVERIFIED_PROD_RE.sub(_repl, text), True
+    updated = _UNVERIFIED_PROD_RE.sub(_repl, text)
+    return updated, changed
 
 
 _AVG_AND_PERCENTILE_RE = re.compile(
@@ -856,6 +813,17 @@ _UUID_KEY_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 _HEX_KEY_RE = re.compile(r"\b[0-9a-f]{10,}\b", re.IGNORECASE)
 _NUM_KEY_RE = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|%)?\b", re.IGNORECASE)
 _SQLSTATE_RE = re.compile(r"\b(?:SQLSTATE\s*[:=]?\s*)?([0-9][0-9A-Z]{4})\b")
+_ISO_DATE_HOUR_RE = re.compile(r"^\d{2}T\d{2}$")
+
+
+def _extract_sqlstates(text: str) -> list[str]:
+    """Extract SQLSTATE-shaped error codes while ignoring ISO-8601 date/time substrings."""
+    scrubbed = _ISO_TS_RE.sub(" ", str(text or ""))
+    return [
+        code
+        for code in _SQLSTATE_RE.findall(scrubbed)
+        if not _ISO_DATE_HOUR_RE.fullmatch(code)
+    ]
 
 
 _NON_SVC_PREFIXES = frozenset({"http", "https", "error", "warning", "critical", "metric", "trace", "code", "db", "schema"})
@@ -955,7 +923,13 @@ def _extract_observed_mechanism_context(
     diagnostic = max(
         diagnostic_candidates,
         key=lambda rec: (
-            bool((rec.metadata or {}).get("error_code") or _SQLSTATE_RE.search(rec.content or "")),
+            bool(
+                (
+                    (rec.metadata or {}).get("error_code")
+                    and not _ISO_DATE_HOUR_RE.fullmatch(str((rec.metadata or {}).get("error_code")).strip())
+                )
+                or _extract_sqlstates(rec.content or "")
+            ),
             bool((rec.metadata or {}).get("error_type")),
             bool((rec.metadata or {}).get("downstream")),
         ),
@@ -979,8 +953,11 @@ def _extract_observed_mechanism_context(
                 detail = detail.strip(" .;:")
                 if detail:
                     error_type = f"{error_type}: {detail[:180]}"
-        sqlstate_match = _SQLSTATE_RE.search(diag_blob)
-        error_code = str(meta.get("error_code") or (sqlstate_match.group(1) if sqlstate_match else "")).strip()
+        sqlstates = _extract_sqlstates(diag_blob)
+        meta_code = str(meta.get("error_code") or "").strip()
+        if _ISO_DATE_HOUR_RE.fullmatch(meta_code):
+            meta_code = ""
+        error_code = str(meta_code or (sqlstates[0] if sqlstates else "")).strip()
         error_label = (
             f"{error_type} ({error_code})"
             if error_code and error_code.lower() not in error_type.lower()
@@ -1130,12 +1107,20 @@ def validate_and_finalize_report(
                 guardrail_tags.append("uncited_code_claim_demoted")
                 continue
             if cited:
-                verified_facts.append(fact)
+                cleaned_fact = _strip_invalid_citations(fact, valid_ids)
+                if cleaned_fact:
+                    verified_facts.append(cleaned_fact)
                 for ev_id in cited:
                     if ev_id not in verified_ids:
                         verified_ids.append(ev_id)
+            elif _ALERT_CONTEXT_CITATION_RE.match(fact):
+                # Alert history metadata is context, not an unproven hypothesis.
+                if "alert_context_fact_omitted_without_evidence_id" not in guardrail_tags:
+                    guardrail_tags.append("alert_context_fact_omitted_without_evidence_id")
             else:
-                hypotheses.append(fact)
+                cleaned_fact = " ".join(_NON_EVIDENCE_BRACKET_CITATION_RE.sub("", fact).split()).strip()
+                if cleaned_fact:
+                    hypotheses.append(cleaned_fact)
                 if "uncited_fact_demoted_to_hypothesis" not in guardrail_tags:
                     guardrail_tags.append("uncited_fact_demoted_to_hypothesis")
 
@@ -1152,34 +1137,6 @@ def validate_and_finalize_report(
             for fact in verified_facts
             for evidence_id in _EVIDENCE_ID_TOKEN.findall(fact)
         }
-        added_material_facts = 0
-        material_records = sorted(
-            retrieved_evidence,
-            key=lambda record: (
-                bool((record.metadata or {}).get("downstream")),
-                bool((record.metadata or {}).get("error_type") or (record.metadata or {}).get("error_code")),
-                record.source_type == "trace",
-            ),
-            reverse=True,
-        )
-        for record in material_records:
-            if added_material_facts >= 3:
-                break
-            meta = record.metadata or {}
-            material_runtime_error = (
-                record.source_type in {"log", "trace", "alert"}
-                and bool(meta.get("error_type") or meta.get("error_code") or meta.get("downstream"))
-            )
-            if not material_runtime_error or record.evidence_id in already_fact_cited or not record.summary.strip():
-                continue
-            verified_facts.append(f"[{record.evidence_id}] {record.summary.strip()}")
-            if record.evidence_id not in verified_ids:
-                verified_ids.append(record.evidence_id)
-            already_fact_cited.add(record.evidence_id)
-            added_material_facts += 1
-        if added_material_facts:
-            guardrail_tags.append("material_runtime_evidence_citation_added")
-
         # Also preserve concise non-log citations (metrics with peaks and trace spans)
         # when the model cited >=2 log facts and omitted other collected non-log signals.
         cited_source_types = {
@@ -1246,8 +1203,8 @@ def validate_and_finalize_report(
         # why the dependency failed. Honor that distinction when the report's
         # own limitations explicitly leave causality unresolved.
         causal_limit = re.compile(
-            r"(?:causalit|underlying cause|why .* (?:slow|degrad|fail)).{0,80}"
-            r"(?:not established|not proven|unclear|unknown|cannot be determined|insufficient)",
+            r"(?:causalit|underlying cause|trigger(?:ing)? cause|(?:initiating|initial) trigger|root cause|why .* (?:slow|degrad|fail)).{0,80}"
+            r"(?:not established|not proven|not identified|not confirmed|unclear|unknown|cannot be determined|insufficient)",
             re.IGNORECASE,
         )
         if diagnosis_status == DiagnosisStatus.SUPPORTED and any(
@@ -1393,13 +1350,10 @@ def validate_and_finalize_report(
                 and _diagnostic_claim_supported(
                     _asserted_claim_text(unconfirmed_causal_claim), corpus, incident_context=alert_context
                 )
-                and (
-                    _has_evidence_supported_mechanism(unconfirmed_causal_claim, corpus)
-                    or _has_substantive_cited_overlap(
-                        _asserted_claim_text(unconfirmed_causal_claim),
-                        retrieved_evidence,
-                        model_cited_evidence_ids,
-                    )
+                and _has_substantive_cited_overlap(
+                    _asserted_claim_text(unconfirmed_causal_claim),
+                    retrieved_evidence,
+                    model_cited_evidence_ids,
                 )
             )
             if error_label or has_cited_code_mechanism or has_evidenced_mechanism:
@@ -1669,59 +1623,6 @@ def validate_and_finalize_report(
                 investigation_id=investigation_id,
             ))
 
-        if not root_cause:
-            def _cited_mechanism_matches(claim: str) -> list[tuple[str, EvidenceRecord]]:
-                matches: list[tuple[str, EvidenceRecord]] = []
-                for record in retrieved_evidence:
-                    if record.evidence_id not in model_cited_evidence_ids:
-                        continue
-                    record_text = " ".join((record.summary or "", record.content or "", json.dumps(record.metadata or {}, sort_keys=True)))
-                    mechanism = _find_evidence_supported_mechanism(claim, record_text)
-                    if not mechanism:
-                        continue
-                    cited_fact = next(
-                        (
-                            fact for fact in verified_facts
-                            if record.evidence_id in _EVIDENCE_ID_TOKEN.findall(fact)
-                            and _has_evidence_supported_mechanism(mechanism, fact)
-                        ),
-                        None,
-                    )
-                    if cited_fact:
-                        matches.append((mechanism, record))
-                return matches
-
-            summary_matches = _cited_mechanism_matches(candidate.summary)
-            hypothesis_matches = (
-                [match for hypothesis in candidate.hypotheses for match in _cited_mechanism_matches(hypothesis)]
-                if not summary_matches
-                else []
-            )
-            grounded_matches = summary_matches or hypothesis_matches
-            distinct_mechanisms = {mechanism.lower(): (mechanism, record) for mechanism, record in grounded_matches}
-            if len(distinct_mechanisms) == 1:
-                mechanism, mechanism_record = next(iter(distinct_mechanisms.values()))
-                root_cause = (
-                    f"{mechanism.capitalize()} is the best-supported failure mechanism; "
-                    "its initiating trigger remains unconfirmed."
-                )
-                diagnosis_status = DiagnosisStatus.LIKELY
-                if mechanism_record.evidence_id not in verified_ids:
-                    verified_ids.append(mechanism_record.evidence_id)
-                note = f"The initiating trigger for the {mechanism} remains unconfirmed."
-                if note not in uncertainties:
-                    uncertainties.append(note)
-                guardrail_tags.append("grounded_mechanism_preserved_in_root_cause")
-                events.append(build_guardrail_event(
-                    event_type="grounded_mechanism_preserved_in_root_cause",
-                    outcome="enforced",
-                    reason="Promoted a single mechanism named in the summary or hypotheses and directly supported by cited retrieved evidence, while leaving its initiating trigger unconfirmed.",
-                    project_id=resolved_project_id,
-                    incident_id=incident.incident_id,
-                    investigation_id=investigation_id,
-                    details={"mechanism": mechanism, "evidence_id": mechanism_record.evidence_id},
-                ))
-
         if diagnosis_status in {DiagnosisStatus.SUPPORTED, DiagnosisStatus.LIKELY}:
             if not model_cited_evidence_ids:
                 diagnosis_status = DiagnosisStatus.INCONCLUSIVE
@@ -1826,17 +1727,22 @@ def validate_and_finalize_report(
             uncertainties.append(
                 "Database schema metadata was inspected without querying transaction/diagnostic rows."
             )
-        # 4d. Format noisy IEEE-754 floats & deduplicate repetitive findings
-        summary_text = _format_noisy_floats_in_text(summary_text)
+        # 4d. Strip non-evidence/fabricated bracket citations, temporal tag leaks, format noisy floats & deduplicate
+        summary_text = _normalize_temporal_marker_leaks(_format_noisy_floats_in_text(_strip_invalid_citations(summary_text, valid_ids)))
         if root_cause:
-            root_cause = _format_noisy_floats_in_text(root_cause)
-        ticket_body_text = _format_noisy_floats_in_text(ticket_body_text)
+            root_cause = _normalize_temporal_marker_leaks(_format_noisy_floats_in_text(_strip_invalid_citations(root_cause, valid_ids)))
+        ticket_body_text = _normalize_temporal_marker_leaks(_format_noisy_floats_in_text(_strip_invalid_citations(ticket_body_text, valid_ids)))
         verified_facts = _deduplicate_report_items(
-            [_format_noisy_floats_in_text(f) for f in verified_facts],
+            [_normalize_temporal_marker_leaks(_format_noisy_floats_in_text(_strip_invalid_citations(f, valid_ids))) for f in verified_facts],
             ignore_ids_and_ts=True,
         )
         hypotheses = _deduplicate_report_items(
-            [_format_noisy_floats_in_text(h) for h in hypotheses],
+            [
+                _format_noisy_floats_in_text(
+                    " ".join(_NON_EVIDENCE_BRACKET_CITATION_RE.sub("", h).split()).strip()
+                )
+                for h in hypotheses
+            ],
             ignore_ids_and_ts=True,
         )
         uncertainties = _deduplicate_report_items(
@@ -1882,7 +1788,10 @@ def validate_and_finalize_report(
             )
         elif (
             diagnosis_status == DiagnosisStatus.LIKELY
-            and ("unjustified_causal_claim_qualified" in guardrail_tags or "causal_certainty_downgraded" in guardrail_tags)
+            and (
+                "unjustified_causal_claim_qualified" in guardrail_tags
+                or "causal_certainty_downgraded" in guardrail_tags
+            )
             and effective_confidence > 0.65
         ):
             effective_confidence = 0.65

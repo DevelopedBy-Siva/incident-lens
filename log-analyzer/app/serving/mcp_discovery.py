@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import uuid4
 
@@ -74,6 +75,13 @@ def discover_grafana_tools_and_datasources(
             except MCPRuntimeError:
                 return tools, []
         value = result.get("structured_content")
+        if value is None:
+            for text in result.get("text_content") or []:
+                try:
+                    value = json.loads(text)
+                    break
+                except (TypeError, ValueError):
+                    continue
         if value is None:
             return tools, []
         candidates: list[dict[str, str]] = []

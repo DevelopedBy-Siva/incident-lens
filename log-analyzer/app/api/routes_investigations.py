@@ -33,7 +33,11 @@ from app.serving.scenario_runner import (
 )
 from app.shared.database import get_db
 from app.shared.langsmith import configured_langsmith_settings, resolve_project_langsmith_settings
-from app.shared.llm import extract_project_llm_providers, has_llm_credentials
+from app.shared.llm import (
+    extract_project_llm_providers,
+    has_llm_credentials,
+    normalize_project_llm_provider,
+)
 from app.shared.pricing import ModelPricing, estimate_model_cost_usd
 
 router = APIRouter()
@@ -233,7 +237,7 @@ def _execution_budgets(workflow: str | None, metrics: dict[str, Any] | None = No
     return {"max_model_calls": 0}
 
 
-def _metrics_with_cost_estimate(
+def metrics_with_cost_estimate(
     row: ScenarioInvestigation,
     db: Session | None,
 ) -> dict[str, Any] | None:
@@ -247,7 +251,11 @@ def _metrics_with_cost_estimate(
         return metrics
 
     model_name = metrics.get("model_name")
-    provider = str(metrics.get("provider") or "").strip().lower()
+    raw_provider = str(metrics.get("provider") or "").strip().lower()
+    try:
+        provider = normalize_project_llm_provider(raw_provider) if raw_provider else ""
+    except ValueError:
+        provider = raw_provider
     custom_pricing = None
     if db is not None and row.project_id and provider:
         llm_integration = (
@@ -281,6 +289,9 @@ def _metrics_with_cost_estimate(
     if cost is not None:
         metrics["estimated_cost_usd"] = cost
     return metrics
+
+
+_metrics_with_cost_estimate = metrics_with_cost_estimate
 
 
 def _serialize_investigation(

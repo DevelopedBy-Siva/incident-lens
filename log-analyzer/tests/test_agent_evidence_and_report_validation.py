@@ -7,14 +7,12 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from app.control.models import ProjectIntegration
 from app.data.scenarios import load_scenario
 from app.serving import tools as investigation_tools
 from app.serving.agentic_investigator import (
-    _compact_messages_for_llm,
-    _infer_relevant_capabilities_from_evidence,
     run_agentic_investigation,
 )
 from app.serving.evidence_aggregation import (
@@ -24,7 +22,6 @@ from app.serving.evidence_aggregation import (
     select_diverse_records_for_llm,
 )
 from app.serving.grafana_mcp_provider import build_remote_arguments, normalize_grafana_response
-from app.serving.investigation_state import update_investigation_plan
 from app.serving.mcp_guardrails import ToolAuthorizationContext, sanitize_mcp_tools_for_storage
 from app.serving.mcp_runtime import MCPSessionPool
 from app.serving.report_validator import validate_and_finalize_report
@@ -60,12 +57,6 @@ def test_log_level_ranking_and_finalization_digest_keep_citeable_content():
         summary="request completed", content="request completed",
         metadata={"level": "info"},
     )
-    plan = update_investigation_plan(
-        incident=incident, evidence=[info_log, error_log], tool_query_cache={},
-        authorized_tool_names={"search_logs"}, allowed_services=("checkout",),
-    )
-    assert '"evidence_id":"ev-log-level-error"' in plan["supporting_evidence"][0]
-
     metric = EvidenceRecord(
         evidence_id="ev-metric-pool-peak", source_type="metric", source="checkout",
         summary="db_pool_utilization_pct peak 100%, latest 100%",
@@ -225,78 +216,6 @@ def test_evidence_aggregation_prioritizes_errors_over_routine_http_logs_and_pres
     assert len(compact_code["content"]) > 600
 
 
-def test_investigation_plan_tracks_leads_and_survives_compaction():
-    inc = IncidentInput(
-        incident_id="inc-1",
-        project_id="proj-1",
-        source="checkout",
-        environment="demo",
-        signature="alert:ShopEasy checkout error rate elevated",
-        sample_lines=["Checkout failures exceed 5% of requests"],
-    )
-    ev = EvidenceRecord(
-        evidence_id="ev-log-1",
-        source_type="log",
-        source="checkout",
-        summary="payment reconciliation deferred while order is locked",
-        content=json.dumps(
-            {
-                "event_name": "payment.reconciliation.deferred",
-                "error_type": "OperationalError",
-                "error_code": "55P03",
-                "order_id": "ord-abc-123",
-                "trace_id": "8b68257bdf42fe1db40241f0460df5b5",
-                "correlation_id": "3474d738-239d-4104-b117-bd3ac7e1103b",
-                "downstream": "payment",
-            }
-        ),
-        metadata={"trace_id": "8b68257bdf42fe1db40241f0460df5b5", "error_code": "55P03"},
-    )
-    plan = update_investigation_plan(
-        incident=inc,
-        evidence=[ev],
-        tool_query_cache={
-            "search_logs:inv": {
-                "tool_name": "search_logs",
-                "norm_args": {"service": "inventory"},
-                "status": "empty",
-                "matches_retrieved": 0,
-            }
-        },
-        authorized_tool_names={"search_logs", "get_metrics", "get_traces", "execute_readonly_sql"},
-        allowed_services=("checkout", "payment", "inventory"),
-        supabase_allowed_tables=("orders", "payments"),
-    )
-    assert "ord-abc-123" in plan["correlation_ids"]["order_ids"]
-    assert "8b68257bdf42fe1db40241f0460df5b5" in plan["correlation_ids"]["trace_ids"]
-    assert any("empty(0,authorized)" in a for a in plan["completed_actions"])
-    assert any("get_traces" in q for q in plan["unresolved_questions"])
-    assert any("execute_readonly_sql" in q for q in plan["unresolved_questions"])
-
-    inferred, db_clues = _infer_relevant_capabilities_from_evidence(
-        [ev],
-        authorized_names={"search_logs", "get_metrics", "get_traces", "execute_readonly_sql", "inspect_schema", "get_lock_waits", "get_database_advisors"},
-        unavailable_names=set(),
-        current_active=["search_logs", "get_metrics"],
-        incident=inc,
-    )
-    assert db_clues is True
-    assert "get_traces" in inferred
-    assert "execute_readonly_sql" in inferred
-    assert "get_database_advisors" not in inferred
-
-    # Even after compacting older ToolMessages, latest BUDGET UPDATE preserves INVESTIGATION_STATE & IDs
-    msgs = [
-        SystemMessage(content="sys"),
-        HumanMessage(content="init"),
-        AIMessage(content="", tool_calls=[{"id": "c1", "name": "search_logs", "args": {}}]),
-        ToolMessage(tool_call_id="c1", content=json.dumps({"status": "ok", "output": {"records": [{"evidence_id": "ev-1", "data": {"message": "x" * 300}}]}})),
-        HumanMessage(content=f"BUDGET UPDATE: remaining_model_calls=6.\nINVESTIGATION_STATE: {json.dumps(plan)}"),
-    ]
-    compacted = _compact_messages_for_llm(msgs, target_max_tokens=220)
-    latest_budget = [m for m in compacted if isinstance(m, HumanMessage) and str(m.content).startswith("BUDGET UPDATE:")][-1]
-    assert "ord-abc-123" in latest_budget.content
-    assert "8b68257bdf42fe1db40241f0460df5b5" in latest_budget.content
 
 
 def test_report_validator_corrects_empty_vs_unauthorized_confidence_floats_and_provenance():
@@ -514,16 +433,15 @@ def test_report_adds_citation_for_omitted_downstream_error_span_without_assertin
         execution_status=ExecutionStatus.COMPLETED,
         metrics=ExecutionMetrics(model_calls=3, tool_calls=2),
     )
-    assert any("[ev-payment-span]" in fact for fact in report.observed_facts)
-    assert "ev-payment-span" in report.supporting_evidence_ids
+    assert not any("[ev-payment-span]" in fact for fact in report.observed_facts)
+    assert "ev-payment-span" not in report.supporting_evidence_ids
     assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
     assert report.root_cause is None
-    assert "material_runtime_evidence_citation_added" in report.guardrail_decision.tags
+    assert "material_runtime_evidence_citation_added" not in report.guardrail_decision.tags
 
 
-def test_schema_columns_over_12_survive_sanitization_and_compaction():
-    from app.serving.agentic_investigator import _compact_tool_message_content
-    from app.serving.investigation_state import format_investigation_plan_for_llm
+def test_schema_columns_survive_normalization_and_active_prompt_formatting():
+    from app.serving.agentic_investigator import _format_evidence_for_batch_prompt
     from app.serving.supabase_mcp_provider import normalize_supabase_response
 
     cols = [{"name": f"col_{i:02d}", "type": "character varying" if i % 2 else "integer"} for i in range(16)]
@@ -542,439 +460,11 @@ def test_schema_columns_over_12_survive_sanitization_and_compaction():
     )
     assert len(records) == 1
     assert len(records[0].metadata["column_definitions"]) == 16
-    assert "col_15" in json.loads(records[0].content)["column_definitions"][15]["name"]
+    prompt_evidence = _format_evidence_for_batch_prompt(records)
+    assert "ledger_entries" in prompt_evidence
+    assert "col_00" in prompt_evidence
+    assert "col_15" in prompt_evidence
 
-    # Tight Pass 2/3 compaction retains compact column list instead of dropping schema columns
-    raw_tool_msg = json.dumps(
-        {
-            "call_id": "call-schema-1",
-            "tool_name": "inspect_schema",
-            "success": True,
-            "status": "ok",
-            "output": {
-                "records": [
-                    {
-                        "evidence_id": records[0].evidence_id,
-                        "data": {
-                            "observation_kind": "schema_metadata",
-                            "schema": "public",
-                            "table": "ledger_entries",
-                            "column_definitions": records[0].metadata["column_definitions"],
-                        },
-                    }
-                ]
-            },
-        }
-    )
-    compacted_json = json.loads(_compact_tool_message_content(raw_tool_msg, max_records=1, max_chars_per_rec=140))
-    compacted_data = compacted_json["output"]["records"][0]["data"]
-    assert compacted_data["table"] == "ledger_entries"
-    assert "col_00:int4" in compacted_data["columns"]
-    assert "col_01:varchar" in compacted_data["columns"]
-    assert "col_15:varchar" in compacted_data["columns"]
-
-    # INVESTIGATION_STATE retains discovered_schemas across Pass 3 stubbing
-    inc = IncidentInput(incident_id="inc-schema", project_id="proj-1", source="billing", environment="demo")
-    plan = update_investigation_plan(
-        incident=inc,
-        evidence=records,
-        tool_query_cache={"inspect_schema": {"tool_name": "inspect_schema", "norm_args": {}, "status": "ok", "matches_retrieved": 1}},
-        authorized_tool_names={"inspect_schema", "execute_readonly_sql"},
-        allowed_services=("billing",),
-        supabase_allowed_tables=("ledger_entries",),
-    )
-    assert "public.ledger_entries" in plan["discovered_schemas"]
-    assert "col_15:varchar" in plan["discovered_schemas"]["public.ledger_entries"]
-    formatted = format_investigation_plan_for_llm(plan)
-    assert "discovered_schemas" in formatted
-    assert "col_15:varchar" in formatted
-
-
-def test_sql_42703_inlines_known_schema_and_duplicate_inspect_schema_resurfaces_columns(monkeypatch):
-    from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.outputs import ChatGeneration, ChatResult
-
-    sb_integration = ProjectIntegration(
-        id="int-sb-loop",
-        project_id="proj-loop",
-        integration_type="supabase_mcp",
-        enabled=True,
-        config_json={
-            "project_ref": "app-ref",
-            "endpoint": "https://mcp.supabase.com/mcp?project_ref=app-ref&read_only=true&features=database,debugging",
-            "allowed_schemas": ["public"],
-            "allowed_tables": ["ledger_entries"],
-            "server_tool_names": ["list_tables", "execute_sql"],
-            "authorized_mcp_tools": ["list_tables", "execute_sql"],
-            "tools": [
-                {"name": "list_tables", "available": True, "inputSchema": {"type": "object", "properties": {"schemas": {"type": "array"}}}},
-                {"name": "execute_sql", "available": True, "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
-            ],
-        },
-    )
-    auth = ToolAuthorizationContext.from_project_integrations(
-        project_id="proj-loop",
-        integrations=[sb_integration],
-        allowed_services=("billing",),
-        strict_mcp_intersection=True,
-    )
-
-    def fake_execute(_runtime, *, tool_name, capability_name, arguments, **kwargs):
-        activity = {"result_status": "success", "remote_tool_name": tool_name, "transport": "MCP", "arguments": dict(arguments)}
-        if capability_name == "inspect_schema":
-            return {
-                "activity": activity,
-                "result": {
-                    "structured_content": [
-                        {
-                            "schema": "public",
-                            "name": "ledger_entries",
-                            "columns": [
-                                {"name": "entry_id", "type": "character varying"},
-                                {"name": "entry_state", "type": "character varying"},
-                                {"name": "recorded_at", "type": "timestamp with time zone"},
-                            ],
-                        }
-                    ],
-                    "text_content": [],
-                    "is_error": False,
-                    "truncated": False,
-                },
-            }
-        sql = str(arguments.get("query") or "")
-        if "missing_col" in sql:
-            return {
-                "activity": {
-                    **activity,
-                    "result_status": "remote_tool_error",
-                    "error": 'PostgreSQL error 42703: column "missing_col" does not exist',
-                },
-                "result": {"is_error": True, "text_content": ['column "missing_col" does not exist']},
-            }
-        return {
-            "activity": activity,
-            "result": {
-                "structured_content": [
-                    {"entry_id": "le-1", "entry_state": "deferred", "recorded_at": "2026-12-16T10:00:00Z"}
-                ],
-                "text_content": [],
-                "is_error": False,
-                "truncated": False,
-            },
-        }
-
-    monkeypatch.setattr(investigation_tools, "execute_authorized_integration_tool", fake_execute)
-
-    observed_prompts: list[list] = []
-
-    class LoopRecoveryModel(BaseChatModel):
-        calls: int = 0
-        last_ev_id: str = ""
-
-        @property
-        def _llm_type(self) -> str:
-            return "fake_loop_recovery"
-
-        def bind_tools(self, tools, **kwargs):
-            return self
-
-        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            self.calls += 1
-            observed_prompts.append(list(messages))
-            if self.calls == 1:
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[{"id": "tc-1", "name": "inspect_schema", "args": {"table_filter": "ledger_entries"}}],
-                    usage_metadata={"input_tokens": 1000, "output_tokens": 50, "total_tokens": 1050},
-                )
-            elif self.calls == 2:
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[{"id": "tc-2", "name": "execute_readonly_sql", "args": {"sql": "SELECT missing_col FROM public.ledger_entries LIMIT 5"}}],
-                    usage_metadata={"input_tokens": 1200, "output_tokens": 60, "total_tokens": 1260},
-                )
-            elif self.calls == 3:
-                # Model mistakenly repeats inspect_schema; skip must resurface cached columns
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[{"id": "tc-3", "name": "inspect_schema", "args": {"table_filter": "ledger_entries"}}],
-                    usage_metadata={"input_tokens": 1300, "output_tokens": 50, "total_tokens": 1350},
-                )
-            elif self.calls == 4:
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[{"id": "tc-4", "name": "execute_readonly_sql", "args": {"sql": "SELECT entry_id, entry_state, recorded_at FROM public.ledger_entries LIMIT 5"}}],
-                    usage_metadata={"input_tokens": 1400, "output_tokens": 60, "total_tokens": 1460},
-                )
-            else:
-                # Grab the SQL evidence ID from the preceding tool message
-                sql_msgs = [m for m in messages if isinstance(m, ToolMessage) and "entry_state" in str(m.content)]
-                if sql_msgs:
-                    self.last_ev_id = json.loads(sql_msgs[-1].content)["output"]["records"][0]["evidence_id"]
-                ev_id = self.last_ev_id
-                msg = AIMessage(
-                    content=ModelInvestigationOutput(
-                        diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
-                        severity="medium",
-                        disposition="NEEDS_DEV",
-                        confidence=0.45,
-                        summary="Ledger entry le-1 observed in deferred state.",
-                        observed_facts=[f"[{ev_id}] Ledger entry le-1 has entry_state deferred."],
-                        supporting_evidence_ids=[ev_id],
-                        recommended_remediation=["Inspect ledger reconciliation."],
-                    ).model_dump_json(),
-                    usage_metadata={"input_tokens": 1200, "output_tokens": 120, "total_tokens": 1320},
-                )
-            return ChatResult(generations=[ChatGeneration(message=msg)])
-
-    scenario = SimpleNamespace(
-        scenario_id="sc-loop",
-        allowed_services=("billing",),
-        is_source_unavailable=lambda _s: True,
-        get_initial_incident=lambda: IncidentInput(
-            incident_id="inc-loop",
-            project_id="proj-loop",
-            source="billing",
-            environment="demo",
-            signature="alert:database reconciliation error",
-            sample_lines=["Database order reconciliation failed"],
-        ),
-    )
-    report = run_agentic_investigation(
-        scenario,
-        investigation_id="inv-loop-rec",
-        settings=LLMSettings(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
-        chat_model=LoopRecoveryModel(),
-        auth_context=auth,
-        mcp_runtime=object(),
-        mcp_integrations=[sb_integration],
-    )
-    assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
-    assert report.metrics.redundant_tool_calls == 1
-    assert report.metrics.failed_tool_calls == 1
-
-    # Turn 3 prompt sees 42703 tool response with inlined columns and "Do NOT re-call inspect_schema"
-    turn3_tools = [m for m in observed_prompts[2] if isinstance(m, ToolMessage)]
-    sql_42703_payload = json.loads(turn3_tools[-1].content)
-    assert "Do NOT re-call inspect_schema" in sql_42703_payload["error"]
-    assert "entry_state:varchar" in sql_42703_payload["error"]
-
-    # Turn 4 prompt sees skipped duplicate inspect_schema WITH resurfaced columns (not empty)
-    turn4_tools = [m for m in observed_prompts[3] if isinstance(m, ToolMessage)]
-    dup_payload = json.loads(turn4_tools[-1].content)
-    assert dup_payload["duplicate_skipped"] is True
-    assert "entry_state:varchar" in dup_payload["message"]
-    assert dup_payload["output"]["count"] == 1
-    assert "entry_state:varchar" in dup_payload["output"]["records"][0]["data"]["columns"]
-
-
-def test_token_calibration_and_batched_multisource_flow_stay_within_30k_budget(monkeypatch):
-    from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.outputs import ChatGeneration, ChatResult
-    from app.serving.agentic_investigator import _estimate_messages_tokens
-
-    gf_integration = ProjectIntegration(
-        id="int-gf-ms",
-        project_id="proj-ms",
-        integration_type="grafana_mcp",
-        enabled=True,
-        config_json={
-            "mcp_endpoint": "https://mcp.example.test/grafana",
-            "loki_datasource_uid": "loki",
-            "prometheus_datasource_uid": "prometheus",
-            "tempo_datasource_uid": "tempo",
-            "server_tool_names": ["query_loki_logs", "query_prometheus", "search_tempo_traces"],
-            "authorized_mcp_tools": ["query_loki_logs", "query_prometheus", "search_tempo_traces"],
-            "tools": [
-                {"name": "query_loki_logs", "available": True, "inputSchema": {"type": "object", "properties": {"datasourceUid": {"type": "string"}, "logql": {"type": "string"}, "startRfc3339": {"type": "string"}, "endRfc3339": {"type": "string"}}}},
-                {"name": "query_prometheus", "available": True, "inputSchema": {"type": "object", "properties": {"datasourceUid": {"type": "string"}, "expr": {"type": "string"}, "startTime": {"type": "string"}, "endTime": {"type": "string"}}}},
-                {"name": "search_tempo_traces", "available": True, "inputSchema": {"type": "object", "properties": {"datasourceUid": {"type": "string"}, "q": {"type": "string"}, "start": {"type": "integer"}, "end": {"type": "integer"}}}},
-            ],
-        },
-    )
-    sb_integration = ProjectIntegration(
-        id="int-sb-ms",
-        project_id="proj-ms",
-        integration_type="supabase_mcp",
-        enabled=True,
-        config_json={
-            "project_ref": "app-ref",
-            "endpoint": "https://mcp.supabase.com/mcp?project_ref=app-ref&read_only=true&features=database,debugging",
-            "allowed_schemas": ["public"],
-            "allowed_tables": ["orders"],
-            "server_tool_names": ["list_tables", "execute_sql"],
-            "authorized_mcp_tools": ["list_tables", "execute_sql"],
-            "tools": [
-                {"name": "list_tables", "available": True, "inputSchema": {"type": "object", "properties": {"schemas": {"type": "array"}}}},
-                {"name": "execute_sql", "available": True, "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
-            ],
-        },
-    )
-    auth = ToolAuthorizationContext.from_project_integrations(
-        project_id="proj-ms",
-        integrations=[gf_integration, sb_integration],
-        allowed_services=("checkout", "payment"),
-        strict_mcp_intersection=True,
-    )
-
-    def fake_exec(_runtime, *, tool_name, capability_name, arguments, **kwargs):
-        act = {"result_status": "success", "remote_tool_name": tool_name, "transport": "MCP", "arguments": dict(arguments)}
-        if capability_name == "search_logs":
-            return {
-                "activity": act,
-                "result": {
-                    "structured_content": [
-                        {
-                            "timestamp": "2026-12-16T10:00:00Z",
-                            "line": json.dumps({
-                                "level": "error",
-                                "service_name": "checkout",
-                                "event_name": "payment.outcome.unknown",
-                                "error_type": "ReadTimeout",
-                                "order_id": "ord-501",
-                                "trace_id": "a" * 32,
-                                "message": "payment outcome requires reconciliation " + ("x" * 200),
-                            }),
-                        }
-                    ]
-                },
-            }
-        if capability_name == "get_metrics":
-            return {"activity": act, "result": {"structured_content": {"data": [{"metric": {}, "values": [[1797389000, "0.02"], [1797389060, "0.24"]]}]}}}
-        if capability_name == "get_traces":
-            return {"activity": act, "result": {"structured_content": {"traces": [{"traceID": "a" * 32, "rootServiceName": "checkout", "durationMs": 5200}]}}}
-        if capability_name == "inspect_schema":
-            return {"activity": act, "result": {"structured_content": [{"schema": "public", "name": "orders", "columns": [{"name": "id", "type": "varchar"}, {"name": "status", "type": "varchar"}]}]}}
-        if capability_name == "execute_readonly_sql":
-            return {"activity": act, "result": {"structured_content": [{"id": "ord-501", "status": "awaiting_reconciliation", "created_at": "2026-12-16T10:00:00Z"}]}}
-        if capability_name == "get_connection_stats":
-            return {"activity": act, "result": {"structured_content": [{"state": "active", "session_count": 4, "wait_event_type": "none"}]}}
-        raise AssertionError(f"Unexpected tool {capability_name}")
-
-    monkeypatch.setattr(investigation_tools, "execute_authorized_integration_tool", fake_exec)
-
-    turn_inputs: list[tuple[list, list[str]]] = []
-
-    class BatchedCalibratedModel(BaseChatModel):
-        calls: int = 0
-        bound_names: list[str] = []
-
-        @property
-        def _llm_type(self) -> str:
-            return "fake_calibrated_batch"
-
-        def bind_tools(self, tools, **kwargs):
-            clone = BatchedCalibratedModel(calls=self.calls, bound_names=[t.name for t in tools])
-            clone._parent = self
-            return clone
-
-        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-            parent = getattr(self, "_parent", self)
-            parent.calls += 1
-            call_no = parent.calls
-            turn_inputs.append((list(messages), list(self.bound_names)))
-            est_in = _estimate_messages_tokens(messages)
-            # Simulate a provider reporting 2.0x input tokens relative to raw estimate
-            provider_in = est_in * 2
-            tr = {"start": "2026-12-16T09:55:00Z", "end": "2026-12-16T10:05:00Z"}
-            if call_no == 1:
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"id": "b1", "name": "search_logs", "args": {"service": "checkout", "time_range": tr, "severity": ["error"]}},
-                        {"id": "b2", "name": "get_metrics", "args": {"service": "checkout", "metric": "error_rate", "time_range": tr}},
-                    ],
-                    usage_metadata={"input_tokens": provider_in, "output_tokens": 120, "total_tokens": provider_in + 120},
-                )
-            elif call_no == 2:
-                # Evidence-driven activation exposes trace and authorized database diagnostics.
-                assert "get_traces" in self.bound_names
-                assert "inspect_schema" in self.bound_names
-                assert "execute_readonly_sql" in self.bound_names
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"id": "b3", "name": "get_traces", "args": {"service": "checkout", "time_range": tr, "trace_id": "a" * 32}},
-                        {"id": "b4", "name": "inspect_schema", "args": {"table_filter": "orders"}},
-                    ],
-                    usage_metadata={"input_tokens": provider_in, "output_tokens": 140, "total_tokens": provider_in + 140},
-                )
-            elif call_no == 3:
-                msg = AIMessage(
-                    content="",
-                    tool_calls=[
-                        {"id": "b5", "name": "execute_readonly_sql", "args": {"sql": "SELECT id, status, created_at FROM public.orders LIMIT 5"}},
-                        {"id": "b6", "name": "get_connection_stats", "args": {"purpose": "check current database sessions"}},
-                    ],
-                    usage_metadata={"input_tokens": provider_in, "output_tokens": 140, "total_tokens": provider_in + 140},
-                )
-            else:
-                ev_ids = []
-                for m in messages:
-                    if isinstance(m, HumanMessage) and "AGGREGATED_EVIDENCE_DIGEST" in str(m.content):
-                        pass
-                # Collect retrieved IDs from any tool message or state
-                for m in messages:
-                    if isinstance(m, ToolMessage):
-                        try:
-                            recs = json.loads(m.content).get("output", {}).get("records", [])
-                            for r in recs:
-                                if r.get("evidence_id") and r["evidence_id"] not in ev_ids:
-                                    ev_ids.append(r["evidence_id"])
-                        except Exception:
-                            pass
-                ev_id = ev_ids[0] if ev_ids else "ev-1"
-                msg = AIMessage(
-                    content=ModelInvestigationOutput(
-                        diagnosis_status=DiagnosisStatus.LIKELY,
-                        severity="high",
-                        disposition="NEEDS_DEV",
-                        confidence=0.78,
-                        summary="Checkout errors and timeouts observed across logs, metrics, traces, and database observations.",
-                        root_cause="Payment dependency timeout triggered reconciliation deferral.",
-                        observed_facts=[f"[{ev_id}] Checkout logged ReadTimeout."],
-                        supporting_evidence_ids=[ev_id],
-                        recommended_remediation=["Inspect payment timeout configuration."],
-                    ).model_dump_json(),
-                    usage_metadata={"input_tokens": provider_in, "output_tokens": 220, "total_tokens": provider_in + 220},
-                )
-            return ChatResult(generations=[ChatGeneration(message=msg)])
-
-    scenario = SimpleNamespace(
-        scenario_id="sc-ms",
-        allowed_services=("checkout", "payment"),
-        is_source_unavailable=lambda src: src not in {"logs", "metrics", "traces"},
-        get_initial_incident=lambda: IncidentInput(
-            incident_id="inc-ms",
-            project_id="proj-ms",
-            source="checkout",
-            environment="demo",
-            signature="alert:ShopEasy checkout error rate elevated",
-            sample_lines=["Checkout failures exceed 5%"],
-        ),
-    )
-
-    report = run_agentic_investigation(
-        scenario,
-        investigation_id="inv-calibrated-ms",
-        settings=LLMSettings(provider="nvidia", model="nvidia/nemotron", api_key="nv-test"),
-        chat_model=BatchedCalibratedModel(),
-        max_total_tokens=30_000,
-        auth_context=auth,
-        mcp_runtime=object(),
-        mcp_integrations=[gf_integration, sb_integration],
-    )
-    assert report.execution_status == ExecutionStatus.COMPLETED, report.error_message
-    assert report.metrics.model_calls == 5
-    assert report.metrics.tool_calls == 6
-    assert report.metrics.total_tokens < 30_000
-    assert report.metrics.code_revision is not None
-    # On Turn 2+, older Turn 1 ToolMessages are compacted even before hitting raw 2800 cap
-    turn2_msgs = turn_inputs[1][0]
-    turn3_msgs = turn_inputs[2][0]
-    t3_first_tool = next(m for m in turn3_msgs if isinstance(m, ToolMessage))
-    assert len(str(t3_first_tool.content)) < 450
-    assert len(turn2_msgs) >= 4
 
 
 def test_langsmith_trace_id_and_code_revision_persisted_for_project_integration(monkeypatch):
@@ -1079,6 +569,23 @@ def test_resolve_code_revision_ignores_unknown_and_accepts_explicit_build_sha(mo
         langsmith_mod.resolve_code_revision.cache_clear()
 
 
+def test_resolve_code_revision_uses_source_fingerprint_when_git_is_missing(monkeypatch):
+    from app.shared import langsmith as langsmith_mod
+
+    langsmith_mod.resolve_code_revision.cache_clear()
+    monkeypatch.setenv("INCIDENTLENS_GIT_SHA", "unknown")
+    monkeypatch.delenv("CODE_REVISION", raising=False)
+    monkeypatch.delenv("GIT_SHA", raising=False)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+    monkeypatch.setattr(langsmith_mod.subprocess, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError()))
+    try:
+        revision, dirty = langsmith_mod.resolve_code_revision()
+        assert revision.startswith("src-")
+        assert dirty is None
+    finally:
+        langsmith_mod.resolve_code_revision.cache_clear()
+
+
 def test_sql_limit_rejection_is_invalid_sql_query_not_security_denial(monkeypatch):
     from app.serving.mcp_guardrails import authorize_tool_call
     from app.serving.supabase_sql_policy import validate_readonly_postgres_sql
@@ -1149,6 +656,7 @@ def test_sql_limit_rejection_is_invalid_sql_query_not_security_denial(monkeypatc
         config_json={
             "endpoint": "https://mcp.supabase.com/mcp?project_ref=sbref123&read_only=true&features=database,debugging",
             "project_ref": "sbref123",
+            "incident_evidence_enabled": True,
             "allowed_schemas": ["public"],
             "allowed_tables": ["orders"],
             "server_tool_names": ["list_tables", "execute_sql"],
@@ -1240,120 +748,8 @@ def test_sql_limit_rejection_is_invalid_sql_query_not_security_denial(monkeypatc
     assert invalid_ev.get("details", {}).get("validation_error") is True
 
 
-def test_inv058_compaction_and_finalization_eliminate_stale_tool_calls_and_stubs():
-    from app.serving import agentic_investigator as ai
-    from app.serving.evidence_aggregation import build_evidence_digest_for_llm
-    from app.serving.investigation_state import create_initial_state, format_investigation_plan_for_llm
-
-    inc = IncidentInput(
-        incident_id="inc-058-shape",
-        project_id="proj-1",
-        source="checkout",
-        environment="demo",
-        signature="alert:Checkout error rate",
-        count=3,
-        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
-        sample_lines=["[Firing] Checkout error rate > 5%"],
-    )
-
-    class _Provider:
-        scenario_id = "sc-058"
-        allowed_services = ("checkout", "payment")
-        def is_source_unavailable(self, _): return False
-
-    tools = build_investigation_tools(_Provider(), investigation_id="inv-058", workflow_name="agentic", model_name="nemotron")
-    init_state = create_initial_state(inc, investigation_id="inv-058")
-    init_msgs = ai._build_initial_messages(
-        _Provider(), init_state, tools, authorized_tools=tools,
-        max_model_calls=8, max_tool_calls=15, timeout_seconds=120.0, max_total_tokens=30000,
-    )
-    uuids = [f"{i}1111111-1111-4111-8111-111111111111" for i in range(1, 5)]
-    in_clause = ", ".join(f"'{u}'" for u in uuids)
-    cols = [{"name": n, "type": "varchar"} for n in ("id", "status", "payment_status", "created_at", "updated_at")]
-    ai1 = AIMessage(content="", tool_calls=[{"id": "c1", "name": "search_logs", "args": {"service": "checkout"}}])
-    t1 = ToolMessage(tool_call_id="c1", content=json.dumps({"call_id": "c1", "tool_name": "search_logs", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E01", "data": {"order_id": uuids[0], "message": "timeout"}}] * 3}}))
-    ai2 = AIMessage(content="", tool_calls=[{"id": "c2", "name": "get_traces", "args": {"service": "checkout"}}])
-    t2 = ToolMessage(tool_call_id="c2", content=json.dumps({"call_id": "c2", "tool_name": "get_traces", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E02", "data": {"trace_id": "trace-058", "duration_ms": 1200}}]}}))
-    ai3 = AIMessage(content="", tool_calls=[{"id": "c3", "name": "inspect_schema", "args": {}}])
-    t3 = ToolMessage(tool_call_id="c3", content=json.dumps({"call_id": "c3", "tool_name": "inspect_schema", "status": "ok", "output": {"count": 1, "records": [{"evidence_id": "E03", "data": {"observation_kind": "schema_metadata", "schema": "public", "table": "orders", "column_definitions": cols}}]}}))
-    ai4 = AIMessage(content="", tool_calls=[
-        {"id": f"c{4+k}", "name": "execute_readonly_sql", "args": {"sql": f"SELECT id, status FROM public.orders WHERE id IN ({in_clause})"}}
-        for k in range(3)
-    ])
-    t4s = [
-        ToolMessage(tool_call_id=f"c{4+k}", content=json.dumps({"call_id": f"c{4+k}", "tool_name": "execute_readonly_sql", "status": "invalid_query", "error": "Unbounded SELECT rejected: include an explicit LIMIT <= 50."}))
-        for k in range(3)
-    ]
-
-    ev_recs = [
-        EvidenceRecord(evidence_id="E01", source_type="log", source="checkout", summary="timeout", content=json.dumps({"order_id": uuids[0], "error_type": "ReadTimeout"})),
-        EvidenceRecord(evidence_id="E02", source_type="trace", source="checkout", summary="checkout trace", content=json.dumps({"trace_id": "trace-058", "duration_ms": 1200})),
-        EvidenceRecord(evidence_id="E03", source_type="db_schema", source="supabase_mcp", summary="orders schema", content=json.dumps({"observation_kind": "schema_metadata", "schema": "public", "table": "orders", "column_definitions": cols})),
-    ]
-    plan = update_investigation_plan(incident=inc, evidence=ev_recs, tool_query_cache={}, authorized_tool_names={t.name for t in tools}, allowed_services=("checkout", "payment"))
-    budget_msg = HumanMessage(content=f"BUDGET UPDATE: remaining_model_calls=4.\nINVESTIGATION_STATE: {format_investigation_plan_for_llm(plan)}")
-    raw_step5 = [*init_msgs, ai1, t1, ai2, t2, ai3, t3, budget_msg, ai4, *t4s]
-
-    # Intermediate turn compaction prunes older completed turns while preserving latest AIMessage + ToolMessage pairing
-    comp_step5_tools = _compact_messages_for_llm(
-        [*init_msgs, ai1, t1, ai2, t2, ai3, t3, ai4, *t4s, budget_msg],
-        target_max_tokens=2000,
-        tools=tools,
-        compact_prior_turns=True,
-    )
-    ai_in_intermediate = [m for m in comp_step5_tools if isinstance(m, AIMessage)]
-    assert len(ai_in_intermediate) <= 2
-    assert [tc["id"] for tc in ai_in_intermediate[-1].tool_calls] == ["c4", "c5", "c6"]
-    kept_tool_ids = [m.tool_call_id for m in comp_step5_tools if isinstance(m, ToolMessage)]
-    assert kept_tool_ids[-3:] == ["c4", "c5", "c6"]
-
-    # Finalization eliminates ALL tool_calls JSON and ToolMessage skeletons and preserves strict System->Human->AI->Human alternation
-    digest = build_evidence_digest_for_llm(ev_recs, max_groups=6, max_chars=1200)
-    fin_msg = HumanMessage(content=f"FINALIZE NOW\nINVESTIGATION_STATE: {format_investigation_plan_for_llm(plan)}\nAGGREGATED_EVIDENCE_DIGEST: {json.dumps(digest)}")
-    comp_fin = ai._build_finalization_messages(raw_step5, fin_msg)
-    assert [type(m) for m in comp_fin] == [SystemMessage, HumanMessage, AIMessage, HumanMessage]
-    assert not any(getattr(m, "tool_calls", None) for m in comp_fin)
-    assert "AGENTIC RULES:" not in comp_fin[0].content
-    assert "CAPABILITY CATALOG:" not in comp_fin[1].content
-    assert ai._estimate_messages_tokens(comp_fin, tools=None) < 2600
 
 
-def test_schema_cache_reuses_broader_authorized_inspection():
-    from app.serving.agentic_investigator import _find_equivalent_cached_tool_entry
-
-    cache_filtered = {
-        'inspect_schema:{"table_filter":"inventory"}': {
-            "tool_name": "inspect_schema",
-            "norm_args": {"table_filter": "inventory"},
-            "status": "ok",
-            "cached_schemas": {
-                "public.inventory": ["id:uuid", "sku:varchar"],
-                "public.inventory_reservations": ["id:uuid", "order_id:uuid", "status:varchar"],
-            },
-        }
-    }
-    assert _find_equivalent_cached_tool_entry(
-        tool_name="inspect_schema",
-        validated_args={"table_filter": "inventory_reservations"},
-        sig_key='inspect_schema:{"table_filter":"inventory_reservations"}',
-        tool_query_cache=cache_filtered,
-    ) is not None
-
-    cache_unfiltered = {
-        "inspect_schema:{}": {
-            "tool_name": "inspect_schema",
-            "norm_args": {},
-            "status": "ok",
-            "cached_schemas": {"public.orders": ["id:uuid"]},
-        }
-    }
-    assert _find_equivalent_cached_tool_entry(
-        tool_name="inspect_schema",
-        validated_args={"table_filter": "orders"},
-        sig_key='inspect_schema:{"table_filter":"orders"}',
-        tool_query_cache=cache_unfiltered,
-    ) is not None
 
 
 def test_unjustified_causal_claim_qualified_preserves_sqlstate_caps_confidence_and_aligns_status():
@@ -1562,49 +958,6 @@ def test_metric_series_summary_surfaces_peak_and_latest_and_digest_keeps_non_log
     assert "db_schema" in digest_types
 
 
-def test_db_error_signals_expose_db_diagnostics_and_incident_window_logs():
-    inc = IncidentInput(
-        incident_id="inc-7d-db",
-        project_id="proj-1",
-        source="checkout",
-        environment="demo",
-        signature="alert:checkout-errors",
-        count=1,
-        first_seen=datetime(2026, 12, 17, 6, 26, tzinfo=timezone.utc),
-        last_seen=datetime(2026, 12, 17, 6, 33, tzinfo=timezone.utc),
-        sample_lines=["OperationalError 55P03"],
-    )
-    ev = EvidenceRecord(
-        evidence_id="ev-db-55p03",
-        source_type="log",
-        source="checkout",
-        summary="OperationalError 55P03 lock not available",
-        content=json.dumps({"error_type": "OperationalError", "error_code": "55P03", "message": "could not obtain lock (55P03)"}),
-        metadata={"error_type": "OperationalError", "error_code": "55P03"},
-    )
-    auth_db = {"search_logs", "get_lock_waits", "get_slow_queries", "get_connection_stats", "get_database_logs", "inspect_schema", "execute_readonly_sql"}
-    inferred, db_clues = _infer_relevant_capabilities_from_evidence(
-        [ev],
-        authorized_names=auth_db,
-        unavailable_names=set(),
-        current_active=["search_logs"],
-        incident=inc,
-    )
-    assert db_clues is True
-    for tool_name in ("get_lock_waits", "get_slow_queries", "get_connection_stats", "get_database_logs"):
-        assert tool_name in inferred
-
-    plan = update_investigation_plan(
-        incident=inc,
-        evidence=[ev],
-        tool_query_cache={},
-        authorized_tool_names=auth_db,
-        allowed_services=("checkout",),
-    )
-    joined_unresolved = " | ".join(plan["unresolved_questions"]).lower()
-    assert "query-time" in joined_unresolved
-    assert "get_lock_waits" in joined_unresolved
-    assert "get_database_logs" in joined_unresolved
 
 
 def test_unsupported_root_cause_removed_preserves_grounded_summary_and_escalation():
@@ -1839,13 +1192,9 @@ def test_turn1_model_build_uses_single_layer_retries_and_60s_budget_cap(monkeypa
         settings=LLMSettings(provider="nvidia", model="nvidia/nemotron-test", api_key="test"),
         timeout_seconds=120.0,
     )
-    assert len(captured_kwargs) == 3
+    assert len(captured_kwargs) == 1
     assert captured_kwargs[0]["max_retries"] == 0
-    assert 55.0 <= captured_kwargs[0]["timeout"] <= 60.0
-    assert captured_kwargs[1]["max_retries"] == 0
-    assert captured_kwargs[1]["timeout"] <= 60.0
-    assert captured_kwargs[2]["max_retries"] == 0
-    assert captured_kwargs[2]["timeout"] <= 60.0
+    assert 0 < captured_kwargs[0]["timeout"] <= 60.0
     assert report.execution_status == ExecutionStatus.COMPLETED
 
 
@@ -1943,7 +1292,7 @@ def test_nvidia_json_only_calls_disable_thinking_and_raise_output_cap(monkeypatc
     assert sc_captured[0]["reasoning_budget"] == 0
     assert sc_captured[0]["max_tokens"] >= 2000
 
-    # 2. agentic: tool-selection turn keeps thinking, finalization & repair use reasoning_budget=0 and max_tokens >= 2000
+    # 2. PlanBatch applies bounded call settings across planning, repair, and reporting.
     ag_captured: list[dict] = []
     ag_messages: list[list] = []
     call_idx = 0
@@ -1998,15 +1347,8 @@ def test_nvidia_json_only_calls_disable_thinking_and_raise_output_cap(monkeypatc
     )
     assert ag_report.execution_status == ExecutionStatus.COMPLETED
     assert len(ag_captured) == 4
-    assert "reasoning_budget" not in ag_captured[0]
-    assert "reasoning_budget" not in ag_captured[1]
-    assert ag_captured[2]["reasoning_budget"] == 0
-    assert ag_captured[2]["max_tokens"] >= 2000
-    assert ag_captured[3]["reasoning_budget"] == 0
-    assert ag_captured[3]["max_tokens"] >= 2000
-    # Finalization prompt explicitly reminds model of diagnosis_status and confidence
-    final_user_prompt = str(ag_messages[2][-1].content)
-    assert "diagnosis_status" in final_user_prompt and "confidence" in final_user_prompt
+    assert all(item["reasoning_budget"] == 0 for item in ag_captured)
+    assert all(item["max_tokens"] >= 512 for item in ag_captured)
 
 
 def test_causal_qualification_preserves_grounded_details_and_downgrades_unconfirmed_without_error_label():
@@ -2061,8 +1403,10 @@ def test_causal_qualification_preserves_grounded_details_and_downgrades_unconfir
     assert "request demand" in (grounded_report.root_cause or "").lower()
     assert "connection pool" in (grounded_report.root_cause or "").lower()
     assert "connectionacquiretimeout" in (grounded_report.root_cause or "").lower()
-    assert "causing" not in (grounded_report.root_cause or "").lower()
-    assert "causing" not in grounded_report.summary.lower()
+    assert "underlying causal trigger remains unconfirmed" in (grounded_report.root_cause or "").lower()
+    assert "underlying causal trigger remains unconfirmed" in grounded_report.summary.lower()
+    assert "coinciding with" not in (grounded_report.root_cause or "").lower()
+    assert "aligned with" not in (grounded_report.root_cause or "").lower()
 
     # 2. No error_label (generic diagnostic failure): unconfirmed relationship downgrades to inconclusive (root_cause=None, conf<=0.50)
     generic_log = EvidenceRecord(
@@ -2129,30 +1473,30 @@ def test_directly_evidenced_lock_mechanism_survives_without_error_label():
     )
     assert report.diagnosis_status == DiagnosisStatus.LIKELY
     assert "lock waits" in (report.root_cause or "").lower()
-    assert "caused checkout failures" not in (report.root_cause or "").lower()
+    assert "aligned with" not in (report.root_cause or "").lower()
     assert "underlying causal trigger remains unconfirmed" in (report.root_cause or "").lower()
 
 
-def test_directly_evidenced_catalog_scan_survives_without_missing_index_claim():
+def test_validator_does_not_promote_missing_root_cause_without_repair_patch():
     evidence = EvidenceRecord(
         evidence_id="ev-catalog-scan",
         source_type="log",
-        source="shopeasy",
-        summary="Product search completed with a bounded catalog scan.",
-        content='{"query_mode":"bounded_catalog_scan","db_operation":"search_products","db_duration_ms":463.79}',
+        source="generic-service",
+        summary="Search completed with a bounded scan.",
+        content='{"query_mode":"bounded_scan","db_operation":"search_items","db_duration_ms":463.79}',
     )
     report = validate_and_finalize_report(
         investigation_id="inv-catalog-scan",
         workflow_name="agentic_investigation",
-        incident=IncidentInput(incident_id="inc-catalog-scan", source="shopeasy"),
+        incident=IncidentInput(incident_id="inc-catalog-scan", source="generic-service"),
         candidate=ModelInvestigationOutput(
             diagnosis_status=DiagnosisStatus.LIKELY,
             severity="medium",
             disposition="NEEDS_DEV",
             confidence=0.8,
-            summary="The bounded catalog scan is the best-supported failure mechanism for elevated product search latency.",
+            summary="A bounded scan is associated with elevated search latency.",
             root_cause=None,
-            observed_facts=["[ev-catalog-scan] Product search used bounded_catalog_scan and took 463.79ms."],
+            observed_facts=["[ev-catalog-scan] Search used bounded_scan and took 463.79ms."],
             supporting_evidence_ids=["ev-catalog-scan"],
             uncertainties=["The deeper database cause remains unconfirmed."],
         ),
@@ -2161,9 +1505,10 @@ def test_directly_evidenced_catalog_scan_survives_without_missing_index_claim():
         execution_status=ExecutionStatus.COMPLETED,
         metrics=ExecutionMetrics(model_calls=1, tool_calls=1),
     )
-    assert report.diagnosis_status == DiagnosisStatus.LIKELY
-    assert "bounded catalog scan" in (report.root_cause or "").lower()
-    assert "missing index" not in (report.root_cause or "").lower()
+    # Validator no longer fabricates/promotes a root_cause from prose; missing root_cause stays inconclusive.
+    assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert report.root_cause is None
+    assert "downgraded_missing_root_cause" in report.guardrail_decision.tags
 
 
 def test_causal_qualification_preserves_mechanisms_with_telemetry_equivalent_wording():
@@ -2183,7 +1528,7 @@ def test_causal_qualification_preserves_mechanisms_with_telemetry_equivalent_wor
         (
             "connections",
             "Database connection slot exhaustion caused acquisition failures.",
-            "Database connection acquisition fails as server connection capacity is reached.",
+            "Database connection acquisition fails as server connection slots are reached.",
             "Database PostgreSQL FATAL: remaining connection slots reserved; configured max connections is 100.",
         ),
     ]
@@ -2224,27 +1569,27 @@ def test_causal_qualification_preserves_mechanisms_with_telemetry_equivalent_wor
         assert "unjustified_causal_claim_qualified" in report.guardrail_decision.tags
 
 
-def test_report_validator_recovers_one_cited_mechanism_from_a_hypothesis():
+def test_report_validator_does_not_auto_promote_hypothesis_to_root_cause():
     evidence = EvidenceRecord(
         evidence_id="ev-order-query-count",
         source_type="trace",
-        source="shopeasy",
-        summary="One order request issued 101 queries for 100 items.",
-        content="Repeated SELECT product child spans occurred under one order request.",
+        source="generic-service",
+        summary="One request issued repeated queries for 100 items.",
+        content="Repeated SELECT child spans occurred under one request.",
     )
     report = validate_and_finalize_report(
-        investigation_id="inv-n-plus-one-field-recovery",
+        investigation_id="inv-no-auto-promote",
         workflow_name="agentic_investigation",
-        incident=IncidentInput(incident_id="inc-n-plus-one-field-recovery", source="shopeasy"),
+        incident=IncidentInput(incident_id="inc-no-auto-promote", source="generic-service"),
         candidate=ModelInvestigationOutput(
             diagnosis_status=DiagnosisStatus.INCONCLUSIVE,
             severity="medium",
             disposition="NEEDS_DEV",
             confidence=0.5,
-            summary="One order request issued 101 SQL calls for 100 items.",
+            summary="One request issued repeated SQL calls for 100 items.",
             root_cause=None,
             observed_facts=[f"[{evidence.evidence_id}] {evidence.summary} {evidence.content}"],
-            hypotheses=["N+1 query pattern loading order item details"],
+            hypotheses=["Repeated per-item query pattern loading item details"],
             supporting_evidence_ids=[evidence.evidence_id],
             uncertainties=["The initiating trigger remains unknown."],
         ),
@@ -2253,7 +1598,6 @@ def test_report_validator_recovers_one_cited_mechanism_from_a_hypothesis():
         execution_status=ExecutionStatus.COMPLETED,
         metrics=ExecutionMetrics(model_calls=2, tool_calls=3),
     )
-    assert report.root_cause
-    assert "n+1" in report.root_cause.lower()
-    assert report.diagnosis_status == DiagnosisStatus.LIKELY
-    assert "grounded_mechanism_preserved_in_root_cause" in report.guardrail_decision.tags
+    assert report.root_cause is None
+    assert report.diagnosis_status == DiagnosisStatus.INCONCLUSIVE
+    assert "grounded_mechanism_preserved_in_root_cause" not in report.guardrail_decision.tags

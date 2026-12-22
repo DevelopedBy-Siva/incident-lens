@@ -137,9 +137,12 @@ describe("Settings multi-provider LLM UI", () => {
       expect(mockSaveSettings).toHaveBeenCalledWith({
         user_email: "oncall@shopeasy.io",
         max_daily_investigations: 20,
+        max_total_tokens: 30000,
         llm_provider: "gemini",
         llm_model: "gemini-4-hydrogen",
         llm_api_key: "AIza_unsaved_key_1234",
+        input_cost_per_1m_usd: null,
+        output_cost_per_1m_usd: null,
         password: undefined,
       });
     });
@@ -213,5 +216,51 @@ describe("Settings multi-provider LLM UI", () => {
     render(<Settings />);
     fireEvent.click(screen.getByRole("button", { name: /Billing/i }));
     expect(screen.getByText("1 investigations · Unavailable")).toBeInTheDocument();
+  });
+
+  test("saves custom per-provider token pricing and accepts high-precision decimals", async () => {
+    mockSaveSettings.mockResolvedValue({
+      ...mockContextValue.settings,
+      llm_provider: "nvidia",
+      llm_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      llm_providers: {
+        ...mockContextValue.settings.llm_providers,
+        nvidia: {
+          ...mockContextValue.settings.llm_providers.nvidia,
+          model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          input_cost_per_1m_usd: 0.1234567,
+          output_cost_per_1m_usd: 0.5,
+        },
+      },
+    });
+    render(<Settings />);
+    fireEvent.click(screen.getByRole("button", { name: /LLM Provider/i }));
+    fireEvent.change(screen.getByLabelText("Provider"), {
+      target: { name: "llm_provider", value: "nvidia" },
+    });
+    const inputRate = screen.getByLabelText(/Input cost \(USD per 1M tokens\)/i);
+    const outputRate = screen.getByLabelText(/Output cost \(USD per 1M tokens\)/i);
+    expect(inputRate).toHaveAttribute("step", "any");
+    expect(outputRate).toHaveAttribute("step", "any");
+
+    fireEvent.change(inputRate, {
+      target: { name: "input_cost_per_1m_usd", value: "0.1234567" },
+    });
+    fireEvent.change(outputRate, {
+      target: { name: "output_cost_per_1m_usd", value: "0.5" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Save changes$/i }));
+
+    await waitFor(() => {
+      expect(mockSaveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          llm_provider: "nvidia",
+          input_cost_per_1m_usd: 0.1234567,
+          output_cost_per_1m_usd: 0.5,
+        })
+      );
+    });
+    expect(inputRate).toHaveValue(0.1234567);
+    expect(outputRate).toHaveValue(0.5);
   });
 });
