@@ -100,10 +100,10 @@ export const safetyPoliciesAPI = {
 };
 
 export const investigationsAPI = {
-  list: (params) => api.get("/investigations", { params }),
-  get: (id) => api.get(`/investigations/${id}`),
-  retry: (id) => api.post(`/investigations/${id}/retry`).then(persistVisitorSession),
-  submitFeedback: (id, data) => api.post(`/investigations/${id}/feedback`, data),
+  list: (params) => api.get("/api/investigations", { params }),
+  get: (id) => api.get(`/api/investigations/${id}`),
+  retry: (id) => api.post(`/api/investigations/${id}/retry`).then(persistVisitorSession),
+  submitFeedback: (id, data) => api.post(`/api/investigations/${id}/feedback`, data),
 };
 
 export const isAuthenticated = () => !!localStorage.getItem("token");
